@@ -192,6 +192,31 @@ if(SYSTEM_PROC_LOWER MATCHES "^mips")
   add_compile_options(-mxgot)
 endif()
 
+# Speed up incremental and repeated builds by enabling ccache automatically
+# when it is available. Pass -DCMAKE_CXX_COMPILER_LAUNCHER=<launcher> to use a
+# different launcher, or -DENABLE_CCACHE=OFF to disable this auto-detection.
+# CCACHE_BASEDIR and -ffile-prefix-map normalize source/build paths so cache
+# entries can be shared between git worktrees.
+option(ENABLE_CCACHE "Use ccache as the compiler launcher when available" ON)
+if(ENABLE_CCACHE)
+  find_program(_LINGLONG_CCACHE_PROGRAM ccache)
+  if(_LINGLONG_CCACHE_PROGRAM)
+    foreach(_linglong_lang IN ITEMS CXX C)
+      if(NOT CMAKE_${_linglong_lang}_COMPILER_LAUNCHER)
+        set(CMAKE_${_linglong_lang}_COMPILER_LAUNCHER
+            "${CMAKE_COMMAND};-E;env;CCACHE_BASEDIR=${CMAKE_SOURCE_DIR};${_LINGLONG_CCACHE_PROGRAM}"
+            CACHE STRING "Compiler launcher for ${_linglong_lang}")
+      endif()
+    endforeach()
+
+    add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=/linglong/src")
+
+    if(CMAKE_CXX_COMPILER_LAUNCHER)
+      message(STATUS "Compiler launcher: ${CMAKE_CXX_COMPILER_LAUNCHER}")
+    endif()
+  endif()
+endif()
+
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(PFL)
 

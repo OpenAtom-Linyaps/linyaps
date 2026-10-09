@@ -1353,7 +1353,7 @@ TEST(LinglongBuilder, EntryScriptUsesOverriddenHelperPath)
                                        "\n"
                                        "# enable strip symbols\n"
                                        "export CFLAGS=\"-g $CFLAGS\"\n"
-                                       "export CXXFLAGS=\"-g $CFLAGS\"\n"
+                                       "export CXXFLAGS=\"-g $CXXFLAGS\"\n"
                                        "make demo\n"
                                        "# POST BUILD PROCESS\n" }
       + (helper / "symbols-strip.sh").string() + "\n" + (helper / "compile-schemas.sh").string()

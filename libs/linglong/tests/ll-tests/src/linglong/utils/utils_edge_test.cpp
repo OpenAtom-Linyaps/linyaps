@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "common/tempdir.h"
+#include "linglong/common/error.h"
 #include "linglong/utils/cmd.h"
 #include "linglong/utils/env.h"
 #include "linglong/utils/file.h"
@@ -17,6 +18,7 @@
 #include "linglong/utils/terminal/terminal_guard.h"
 
 #include <array>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -71,9 +73,25 @@ TEST(UtilsFileEdge, ReadFileReportsMissingFile)
 TEST(UtilsFileEdge, WriteFileReportsMissingParentDirectory)
 {
     TempDir tempDir;
-    auto result = linglong::utils::writeFile(tempDir.path() / "missing" / "file.txt", "content");
-    EXPECT_FALSE(result);
-    EXPECT_FALSE(result.error().message().empty());
+    const auto path = tempDir.path() / "missing" / "file.txt";
+    auto result = linglong::utils::writeFile(path, "content");
+    ASSERT_FALSE(result);
+    const auto expected =
+      "failed to open file " + path.string() + ": " + linglong::common::error::errorString(ENOENT);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr(expected));
+}
+
+TEST(UtilsFileEdge, WriteFileReportsWriteFailure)
+{
+    if (!fs::exists("/dev/full")) {
+        GTEST_SKIP() << "/dev/full is unavailable";
+    }
+
+    auto result = linglong::utils::writeFile("/dev/full", "content");
+    ASSERT_FALSE(result);
+    const auto expected = std::string("failed to write file /dev/full: ")
+      + linglong::common::error::errorString(ENOSPC);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr(expected));
 }
 
 TEST(UtilsFileEdge, WriteFileOverridesPermissions)

@@ -8,12 +8,15 @@
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/log/log.h"
 
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <system_error>
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -73,17 +76,42 @@ linglong::utils::error::Result<void> writeFile(const std::filesystem::path &file
 {
     LINGLONG_TRACE(fmt::format("write file {}", filepath));
 
-    std::ofstream out{ filepath };
-    if (!out.is_open()) {
+    int fd = ::open(filepath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd == -1) {
+        const auto err = errno;
         return LINGLONG_ERR(
-          fmt::format("failed to open file {}: {}", filepath, common::error::errorString(errno)));
+          fmt::format("failed to open file {}: {}", filepath, common::error::errorString(err)));
     }
-    out << content;
-    out.close();
-    if (!out) {
+
+    std::size_t offset = 0;
+    while (offset < content.size()) {
+        const auto written = ::write(fd, content.data() + offset, content.size() - offset);
+        if (written == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            const auto err = errno;
+            ::close(fd);
+            return LINGLONG_ERR(fmt::format("failed to write file {}: {}",
+                                            filepath,
+                                            common::error::errorString(err)));
+        }
+
+        if (written == 0) {
+            ::close(fd);
+            return LINGLONG_ERR(fmt::format("failed to write file {}: short write", filepath));
+        }
+
+        offset += static_cast<std::size_t>(written);
+    }
+
+    if (::close(fd) == -1) {
+        const auto err = errno;
         return LINGLONG_ERR(
-          fmt::format("failed to write file {}", common::error::errorString(errno)));
+          fmt::format("failed to close file {}: {}", filepath, common::error::errorString(err)));
     }
+
     return LINGLONG_OK;
 }
 

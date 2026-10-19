@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,84 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+TEST(NamespaceTest, ProcfsWritersBuildExpectedPaths)
+{
+    const auto uidResult = linglong::utils::detail::writeMapFile(-1, true, "0 1000 1\n");
+    ASSERT_FALSE(uidResult.has_value());
+    EXPECT_NE(uidResult.error().message().find("failed to open file /proc/-1/uid_map: "),
+              std::string::npos)
+      << uidResult.error().message();
+
+    const auto gidResult = linglong::utils::detail::writeMapFile(-1, false, "0 1000 1\n");
+    ASSERT_FALSE(gidResult.has_value());
+    EXPECT_NE(gidResult.error().message().find("failed to open file /proc/-1/gid_map: "),
+              std::string::npos)
+      << gidResult.error().message();
+
+    const auto setGroupsResult = linglong::utils::detail::denySetGroups(-1);
+    ASSERT_FALSE(setGroupsResult.has_value());
+    EXPECT_NE(setGroupsResult.error().message().find("failed to open file /proc/-1/setgroups: "),
+              std::string::npos)
+      << setGroupsResult.error().message();
+}
+
+class NamespaceMappingFailureTest : public ::testing::TestWithParam<bool>
+{
+};
+
+TEST_P(NamespaceMappingFailureTest, ReapsChildBeforeReturning)
+{
+    const auto probe = fork();
+    ASSERT_NE(probe, -1);
+    if (probe == 0) {
+        _exit(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0 ? 0 : 1);
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(probe, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    ASSERT_EQ(waited, probe);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        GTEST_SKIP() << "User and mount namespaces are unavailable";
+    }
+
+    // Re-exec the test binary instead of inheriting threads and exit handlers
+    // left by earlier tests. This also isolates waitpid(-1) from their children.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    // The alarm bounds a broken cleanup handshake.
+    // Exit normally after the library calls so coverage runtimes can flush the
+    // counters collected in the isolated process.
+    const bool failUid = GetParam();
+    ASSERT_EXIT(([&]() {
+                    alarm(5);
+                    char command[] = "/bin/true";
+                    char *argv[] = { command, nullptr };
+                    const auto invalidID = static_cast<uid_t>(-1);
+                    const auto result = linglong::utils::runInNamespace(1,
+                                                                        argv,
+                                                                        failUid ? invalidID : 0,
+                                                                        failUid ? 0 : invalidID);
+                    if (result
+                        || result.error().message().find(failUid ? "failed to mapping uid"
+                                                                 : "failed to mapping gid")
+                          == std::string::npos) {
+                        std::exit(1);
+                    }
+                    errno = 0;
+                    const auto remaining = waitpid(-1, nullptr, WNOHANG);
+                    if (remaining != -1 || errno != ECHILD) {
+                        std::exit(2);
+                    }
+                    const auto success = linglong::utils::runInNamespace(1, argv, 0, 0);
+                    std::exit(success && *success == 0 ? 0 : 3);
+                }()),
+                ::testing::ExitedWithCode(0),
+                "");
+}
+
+INSTANTIATE_TEST_SUITE_P(UidAndGid, NamespaceMappingFailureTest, ::testing::Bool());
 
 TEST(NamespaceTest, ParseSubuidRanges)
 {

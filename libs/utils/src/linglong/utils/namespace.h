@@ -34,6 +34,8 @@ utils::error::Result<std::vector<SubuidRange>> parseSubuidRanges(std::istream &s
 utils::error::Result<std::vector<SubuidRange>> getSubuidRange(uid_t uid, bool isUid);
 utils::error::Result<std::vector<std::string>> buildIdMapArguments(
   pid_t pid, uid_t hostID, uid_t namespaceID, const std::vector<SubuidRange> &ranges);
+utils::error::Result<void> writeMapFile(pid_t pid, bool isUid, const std::string &content);
+utils::error::Result<void> denySetGroups(pid_t pid);
 
 } // namespace detail
 

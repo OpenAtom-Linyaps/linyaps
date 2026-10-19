@@ -7,12 +7,14 @@
 #include "linglong/common/error.h"
 #include "linglong/common/xdg.h"
 #include "linglong/utils/cmd.h"
+#include "linglong/utils/file.h"
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 
 #include <sys/capability.h>
 #include <sys/prctl.h>
 
+#include <cstddef>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -103,14 +105,9 @@ utils::error::Result<void> writeMapFile(pid_t pid, bool isUid, const std::string
     LINGLONG_TRACE("write map file");
 
     const auto path = fmt::format("/proc/{}/{}_map", pid, isUid ? "uid" : "gid");
-    std::ofstream file(path);
-    if (!file.is_open()) {
-        return LINGLONG_ERR(fmt::format("failed to open {}", path));
-    }
-
-    file << content;
-    if (!file) {
-        return LINGLONG_ERR(fmt::format("failed to write {}", path));
+    auto result = writeFile(path, content);
+    if (!result) {
+        return LINGLONG_ERR(result);
     }
 
     return LINGLONG_OK;
@@ -121,14 +118,9 @@ utils::error::Result<void> denySetGroups(pid_t pid)
     LINGLONG_TRACE("deny setgroups");
 
     const auto path = fmt::format("/proc/{}/setgroups", pid);
-    std::ofstream file(path);
-    if (!file.is_open()) {
-        return LINGLONG_ERR(fmt::format("failed to open {}", path));
-    }
-
-    file << "deny";
-    if (!file) {
-        return LINGLONG_ERR(fmt::format("failed to write {}", path));
+    auto result = writeFile(path, "deny");
+    if (!result) {
+        return LINGLONG_ERR(result);
     }
 
     return LINGLONG_OK;
@@ -442,6 +434,17 @@ runInNamespace(int argc, char **argv, std::optional<uid_t> uid, std::optional<gi
     if (pid < 0) {
         return LINGLONG_ERR(fmt::format("clone failed: {}", common::error::errorString(errno)));
     }
+
+    auto reapOnSetupFailure = linglong::utils::finally::finally([&pair, pid]() {
+        if (pair[0] == -1) {
+            return;
+        }
+
+        // The child is waiting for the mapping handshake. Terminate it before
+        // waiting, including when it has not reached its socket read yet.
+        kill(pid, SIGKILL);
+        while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR) { }
+    });
 
     LogD("waiting child {}", pid);
 

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2024 UnionTech Software Technology Co., Ltd.
+# SPDX-FileCopyrightText: 2024 - 2026 UnionTech Software Technology Co., Ltd.
 #
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
@@ -21,10 +21,12 @@ pfl_add_library(
   src/linglong/api/types/v1/BuilderProjectModules.hpp
   src/linglong/api/types/v1/BuilderProjectPackage.hpp
   src/linglong/api/types/v1/BuilderProjectSource.hpp
+  src/linglong/api/types/v1/CdiDeviceRequest.hpp
   src/linglong/api/types/v1/CliContainer.hpp
   src/linglong/api/types/v1/CommonOptions.hpp
   src/linglong/api/types/v1/CommonResult.hpp
   src/linglong/api/types/v1/ContainerProcessStateInfo.hpp
+  src/linglong/api/types/v1/Device.hpp
   src/linglong/api/types/v1/DialogHandShakePayload.hpp
   src/linglong/api/types/v1/DialogMessage.hpp
   src/linglong/api/types/v1/Generators.hpp

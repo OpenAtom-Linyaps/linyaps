@@ -18,6 +18,8 @@ pfl_add_executable(
   src/linglong/builder/linglong_builder_test.cpp
   src/linglong/builder/pull_dependency_test.cpp
   src/linglong/builder/source_fetcher_test.cpp
+  src/linglong/cdi_drv/drm_test.cpp
+  src/linglong/cdi_drv/watch_test.cpp
   src/linglong/cli/cli_test.cpp
   src/linglong/common/gkeyfile_wrapper_test.cpp
   src/linglong/common/cli/repo_test.cpp
@@ -94,6 +96,7 @@ pfl_add_executable(
   PRIVATE
   GTest::gtest
   GTest::gmock
+  linglong::cdi_drv
   linglong::linglong
   linglong::oci-cfg-generators
   PkgConfig::CRYPTO)

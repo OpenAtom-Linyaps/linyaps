@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.11.4)
 
 project(
   linglong
-  VERSION 1.14.4
+  VERSION 1.14.6
   DESCRIPTION "a container based application package manager for Linux desktop"
   HOMEPAGE_URL "https://github.com/OpenAtom-Linyaps/linyaps"
   LANGUAGES CXX C)
@@ -385,12 +385,21 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)
-# depends on GNUInstallDirs
-configure_file(configure.h.in ${CMAKE_CURRENT_BINARY_DIR}/configure.h @ONLY)
-include_directories(${CMAKE_CURRENT_BINARY_DIR})
+include(CheckIncludeFileCXX)
 
 pkg_search_module(cap REQUIRED IMPORTED_TARGET libcap)
 pkg_search_module(systemd REQUIRED IMPORTED_TARGET libsystemd)
+
+set(HAVE_SD_DEVICE OFF)
+check_include_file_cxx("systemd/sd-device.h" HAVE_SD_DEVICE_HEADER)
+if(HAVE_SD_DEVICE_HEADER)
+  set(HAVE_SD_DEVICE ON)
+endif()
+message(STATUS "libsystemd sd-device support: ${HAVE_SD_DEVICE}")
+
+# depends on GNUInstallDirs and the systemd capability checks above
+configure_file(configure.h.in ${CMAKE_CURRENT_BINARY_DIR}/configure.h @ONLY)
+include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
 # build ll-build-utils only
 if(BUILD_LINGLONG_BUILDER_UTILS_IN_BOX)
@@ -485,10 +494,12 @@ pfl_add_libraries(
   linglong
   oci-cfg-generators
   cdi
+  cdi_drv
   APPS
   ll-init
   ll-builder
   ll-cli
+  ll-cdi-drv
   ll-package-manager
   llpkg
   ll-driver-detect)

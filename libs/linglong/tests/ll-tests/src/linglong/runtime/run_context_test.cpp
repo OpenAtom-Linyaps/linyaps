@@ -10,6 +10,7 @@
 #include "linglong/oci-cfg-generators/container_cfg_builder.h"
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/repo/ostree_repo.h"
+#include "linglong/runtime/cdi_config.h"
 #include "linglong/runtime/run_context.h"
 
 #include <QCryptographicHash>
@@ -961,7 +962,7 @@ TEST(ResolveOptionsTest, ApplyRuntimeConfigSetsMounts)
     EXPECT_EQ(opts.mounts->at(0).source, "/host/tmp");
 }
 
-TEST(ResolveOptionsTest, ApplyOptionsSetsEmptyRuntimeConfigCdiDevices)
+TEST(CdiConfigTest, AcceptsEmptyDeviceConfig)
 {
     TempDir tempDir;
     const auto specPath = tempDir.path() / "nvidia.yaml";
@@ -976,33 +977,29 @@ devices:
 )";
     spec.close();
 
-    ResolveOptions opts;
-
     api::types::v1::RuntimeConfigure runtimeConfig;
-    runtimeConfig.devices = std::vector<std::string>{};
+    runtimeConfig.devices = std::vector<api::types::v1::Device>{};
     cli::RunOptions runOptions;
     runOptions.cdiSpecDir = { tempDir.path().string() };
 
-    auto result = opts.applyOptions(runtimeConfig, runOptions);
-    ASSERT_TRUE(result);
-    ASSERT_TRUE(opts.cdiDevices.has_value());
-    EXPECT_TRUE(opts.cdiDevices->empty());
+    auto result = runtime::resolveCdiDevices({}, runtimeConfig, runOptions);
+    ASSERT_TRUE(result) << result.error().message();
+    ASSERT_TRUE(result->has_value());
+    EXPECT_TRUE((*result)->empty());
 }
 
-TEST(ResolveOptionsTest, ApplyOptionsRejectsInvalidRuntimeConfigCdiDeviceFormat)
+TEST(CdiConfigTest, RejectsInvalidDeviceConfig)
 {
-    ResolveOptions opts;
-
     api::types::v1::RuntimeConfigure runtimeConfig;
-    runtimeConfig.devices = std::vector<std::string>{ "invalid-device" };
+    runtimeConfig.devices = std::vector<api::types::v1::Device>{ "invalid-device" };
     cli::RunOptions runOptions;
 
-    auto result = opts.applyOptions(runtimeConfig, runOptions);
+    auto result = runtime::resolveCdiDevices({}, runtimeConfig, runOptions);
     ASSERT_FALSE(result);
     EXPECT_THAT(result.error().message(), ::testing::HasSubstr("invalid device format"));
 }
 
-TEST(ResolveOptionsTest, ApplyOptionsUsesCliCdiSpecDirsForRuntimeConfigCdiDevices)
+TEST(CdiConfigTest, UsesCliSpecDirectories)
 {
     TempDir tempDir;
     const auto specPath = tempDir.path() / "vendor.yaml";
@@ -1021,22 +1018,20 @@ devices:
 )";
     spec.close();
 
-    ResolveOptions opts;
-
     api::types::v1::RuntimeConfigure runtimeConfig;
-    runtimeConfig.devices = std::vector<std::string>{ "vendor.com/device=gpu0" };
+    runtimeConfig.devices = std::vector<api::types::v1::Device>{ "vendor.com/device=gpu0" };
 
     cli::RunOptions runOptions;
     runOptions.cdiSpecDir = { tempDir.path().string() };
 
-    auto result = opts.applyOptions(runtimeConfig, runOptions);
-    ASSERT_TRUE(result);
-    ASSERT_TRUE(opts.cdiDevices.has_value());
-    ASSERT_EQ(opts.cdiDevices->size(), 1);
-    EXPECT_EQ(opts.cdiDevices->at(0).name, "gpu0");
+    auto result = runtime::resolveCdiDevices({}, runtimeConfig, runOptions);
+    ASSERT_TRUE(result) << result.error().message();
+    ASSERT_TRUE(result->has_value());
+    ASSERT_EQ((*result)->size(), 1);
+    EXPECT_EQ((*result)->at(0).name, "gpu0");
 }
 
-TEST(ResolveOptionsTest, ApplyOptionsCliCdiDevicesOverrideRuntimeConfigCdiDevices)
+TEST(CdiConfigTest, CliDevicesOverrideConfig)
 {
     TempDir tempDir;
     const auto specPath = tempDir.path() / "vendor.yaml";
@@ -1055,23 +1050,21 @@ devices:
 )";
     spec.close();
 
-    ResolveOptions opts;
-
     api::types::v1::RuntimeConfigure runtimeConfig;
-    runtimeConfig.devices = std::vector<std::string>{ "vendor.com/device=gpu0" };
+    runtimeConfig.devices = std::vector<api::types::v1::Device>{ "vendor.com/device=gpu0" };
 
     cli::RunOptions runOptions;
     runOptions.cdiSpecDir = { tempDir.path().string() };
     runOptions.cdiDevices = { "vendor.com/device=gpu1" };
 
-    auto result = opts.applyOptions(runtimeConfig, runOptions);
-    ASSERT_TRUE(result);
-    ASSERT_TRUE(opts.cdiDevices.has_value());
-    ASSERT_EQ(opts.cdiDevices->size(), 1);
-    EXPECT_EQ(opts.cdiDevices->at(0).name, "gpu1");
+    auto result = runtime::resolveCdiDevices({}, runtimeConfig, runOptions);
+    ASSERT_TRUE(result) << result.error().message();
+    ASSERT_TRUE(result->has_value());
+    ASSERT_EQ((*result)->size(), 1);
+    EXPECT_EQ((*result)->at(0).name, "gpu1");
 }
 
-TEST(ResolveOptionsTest, ApplyOptionsAutoDetectsNvidiaCdiDevice)
+TEST(CdiConfigTest, AutoDetectsNvidiaCdiDevice)
 {
     TempDir tempDir;
     const auto specPath = tempDir.path() / "nvidia.yaml";
@@ -1086,17 +1079,15 @@ devices:
 )";
     spec.close();
 
-    ResolveOptions opts;
-
     cli::RunOptions runOptions;
     runOptions.cdiSpecDir = { tempDir.path().string() };
 
-    auto result = opts.applyOptions(std::nullopt, runOptions);
-    ASSERT_TRUE(result);
-    ASSERT_TRUE(opts.cdiDevices.has_value());
-    ASSERT_EQ(opts.cdiDevices->size(), 1);
-    EXPECT_EQ(opts.cdiDevices->at(0).kind, "nvidia.com/gpu");
-    EXPECT_EQ(opts.cdiDevices->at(0).name, "all");
+    auto result = runtime::resolveCdiDevices({}, std::nullopt, runOptions);
+    ASSERT_TRUE(result) << result.error().message();
+    ASSERT_TRUE(result->has_value());
+    ASSERT_EQ((*result)->size(), 1);
+    EXPECT_EQ((*result)->at(0).kind, "nvidia.com/gpu");
+    EXPECT_EQ((*result)->at(0).name, "all");
 }
 
 TEST(ResolveOptionsTest, ApplyCliRunOptionsSetsFields)
@@ -1108,12 +1099,10 @@ TEST(ResolveOptionsTest, ApplyCliRunOptionsSetsFields)
     runOptions.runtime = "org.deepin.runtime/23.0.0";
     runOptions.extensions = { "org.deepin.extension1", "org.deepin.extension2" };
     runOptions.instance = "test-instance";
-    runOptions.cdiSpecDir = { "/tmp/cdi" };
 
     auto result = opts.applyCliRunOptions(runOptions);
     ASSERT_TRUE(result);
     EXPECT_EQ(opts.baseRef.value(), "org.deepin.base/23.0.0");
-    EXPECT_EQ(opts.cdiSpecDirs, std::vector<std::string>{ "/tmp/cdi" });
     EXPECT_EQ(opts.runtimeRef.value(), "org.deepin.runtime/23.0.0");
     ASSERT_TRUE(opts.extensionRefs.has_value());
     EXPECT_EQ(opts.extensionRefs->size(), 2);

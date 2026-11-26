@@ -634,9 +634,6 @@ auto ContainerBuilder::configureRunContainer(PreparedContainer &prepared,
       .bindHostRoot()
       .bindHostStatics()
       .bindHome(homePath)
-      .enablePrivateDir()
-      .mapPrivate((homePath / ".ssh").string(), true)
-      .mapPrivate((homePath / ".gnupg").string(), true)
       .bindIPC()
       .forwardDefaultEnv();
 

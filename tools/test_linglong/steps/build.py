@@ -43,7 +43,7 @@ class BuildSteps:
         self._pin_project_base(DEMO_PROJECT_DIR)
 
     @staticmethod
-    def _pin_project_base(project_dir: str,
+    def _pin_project_base(project_dir: str | Path,
                           want: str = "org.deepin.base/25.2.2") -> None:
         """把工程 linglong.yaml 里的 base 固定成冒烟仓库里有的版本。"""
         yaml_path = Path(project_dir) / "linglong.yaml"
@@ -713,6 +713,12 @@ class BuildSteps:
             if r.returncode != 0:
                 raise AssertionError(
                     f"ll-builder create {app_id} 失败: {r.stderr[:200]}")
+
+            # `ll-builder create` 的模板 base 还是 25.2.1，而冒烟仓库只有
+            # 25.2.2 线。demo 工程在 create_demo_project() 里 pin 过，
+            # 这个探针工程同样要 pin；否则在全新构建缓存上构建会报
+            # "stage pull dependency error"（code 2104）。
+            self._pin_project_base(workdir / app_id)
 
             os.chdir(app_id)
             # 这里要真构建并提交（不能加 --skip-commit-output），

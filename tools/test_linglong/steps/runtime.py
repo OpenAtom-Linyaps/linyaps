@@ -1541,30 +1541,42 @@ class RuntimeSteps:
     #    导致 DNS 失效、ll-cli search 报 code 3001（已发生过并修复）。
     def test_display_env_branches(self):
         self._ensure_calendar_installed()
-        cases = (
-            ("XAUTHORITY 假路径", {"XAUTHORITY": "/tmp/smoke-no-such-xauth"}),
-            ("XAUTHORITY 空", {"XAUTHORITY": ""}),
-            ("XAUTHORITY 未设", {"XAUTHORITY": None}),
-            ("WAYLAND_DISPLAY 设", {"WAYLAND_DISPLAY": "wayland-0"}),
-            ("WAYLAND_DISPLAY 空", {"WAYLAND_DISPLAY": ""}),
-            ("WAYLAND_DISPLAY 未设", {"WAYLAND_DISPLAY": None}),
-            ("TZDIR 有效", {"TZDIR": "/usr/share/zoneinfo"}),
-            ("TZDIR 无效", {"TZDIR": "/nonexistent-zoneinfo"}),
-            ("TZDIR 空", {"TZDIR": ""}),
-            ("XDG_RUNTIME_DIR", {"XDG_RUNTIME_DIR": "/run/user/1001"}),
-            ("会话总线",
-             {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1001/bus"}),
-            ("DISPLAY 未设", {"DISPLAY": None}),
-        )
-        for name, env in cases:
-            code, out = self._pty_ll_cli(
-                "run", CALENDAR_APP_ID, "--", "/bin/echo", "ENV", timeout=60,
-                env=env)
-            if code < 0:
-                raise AssertionError(f"环境分支（{name}）崩溃了")
-            if "ENV" not in out:
-                raise AssertionError(
-                    f"环境分支（{name}）没有跑到命令: {out[:200]!r}")
+        # 这个用例只需要一个「存在、可写、但不是默认值」的 XDG_RUNTIME_DIR。
+        # 原来写死 /run/user/1001（上游 CI 跑套件的用户 uid）；换到容器或
+        # 别的 uid 上该目录不存在，ll-cli 建 bundle 目录时直接 EACCES：
+        #   Error 13: failed to create container context of <id>
+        # 用 mkdtemp 造一个 0700 的临时目录，覆盖同一个代码分支且不依赖 uid。
+        # 前缀取短一点：容器 ID 是 64 位十六进制，socket 路径有 108 字节上限。
+        alt_runtime_dir = Path(tempfile.mkdtemp(prefix="llrt-"))
+        try:
+            cases = (
+                ("XAUTHORITY 假路径", {"XAUTHORITY": "/tmp/smoke-no-such-xauth"}),
+                ("XAUTHORITY 空", {"XAUTHORITY": ""}),
+                ("XAUTHORITY 未设", {"XAUTHORITY": None}),
+                ("WAYLAND_DISPLAY 设", {"WAYLAND_DISPLAY": "wayland-0"}),
+                ("WAYLAND_DISPLAY 空", {"WAYLAND_DISPLAY": ""}),
+                ("WAYLAND_DISPLAY 未设", {"WAYLAND_DISPLAY": None}),
+                ("TZDIR 有效", {"TZDIR": "/usr/share/zoneinfo"}),
+                ("TZDIR 无效", {"TZDIR": "/nonexistent-zoneinfo"}),
+                ("TZDIR 空", {"TZDIR": ""}),
+                ("XDG_RUNTIME_DIR",
+                 {"XDG_RUNTIME_DIR": alt_runtime_dir.as_posix()}),
+                ("会话总线",
+                 {"DBUS_SESSION_BUS_ADDRESS":
+                  f"unix:path={alt_runtime_dir.as_posix()}/bus"}),
+                ("DISPLAY 未设", {"DISPLAY": None}),
+            )
+            for name, env in cases:
+                code, out = self._pty_ll_cli(
+                    "run", CALENDAR_APP_ID, "--", "/bin/echo", "ENV", timeout=60,
+                    env=env)
+                if code < 0:
+                    raise AssertionError(f"环境分支（{name}）崩溃了")
+                if "ENV" not in out:
+                    raise AssertionError(
+                        f"环境分支（{name}）没有跑到命令: {out[:200]!r}")
+        finally:
+            shutil.rmtree(alt_runtime_dir, ignore_errors=True)
 
     # ── Test: 隐藏的运行与卸载选项 ──
     #

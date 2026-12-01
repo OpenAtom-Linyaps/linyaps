@@ -220,6 +220,19 @@ class SmokeTestBase:
                 names.append(parts[0])
         return names
 
+    @staticmethod
+    def _builder_cache_dir() -> Path:
+        """ll-builder 的缓存根目录（遵循 XDG_CACHE_HOME）。
+
+        ll-builder 自己按 XDG_CACHE_HOME 决定缓存位置；冒烟里数对象、读
+        states.json、列构建仓库 remote 也必须走同一套规则。写死
+        ~/.cache/linglong-builder 时，只要 XDG_CACHE_HOME 被指到 tmpfs
+        （容器/CI 的常见做法），套件就会去一个空目录里数对象，表现为
+        "#84 不带 --no-clean-objects 时对象数没有减少" 一类的假失败。
+        """
+        cache_home = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+        return Path(cache_home) / "linglong-builder"
+
     def _ostree_remote_names(self, cmd_type: str = "ll-cli") -> set:
         """ostree 里实际存在的 remote 名。
 
@@ -234,9 +247,9 @@ class SmokeTestBase:
                 ["ostree", "remote", "list", "--repo", "/var/lib/linglong/repo"],
                 sudo=True, check=False)
         else:
-            # ll-builder 的仓库根是 ~/.cache/linglong-builder，
+            # ll-builder 的仓库根是 XDG_CACHE_HOME/linglong-builder，
             # ostree 库在它下面的 repo/ 子目录里。
-            base = Path.home() / ".cache/linglong-builder"
+            base = self._builder_cache_dir()
             repo_dir = base / "repo" if (base / "repo").is_dir() else base
             r = self._run_cmd(
                 ["ostree", "remote", "list", "--repo", str(repo_dir)],
@@ -1036,7 +1049,7 @@ class SmokeTestBase:
 
         返回 True 表示改过 states.json。
         """
-        repo_root = Path.home() / ".cache" / "linglong-builder"
+        repo_root = self._builder_cache_dir()
         states = repo_root / "states.json"
         objects = repo_root / "repo" / "objects"
         if not states.exists() or not objects.is_dir():

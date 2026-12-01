@@ -8,6 +8,7 @@
 
 #include "linglong/common/global/initialize.h"
 #include "linglong/utils/env.h"
+#include "linglong/utils/finally/finally.h"
 
 using namespace linglong::common::global;
 using linglong::utils::EnvironmentVariableGuard;
@@ -38,6 +39,10 @@ TEST(ApplicationInitialize, RunsWithoutCrashing)
 
 TEST(InitLogSystem, ParsesEnvironment)
 {
+    const auto savedLogger = linglong::utils::log::g_logger;
+    const auto restoreLogger = linglong::utils::finally::finally([savedLogger] {
+        linglong::utils::log::g_logger = savedLogger;
+    });
     EnvironmentVariableGuard levelGuard("LINYAPS_LOG_LEVEL", "debug");
     EnvironmentVariableGuard backendGuard("LINYAPS_LOG_BACKEND", "console,journal");
     initLinyapsLogSystem(linglong::utils::log::LogBackend::None);
@@ -46,6 +51,10 @@ TEST(InitLogSystem, ParsesEnvironment)
 
 TEST(InitLogSystem, InvalidLevelFallsBackToDefault)
 {
+    const auto savedLogger = linglong::utils::log::g_logger;
+    const auto restoreLogger = linglong::utils::finally::finally([savedLogger] {
+        linglong::utils::log::g_logger = savedLogger;
+    });
     EnvironmentVariableGuard levelGuard("LINYAPS_LOG_LEVEL", "bogus");
     EnvironmentVariableGuard backendGuard("LINYAPS_LOG_BACKEND", "bogus");
     initLinyapsLogSystem(linglong::utils::log::LogBackend::Journal);

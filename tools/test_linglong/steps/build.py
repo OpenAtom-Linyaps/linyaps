@@ -692,7 +692,7 @@ class BuildSteps:
     def test_builder_remove_no_clean_objects(self):
         app_id = "org.deepin.cleanobjprobe"
         workdir = Path(tempfile.mkdtemp(prefix="ll-cleanobj-"))
-        objects_dir = Path.home() / ".cache/linglong-builder/repo/objects"
+        objects_dir = self._builder_cache_dir() / "repo" / "objects"
 
         def count_objects() -> int:
             return sum(1 for p in objects_dir.rglob("*") if p.is_file())

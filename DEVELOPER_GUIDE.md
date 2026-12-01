@@ -4,7 +4,7 @@
 
 Before building Linglong, ensure the following dependencies are installed:
 
-- cmake
+- cmake (>= 3.25.0)
 - debhelper-compat (= 12)
 - intltool
 - libcap-dev
@@ -13,6 +13,7 @@ Before building Linglong, ensure the following dependencies are installed:
 - libdeflate-dev
 - libelf-dev
 - libexpected-dev (>= 1.0.0~dfsg-2~bpo10+1)
+- libfmt-dev (>= 5.2.1; optional, bundled fmt is used when unavailable)
 - libfuse3-dev
 - libglib2.0-dev
 - libgmock-dev
@@ -37,6 +38,8 @@ Before building Linglong, ensure the following dependencies are installed:
 For running the unit tests (`ll-tests`) you also need:
 
 - `erofs-utils` (provides `mkfs.erofs`, used by the `LayerPackagerTest` and `UabFileTest` suite setup)
+
+`libgtest-dev` and `libgmock-dev` are only required when `ENABLE_TESTING=ON`, which is the default. To enable Wayland security-context support, also install `libwayland-dev` and `wayland-protocols` and configure with `LINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT=ON`.
 
 Linglong uses [cmake presets]. To build and install:
 
@@ -97,9 +100,9 @@ See [CPM.cmake] README for more information.
 
 ## Code Style & Pre-commit
 
-Linglong uses [clang-format] for C/C++ code style; the rules live in
-[`.clang-format`](.clang-format). Before committing C/C++ changes, run clang-format
-on the files you touched:
+Linglong uses [clang-format] for C/C++ code style, with the rules defined in
+the repository-level clang-format configuration file. Before committing C/C++
+changes, run clang-format on the files you touched:
 
 ```bash
 clang-format -i --sort-includes --style=file path/to/file.cpp

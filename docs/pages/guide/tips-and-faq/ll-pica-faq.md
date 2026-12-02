@@ -1,3 +1,6 @@
+---
+description: "常见问题：ll-pica 转换 deb 包时的依赖与配置处理"
+---
 # 常见问题
 
 1. ll-pica 生成的 linglong.yaml 文件的默认配置在哪里？

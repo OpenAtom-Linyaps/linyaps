@@ -1,3 +1,6 @@
+---
+description: "ll-cli-repo - 显示或修改当前使用的仓库信息"
+---
 % ll-cli-repo 1
 
 ## NAME

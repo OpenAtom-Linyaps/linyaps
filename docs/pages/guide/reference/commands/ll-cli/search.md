@@ -1,3 +1,6 @@
+---
+description: "ll-cli-search - 从远程仓库中搜索包含指定关键词的应用程序/运行时"
+---
 % ll-cli-search 1
 
 ## NAME

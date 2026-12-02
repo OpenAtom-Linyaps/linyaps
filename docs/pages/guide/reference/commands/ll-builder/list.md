@@ -1,3 +1,6 @@
+---
+description: "ll-builder-list - 列出已构建的应用程序"
+---
 % ll-builder-list 1
 
 ## NAME

@@ -1,3 +1,6 @@
+---
+description: "ll-cli-ps - 列出正在运行的应用程序"
+---
 % ll-cli-ps 1
 
 ## NAME

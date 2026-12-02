@@ -1,3 +1,6 @@
+---
+description: "ll-cli-install - 安装应用程序或运行时"
+---
 % ll-cli-install 1
 
 ## NAME

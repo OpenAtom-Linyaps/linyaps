@@ -1,3 +1,6 @@
+---
+description: "ll-pica-init - 初始化转换包的配置信息"
+---
 % ll-pica-init 1
 
 ## NAME

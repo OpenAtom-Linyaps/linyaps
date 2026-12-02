@@ -1,3 +1,6 @@
+---
+description: "ll-builder-repo - 显示和管理仓库"
+---
 % ll-builder-repo 1
 
 ## NAME

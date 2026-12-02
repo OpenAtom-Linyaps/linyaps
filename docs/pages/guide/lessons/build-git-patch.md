@@ -1,3 +1,6 @@
+---
+description: "教程：把 linglong.yaml 改造成可自动化构建的版本，并验证本地构建结果"
+---
 # 将基于Qt5的开源应用--qBittorrent 适配为支持自动化的玲珑应用构建工程
 
 书接上文, 我们继续探讨如何将 `linglong.yaml` 适配为支持自动构建的版本

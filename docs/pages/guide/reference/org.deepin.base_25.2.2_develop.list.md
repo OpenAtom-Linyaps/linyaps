@@ -1,3 +1,6 @@
+---
+description: "org.deepin.base 25.2.2 的开发期依赖包清单（含包名与版本号）"
+---
 # org.deepin.base 25.2.2 Develop Packages
 
 ```text

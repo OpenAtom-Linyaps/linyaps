@@ -1,3 +1,6 @@
+---
+description: "ll-cli-list - 列出已安装的应用程序或运行时"
+---
 % ll-cli-list 1
 
 ## NAME

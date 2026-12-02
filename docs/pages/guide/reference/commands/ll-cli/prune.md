@@ -1,3 +1,6 @@
+---
+description: "ll-cli-prune - 移除未使用的最小系统或运行时"
+---
 % ll-cli-prune 1
 
 ## NAME

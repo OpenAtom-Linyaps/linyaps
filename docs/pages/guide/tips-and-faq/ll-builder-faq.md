@@ -1,3 +1,6 @@
+---
+description: "常见构建问题：链接库路径、cmake 构建失败、构建依赖缺失等"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

@@ -1,3 +1,6 @@
+---
+description: "ll-cli-upgrade - 升级应用程序或运行时"
+---
 % ll-cli-upgrade 1
 
 ## NAME

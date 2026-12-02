@@ -1,3 +1,6 @@
+---
+description: "ll-pica-adep - 给 linglong.yaml 文件添加包依赖"
+---
 % ll-pica-adep 1
 
 ## NAME

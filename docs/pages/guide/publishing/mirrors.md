@@ -1,3 +1,6 @@
+---
+description: "在ll-cli和ll-builder中添加了enable-mirror和disable-mirror命令，用于启用和禁用镜像功能"
+---
 # 玲珑仓库 mirror 功能设计
 
 在ll-cli和ll-builder中添加了enable-mirror和disable-mirror命令，用于启用和禁用镜像功能。

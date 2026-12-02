@@ -1,3 +1,6 @@
+---
+description: "ll-cli - 如意玲珑命令行工具，用于管理应用程序和运行时"
+---
 % ll-cli 1
 
 ## NAME

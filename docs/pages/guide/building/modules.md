@@ -1,3 +1,6 @@
+---
+description: "说明模块拆分、模块文件、保留模块及模块的构建和安装"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

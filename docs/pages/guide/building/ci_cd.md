@@ -1,3 +1,6 @@
+---
+description: "本章介绍如何通过 GitHub Actions 和 Docker 两种方式自动化构建玲珑应用"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

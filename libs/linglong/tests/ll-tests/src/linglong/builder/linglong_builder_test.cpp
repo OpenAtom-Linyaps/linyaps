@@ -1405,7 +1405,8 @@ TEST(LinglongBuilder, BuildDependsScriptContainsAptPackages)
     ASSERT_TRUE(result) << result.error().message();
     EXPECT_TRUE(*result);
     const auto script = readTextFile(workingDir.path() / "linglong" / "buildext.sh");
-    EXPECT_THAT(script, ::testing::HasSubstr("apt -y install cmake ninja-build"));
+    EXPECT_THAT(script,
+                ::testing::HasSubstr("apt -y install --no-install-recommends cmake ninja-build"));
 }
 
 TEST(LinglongBuilder, DependsScriptContainsAptPackages)
@@ -1432,7 +1433,8 @@ TEST(LinglongBuilder, DependsScriptContainsAptPackages)
     EXPECT_TRUE(*result);
     const auto script = readTextFile(workingDir.path() / "linglong" / "buildext.sh");
     EXPECT_THAT(script,
-                ::testing::HasSubstr("apt -o APT::Sandbox::User=root -y install libfoo libbar"));
+                ::testing::HasSubstr("apt -o APT::Sandbox::User=root -y install "
+                                     "--no-install-recommends libfoo libbar"));
 }
 
 TEST(LinglongBuilder, DependsScriptsReturnFalseWithoutBuildExtension)

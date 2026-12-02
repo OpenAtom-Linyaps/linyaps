@@ -2569,7 +2569,7 @@ utils::error::Result<bool> Builder::generateBuildDependsScript() noexcept
                     content.append("echo 'APT::Sandbox::User \"root\";' > "
                                    "/etc/apt/apt.conf.d/99linglong-builder.conf\n");
                     content.append("apt update\n");
-                    content.append("apt -y install");
+                    content.append("apt -y install --no-install-recommends");
                     content.append(packages);
                     content.append("\n");
                 }
@@ -2607,7 +2607,8 @@ utils::error::Result<bool> Builder::generateDependsScript() noexcept
 
                 if (!packages.empty()) {
                     content.append("apt -o APT::Sandbox::User=root update || echo \"$?\"\n");
-                    content.append("apt -o APT::Sandbox::User=root -y install");
+                    content.append(
+                      "apt -o APT::Sandbox::User=root -y install --no-install-recommends");
                     content.append(packages);
                     content.append(" || echo \"$?\"\n");
                 }

@@ -1,3 +1,6 @@
+---
+description: "org.deepin.foundation 20.0.0 的开发期依赖包清单（含包名与版本号）"
+---
 # org.deepin.foundation 20.0.0 Develop Packages
 
 ```text

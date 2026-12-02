@@ -1,3 +1,6 @@
+---
+description: "介绍仓库类型及在不同 Linux 发行版中的安装方法"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

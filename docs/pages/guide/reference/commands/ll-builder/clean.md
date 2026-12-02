@@ -1,3 +1,6 @@
+---
+description: "ll-builder-clean - 清理构建产物"
+---
 % ll-builder-clean 1
 
 ## NAME

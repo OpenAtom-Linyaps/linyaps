@@ -1,3 +1,6 @@
+---
+description: "常见运行问题：/usr/share 读取失败、缺字体库、runtime 内容、Qt/DTK 依赖等"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

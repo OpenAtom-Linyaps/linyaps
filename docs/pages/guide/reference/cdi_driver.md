@@ -1,3 +1,6 @@
+---
+description: "本文介绍 CDI 的基本概念、玲珑中的设备接入流程，以及驱动适配方如何编写配置、生成规范并验证应用中的设备访问"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

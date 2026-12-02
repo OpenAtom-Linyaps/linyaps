@@ -1,3 +1,6 @@
+---
+description: "ll-pica-flatpak - 将 Flatpak 应用转换为玲珑应用"
+---
 % ll-pica-flatpak 1
 
 ## NAME

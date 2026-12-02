@@ -1,3 +1,6 @@
+---
+description: "组件：组件通常等同于其他系统中的 artifacts/component/module/package 等，在玲珑中，我们使用 layer 来表示一个组件"
+---
 # 引用（Ref）
 
 ## 定义

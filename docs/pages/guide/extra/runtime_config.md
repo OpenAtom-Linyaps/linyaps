@@ -1,3 +1,6 @@
+---
+description: "说明运行配置的位置、加载顺序、完整示例和字段含义"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

@@ -1,3 +1,6 @@
+---
+description: "ll-cli-info - 显示已安装的应用程序或运行时的信息"
+---
 % ll-cli-info 1
 
 ## NAME

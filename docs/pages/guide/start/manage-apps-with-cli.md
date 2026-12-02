@@ -1,3 +1,6 @@
+---
+description: "介绍应用的安装、查看、升级、卸载及运行进程管理"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

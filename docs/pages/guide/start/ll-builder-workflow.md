@@ -1,3 +1,6 @@
+---
+description: "介绍项目创建、配置、构建、调试验证、导出和推送流程"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

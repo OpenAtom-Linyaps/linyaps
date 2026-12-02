@@ -1,3 +1,6 @@
+---
+description: "ll-builder-create - 创建如意玲珑构建模板"
+---
 % ll-builder-create 1
 
 ## NAME

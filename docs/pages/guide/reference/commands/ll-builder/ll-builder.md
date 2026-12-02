@@ -1,3 +1,6 @@
+---
+description: "ll-builder - 如意玲珑应用构建工具"
+---
 % ll-builder 1
 
 ## NAME

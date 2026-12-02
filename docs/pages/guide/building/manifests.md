@@ -1,3 +1,6 @@
+---
+description: "linglong.yaml 是如意玲珑项目的描述文件，记录构建所需信息"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

@@ -1,3 +1,6 @@
+---
+description: "ll-builder-generate-lockfile - 生成构建资源 lock 文件"
+---
 % ll-builder-generate-lockfile 1
 
 ## NAME

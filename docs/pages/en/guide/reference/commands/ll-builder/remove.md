@@ -1,3 +1,6 @@
+---
+description: "ll-builder-remove - Remove built applications"
+---
 % ll-builder-remove 1
 
 ## NAME

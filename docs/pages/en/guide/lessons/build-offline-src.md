@@ -1,3 +1,6 @@
+---
+description: "Tutorial: preparing sources and dependencies for an offline Linglong build"
+---
 # Adapting Qt5-based Open Source Application--qBittorrent to Support Automated Linyaps Application Build Project
 
 After learning from the previous chapter "Compiling Qt5-based Open Source Application--qBittorrent in Linyaps Container", we have roughly understood how to compile the Qt5-based open source application--qBittorrent project source code into executable binary program files in the Linyaps container.

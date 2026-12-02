@@ -1,3 +1,6 @@
+---
+description: "CDI basics, the device-injection flow in Linglong, and writing, generating, and validating driver configurations"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

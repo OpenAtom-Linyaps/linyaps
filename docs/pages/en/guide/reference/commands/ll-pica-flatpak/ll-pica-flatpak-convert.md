@@ -1,3 +1,6 @@
+---
+description: "ll-pica-flatpak-convert - Convert Flatpak applications to Linyaps applications"
+---
 % ll-pica-flatpak-convert 1
 
 ## NAME

@@ -1,3 +1,6 @@
+---
+description: "Splitting a project into modules, module files, keeping modules, and building and installing them"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

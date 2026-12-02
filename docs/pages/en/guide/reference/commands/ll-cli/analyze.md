@@ -1,3 +1,6 @@
+---
+description: "ll-cli-analyze - Analyze installed applications"
+---
 % ll-cli-analyze 1
 
 ## NAME

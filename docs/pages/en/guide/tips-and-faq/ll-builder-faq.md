@@ -1,3 +1,6 @@
+---
+description: "Common build issues: link library paths, cmake build failures, missing build dependencies"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

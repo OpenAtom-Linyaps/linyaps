@@ -1,3 +1,6 @@
+---
+description: "How the runtime prepares the rootfs inside ll-box, following the OCI runtime spec"
+---
 # Root Filesystem (Rootfs)
 
 As per the OCI runtime specification, the runtime starts from a rootfs, but in Linyaps, it prepares rootfs in ll-box. Therefore, we put the information for constructing rootfs in annotations to ll-box.

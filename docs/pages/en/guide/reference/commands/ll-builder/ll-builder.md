@@ -1,3 +1,6 @@
+---
+description: "ll-builder - Linyaps application build tool"
+---
 % ll-builder 1
 
 ## NAME

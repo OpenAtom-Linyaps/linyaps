@@ -1,3 +1,6 @@
+---
+description: "ll-pica-init - Initialize conversion package configuration information"
+---
 % ll-pica-init 1
 
 ## NAME

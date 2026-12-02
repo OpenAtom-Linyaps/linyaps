@@ -1,3 +1,6 @@
+---
+description: "ll-cli-list - List installed applications or runtimes"
+---
 % ll-cli-list 1
 
 ## NAME

@@ -1,3 +1,6 @@
+---
+description: "ll-cli-enter - Execute commands in the currently running sandbox"
+---
 % ll-cli-enter 1
 
 ## NAME

@@ -1,3 +1,6 @@
+---
+description: "Automating Linglong app builds with GitHub Actions and Docker"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

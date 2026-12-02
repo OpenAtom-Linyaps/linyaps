@@ -1,3 +1,6 @@
+---
+description: "The enable-mirror and disable-mirror commands for ll-cli and ll-builder"
+---
 # Linyaps Repository Mirror Function Design
 
 The `enable-mirror` and `disable-mirror` commands have been added to ll-cli and ll-builder to enable and disable mirror functionality.

@@ -1,3 +1,6 @@
+---
+description: "ll-appimage-convert - Convert AppImage packages to Linyaps package format"
+---
 % ll-appimage-convert 1
 
 ## NAME

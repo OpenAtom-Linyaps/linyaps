@@ -1,3 +1,6 @@
+---
+description: "Ref: what a component is, and how Linglong represents one as a layer"
+---
 # Reference (Ref)
 
 ## Definition

@@ -1,3 +1,6 @@
+---
+description: "linglong.yaml is the project description file that records everything needed for a build"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

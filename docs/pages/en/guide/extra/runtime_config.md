@@ -1,3 +1,6 @@
+---
+description: "Run configuration location, load order, a full example, and the meaning of each field"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

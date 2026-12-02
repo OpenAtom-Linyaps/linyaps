@@ -1,3 +1,6 @@
+---
+description: "ll-builder-update-lockfile - Update a build resource lock file"
+---
 % ll-builder-update-lockfile 1
 
 ## NAME

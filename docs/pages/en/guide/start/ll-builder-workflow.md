@@ -1,3 +1,6 @@
+---
+description: "The ll-builder workflow: create, configure, build, debug, export, and push"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

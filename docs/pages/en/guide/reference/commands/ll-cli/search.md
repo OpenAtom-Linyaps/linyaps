@@ -1,3 +1,6 @@
+---
+description: "ll-cli-search - Search for applications/runtimes containing specified keywords from remote repositories"
+---
 % ll-cli-search 1
 
 ## NAME

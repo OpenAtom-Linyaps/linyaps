@@ -1,3 +1,6 @@
+---
+description: "Tutorial: preparation before building — project materials, layout, and the basics"
+---
 # Basic Knowledge of Linyaps Application Build Projects
 
 Before officially starting to build a Linyaps application project, we need to have a certain understanding of the basic knowledge regarding Linyaps application building. This will help us better decide what materials to prepare and what types of operations to perform before starting the build project.

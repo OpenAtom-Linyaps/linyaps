@@ -1,3 +1,6 @@
+---
+description: "Tutorial: building the Qt5 open-source application qBittorrent inside a Linglong container"
+---
 # Compiling Qt5-Based Open Source Application -- qBittorrent in Linyaps Container
 
 After learning the `Basic Knowledge of Linyaps Application Build Projects` in the previous chapter, we are about to enter the practical classroom and use the knowledge we have learned to officially build a Linyaps application.

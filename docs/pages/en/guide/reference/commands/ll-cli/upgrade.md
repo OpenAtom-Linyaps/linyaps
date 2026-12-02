@@ -1,3 +1,6 @@
+---
+description: "ll-cli-upgrade - Upgrade applications or runtimes"
+---
 % ll-cli-upgrade 1
 
 ## NAME

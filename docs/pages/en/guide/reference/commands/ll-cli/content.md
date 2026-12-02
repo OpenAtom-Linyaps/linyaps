@@ -1,3 +1,6 @@
+---
+description: "ll-cli-content - Display application exported files"
+---
 % ll-cli-content 1
 
 ## NAME

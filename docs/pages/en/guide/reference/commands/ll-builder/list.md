@@ -1,3 +1,6 @@
+---
+description: "ll-builder-list - List built applications"
+---
 % ll-builder-list 1
 
 ## NAME

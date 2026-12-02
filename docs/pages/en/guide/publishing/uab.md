@@ -1,3 +1,6 @@
+---
+description: "Publishing applications in the UAB format (content pending)"
+---
 # UAB Application Publishing
 
 This document supplements the relevant content for application publishing using UAB (Universal Application Bundle).

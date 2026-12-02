@@ -1,3 +1,6 @@
+---
+description: "Mounting erofs into a directory as an unprivileged user"
+---
 # System Helper
 
 Users without privileges can mount erofs filesystems to directories using the following D-Bus call:

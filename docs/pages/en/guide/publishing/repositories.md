@@ -1,3 +1,6 @@
+---
+description: "Repository configuration: adding repositories, changing priority, and removing them"
+---
 # Repositories
 
 A repository is a remote service used by Linyaps to store and distribute applications and runtime environments. Clients query package metadata from repositories and pull required content during installation. Linyaps configures a default repository during installation, and users can configure multiple official, community, or self-hosted repositories at the same time.

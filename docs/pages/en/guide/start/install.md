@@ -1,3 +1,6 @@
+---
+description: "Repository types and how to install Linglong on different Linux distributions"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

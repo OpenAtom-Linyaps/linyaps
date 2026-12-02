@@ -1,3 +1,6 @@
+---
+description: "ll-builder-generate-lockfile - Generate a build resource lock file"
+---
 % ll-builder-generate-lockfile 1
 
 ## NAME

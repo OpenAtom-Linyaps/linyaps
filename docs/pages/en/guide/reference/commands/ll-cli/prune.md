@@ -1,3 +1,6 @@
+---
+description: "ll-cli-prune - Remove unused minimal system or runtime"
+---
 % ll-cli-prune 1
 
 ## NAME

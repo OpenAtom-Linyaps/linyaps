@@ -1,3 +1,6 @@
+---
+description: "Tutorial: turning linglong.yaml into an automation-friendly build and verifying the result locally"
+---
 # Adapting Qt5-Based Open Source Application -- qBittorrent to Support Automated Linyaps Application Build Projects
 
 Continuing from the previous chapter, we will explore how to adapt the `linglong.yaml` to support automated build versions.

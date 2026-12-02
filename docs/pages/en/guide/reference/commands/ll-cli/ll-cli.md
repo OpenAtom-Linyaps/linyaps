@@ -1,3 +1,6 @@
+---
+description: "ll-cli - Linyaps command-line tool for managing applications and runtimes"
+---
 % ll-cli 1
 
 ## NAME

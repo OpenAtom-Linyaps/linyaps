@@ -1,3 +1,6 @@
+---
+description: "Linglong packaging specification: mandatory rules for naming, dependencies, build, and install (RFC 2119 wording)"
+---
 # Linyaps Application Packaging Specification
 
 The keywords **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL**[^rfc2119-keywords] in this document shall be interpreted as described in [RFC 2119][rfc-2119].

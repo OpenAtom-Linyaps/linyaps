@@ -1,3 +1,6 @@
+---
+description: "ll-builder-export - Export Linyaps layer or UAB file"
+---
 % ll-builder-export 1
 
 ## NAME

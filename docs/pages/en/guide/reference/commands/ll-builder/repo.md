@@ -1,3 +1,6 @@
+---
+description: "ll-builder-repo - Display and manage repositories"
+---
 % ll-builder-repo 1
 
 ## NAME

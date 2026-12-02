@@ -1,3 +1,6 @@
+---
+description: "Common runtime issues: /usr/share read failures, missing fonts, runtime contents, Qt/DTK dependencies"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

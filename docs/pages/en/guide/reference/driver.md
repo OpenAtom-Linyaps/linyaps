@@ -1,3 +1,6 @@
+---
+description: "Requirements for GPU acceleration when applications run in an isolated runtime environment"
+---
 # Linyaps Graphics Driver Guide
 
 The Linyaps runtime environment is isolated from the host system environment. When running Linyaps applications that require graphics hardware acceleration, two conditions must be met:

@@ -1,3 +1,6 @@
+---
+description: "ll-builder-clean - Clean build artifacts"
+---
 % ll-builder-clean 1
 
 ## NAME

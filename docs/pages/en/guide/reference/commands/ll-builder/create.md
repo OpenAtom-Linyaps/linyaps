@@ -1,3 +1,6 @@
+---
+description: "ll-builder-create - Create Linyaps build template"
+---
 % ll-builder-create 1
 
 ## NAME

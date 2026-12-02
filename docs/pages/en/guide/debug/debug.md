@@ -1,3 +1,6 @@
+---
+description: "Preparing a debug sample and debugging applications with gdb"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

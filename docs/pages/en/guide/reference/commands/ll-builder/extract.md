@@ -1,3 +1,6 @@
+---
+description: "ll-builder-extract - Extract Linyaps layer file to directory"
+---
 % ll-builder-extract 1
 
 ## NAME

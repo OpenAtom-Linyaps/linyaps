@@ -1,3 +1,6 @@
+---
+description: "ll-pica-convert - Convert deb packages to Linyaps packages"
+---
 % ll-pica-convert 1
 
 ## NAME

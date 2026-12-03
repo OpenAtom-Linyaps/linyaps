@@ -12,7 +12,7 @@
 
 #include <fmt/format.h>
 
-#if HAVE_SYSTEMD
+#if HAVE_SD_DEVICE
 #  include <systemd/sd-device.h>
 #endif
 
@@ -124,7 +124,7 @@ Result<std::vector<fs::path>> enumerateDrmNodesSysfs(const fs::path &classDirect
     return devices;
 }
 
-#if HAVE_SYSTEMD
+#if HAVE_SD_DEVICE
 Result<std::vector<fs::path>> enumerateDrmNodesSystemd()
 {
     LINGLONG_TRACE("enumerate DRM devices using systemd");
@@ -227,7 +227,7 @@ utils::error::Result<std::set<std::string>> drmNodesSysfs(const types::DrmSelect
 
 utils::error::Result<std::set<std::string>> drmNodes(const types::DrmSelector &selector)
 {
-#if HAVE_SYSTEMD
+#if HAVE_SD_DEVICE
     return selectDrmNodes(selector, enumerateDrmNodesSystemd);
 #else
     return drmNodesSysfs(selector);

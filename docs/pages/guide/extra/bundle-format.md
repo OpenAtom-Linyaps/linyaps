@@ -42,11 +42,12 @@ description: "绿色软件，指的是一些不向系统安装任何文件的二
 
 - 捆绑包是一个简单的 ELF 加载器，通过 cat 连接只读文件系统。
 - 加载器简单地调用 read_elf64 来计算只读文件系统的偏移量。
-- 加载器使用 `squashfuse -o ro,offset=xxx` 挂载只读文件系统
+- 加载器根据 bundle 格式使用 `erofsfuse` 或 `squashfuse` 挂载只读文件系统
 - 文件系统现在是只读文件系统
   - 文件系统的根目录应该包含一个名为 loader 的文件（顺便说一下，现在是 .loader）
   - 目录结构应该是：/{id}/{version}/{arch}/
-- 只读文件系统应该支持 erofs，并且可能支持 squashfs
+- 只读文件系统支持 erofs 和 squashfs，具体格式记录在 `linglong.meta` 的
+  `sections.bundleFormat` 字段中；缺少该字段时按 erofs 处理
 
 文件系统的完整示例是：
 

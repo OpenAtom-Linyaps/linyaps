@@ -71,7 +71,7 @@ _ll_builder_complete() {
         fi
         ;;
     export)
-        local export_options="-f --file -z --compressor --icon --layer --uabx --loader --no-develop -o --output --ref --modules"
+        local export_options="-f --file -z --compressor --compression-level --bundle-format --icon --layer --uabx --loader --no-develop -o --output --ref --modules"
         output_options="${common_options} ${export_options}"
 
         case ${prev} in
@@ -79,7 +79,10 @@ _ll_builder_complete() {
             output_options="$(__ll_builder_get_commited_list)"
             ;;
         -z | --compressor)
-            output_options="lz4 lzma zstd"
+            output_options="lz4 lzma zstd gzip lzo xz"
+            ;;
+        --bundle-format)
+            output_options="erofs squashfs"
             ;;
         esac
         ;;

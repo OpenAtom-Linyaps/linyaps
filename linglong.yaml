@@ -5,7 +5,7 @@ version: "1"
 package:
   id: cn.org.linyaps.builder.utils
   name: ll-builder-utils
-  version: 0.0.4.1
+  version: 0.0.4.2
   kind: app
   description: |
     Utils for ll-builder
@@ -16,6 +16,14 @@ sources:
     url: https://github.com/erofs/erofs-utils/archive/refs/tags/v1.8.6.tar.gz
     digest: 5b221dc3fd6d151425b30534ede46fb7a90dc233a8659cba0372796b0a066547
     name: erofs-utils
+  - kind: archive
+    url: https://github.com/vasi/squashfuse/archive/refs/tags/0.6.5.tar.gz
+    digest: d7c324bd320c4e36de72b2b9db1d5c04c7c04ec57b03c29c7a4870e1ec58a018
+    name: squashfuse
+  - kind: archive
+    url: https://github.com/plougher/squashfs-tools/archive/refs/tags/4.7.5.tar.gz
+    digest: 547b7b7f4d2e44bf91b6fc554664850c69563701deab9fd9cd7e21f694c88ea6
+    name: squashfs-tools
   - kind: archive
     url: https://github.com/libfuse/libfuse/releases/download/fuse-3.17.1/fuse-3.17.1.tar.gz
     digest: 2d8ae87a4525fbfa1db5e5eb010ff6f38140627a7004554ed88411c1843d51b2
@@ -44,6 +52,33 @@ build: |
   make -j$(nproc)
   make install
 
+  # build squashfuse static libraries
+  cd /project/linglong/sources/squashfuse/squashfuse-0.6.5
+  ./autogen.sh
+  ./configure --disable-shared --enable-static
+  grep -q '#define HAVE_LZO_LZO1X_H 1' config.h
+  make -j$(nproc)
+  make install
+  sed -i 's/^Requires.private: fuse$/Requires.private: fuse3/' /usr/local/lib/pkgconfig/squashfuse_ll.pc
+  PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --exists squashfuse_ll
+
+  (
+    cd /project/linglong/sources/squashfs-tools/squashfs-tools-4.7.5/squashfs-tools
+    export CONFIG=1
+    export GZIP_SUPPORT=1
+    export XZ_SUPPORT=1
+    export LZO_SUPPORT=1
+    export LZ4_SUPPORT=1
+    export ZSTD_SUPPORT=1
+    export LZMA_XZ_SUPPORT=1
+    export COMP_DEFAULT=lz4
+    export LDFLAGS=-static
+    make -j$(nproc) mksquashfs
+    file mksquashfs | grep -q "statically linked" || exit 1
+    mkdir -p "$PREFIX/bin"
+    install -s -m 0755 mksquashfs "$PREFIX/bin/"
+  )
+
   # build static ll-box
   cd /project/linglong/sources/linyaps-box/linyaps-box-2.1.2/
   cmake --preset static
@@ -51,7 +86,8 @@ build: |
   cmake --install build-static --prefix=$PREFIX
 
   cd /project
-  cmake -B build-linglong -DCMAKE_BUILD_TYPE=MinSizeRel -DENABLE_CPM=false -DENABLE_TESTING=false -DBUILD_LINGLONG_BUILDER_UTILS_IN_BOX=true -DAGGRESSIVE_UAB_SIZE=ON
+  PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
+    cmake -B build-linglong -DCMAKE_BUILD_TYPE=MinSizeRel -DENABLE_CPM=false -DENABLE_TESTING=false -DBUILD_LINGLONG_BUILDER_UTILS_IN_BOX=true -DENABLE_SYSTEMD=OFF -DAGGRESSIVE_UAB_SIZE=ON
   cmake --build build-linglong -j$(nproc)
   cmake --install build-linglong --prefix=$PREFIX
   install -s -m 0755 /usr/local/bin/mkfs.erofs $PREFIX/bin/
@@ -59,6 +95,8 @@ buildext:
   apt:
     build_depends:
       [
+        autoconf,
+        automake,
         patch,
         meson,
         libtool,
@@ -70,13 +108,16 @@ buildext:
         libyaml-cpp-dev,
         liblz4-dev,
         liblzma-dev,
+        liblzo2-dev,
+        zlib1g-dev,
         libselinux1-dev,
         libpcre2-dev,
         libelf-dev,
         libcap-dev,
         libcli11-dev,
         libgtest-dev,
-        libsystemd-dev,
         libfmt-dev,
-        libexpected-dev
+        libexpected-dev,
+        libssl-dev,
+        libcurl4-openssl-dev
       ]

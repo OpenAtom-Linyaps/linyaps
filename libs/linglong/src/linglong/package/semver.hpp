@@ -129,8 +129,6 @@ public:
 
     [[nodiscard]] std::string value() const { return m_value; }
 
-    [[nodiscard]] uint64_t numeric_value() const { return parse_numeric_part(m_value); }
-
     [[nodiscard]] int compare(const prerelease_part &other) const
     {
         if (m_numeric && !other.m_numeric)

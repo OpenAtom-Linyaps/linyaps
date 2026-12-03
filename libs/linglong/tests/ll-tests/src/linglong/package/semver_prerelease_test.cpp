@@ -47,7 +47,7 @@ TEST(PrereleaseTest, NumericIdentifiersBeyondUint64ArePreserved)
 {
     const std::string number = "18446744073709551616";
     EXPECT_EQ(prerelease_descriptor::parse("alpha." + number).str(), "alpha." + number);
-    EXPECT_EQ(prerelease_part("42").numeric_value(), 42U);
+    EXPECT_EQ(prerelease_part("42").value(), "42");
     EXPECT_THROW(prerelease_descriptor::parse("alpha.0" + number), semver_exception);
 }
 

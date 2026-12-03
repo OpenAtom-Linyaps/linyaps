@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "linglong/api/types/v1/BundleFormat.hpp"
 #include "linglong/api/types/v1/UabMetaInfo.hpp"
 #include "linglong/package/elf_handler.h"
 #include "linglong/package/layer_dir.h"
@@ -56,6 +57,7 @@ public:
                                     UABPackagerMode mode) noexcept;
     void setLoader(std::filesystem::path loader) noexcept;
     void setCompressor(std::string compressor) noexcept;
+    void setBundleFormat(api::types::v1::BundleFormat format) noexcept;
     void setDefaultHeader(std::filesystem::path header) noexcept;
     void setBundleCB(
       std::function<utils::error::Result<void>(const std::filesystem::path &,
@@ -76,6 +78,7 @@ private:
     std::filesystem::path buildDir;
     std::filesystem::path loader;
     std::string compressor = "lz4";
+    api::types::v1::BundleFormat bundleFormat = api::types::v1::BundleFormat::Erofs;
     std::filesystem::path defaultHeader;
     std::function<utils::error::Result<void>(const std::filesystem::path &,
                                              const std::filesystem::path &)>

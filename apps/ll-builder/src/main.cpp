@@ -275,6 +275,9 @@ int handleExport(linglong::builder::Builder &builder, const ExportCommandOptions
         LogI("Compressor not specified, defaulting to lz4 for layer export.");
         exportOpts.compressor = "lz4";
     }
+    if (exportOpts.bundleFormat.empty()) {
+        exportOpts.bundleFormat = "erofs";
+    }
 
     if (options.layerMode) {
         auto result = builder.exportLayer(exportOpts);
@@ -611,6 +614,12 @@ You can report bugs to the linyaps team under this project: https://github.com/O
                    exportOpts.exportSpecificOptions.compressor,
                    "supported compressors are: lz4(default), lzma, zstd")
       ->type_name("X");
+    auto *bundleFormatOpt = buildExport
+                              ->add_option("--bundle-format",
+                                           exportOpts.exportSpecificOptions.bundleFormat,
+                                           "bundle filesystem format: erofs(default), squashfs")
+                              ->type_name("FORMAT")
+                              ->check(CLI::IsMember({ "erofs", "squashfs" }));
     auto *iconOpt =
       buildExport
         ->add_option("--icon", exportOpts.exportSpecificOptions.iconPath, _("Uab icon (optional)"))
@@ -619,7 +628,8 @@ You can report bugs to the linyaps team under this project: https://github.com/O
     auto *layerFlag =
       buildExport
         ->add_flag("--layer", exportOpts.layerMode, _("Export to linyaps layer file (deprecated)"))
-        ->excludes(iconOpt);
+        ->excludes(iconOpt)
+        ->excludes(bundleFormatOpt);
     auto *uabxFlag =
       buildExport->add_flag("--uabx", exportOpts.uabxMode, _("Export an executable UABX file"))
         ->excludes(layerFlag);

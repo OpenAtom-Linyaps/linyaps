@@ -32,6 +32,9 @@ ll-builder-export - 导出如意玲珑 layer 或 UAB 文件
 **-z, --compressor** _x_
 : 指定压缩算法。支持 `lz4` (UAB 默认), `lzma` (layer 默认), `zstd`
 
+**--bundle-format** _FORMAT_
+: 指定 bundle 文件系统格式，支持 `erofs` (默认) 和 `squashfs`
+
 **--icon** _file_
 : 为导出的 UABX 指定图标，必须与 `--uabx` 一起使用
 
@@ -69,6 +72,9 @@ ll-builder export --ref main:org.example.demo/1.0.0.0/x86_64
 # 导出 UAB 文件并使用 zstd 压缩
 ll-builder export -z zstd -o my-app-zstd.uab
 
+# 导出 SquashFS 格式的 UAB
+ll-builder export --bundle-format squashfs -z lz4 -o my-app-squashfs.uab
+
 ```
 
 ### 导出 exec 模式 UABX
@@ -97,7 +103,9 @@ ll-builder export --layer
 
 ## 进阶说明
 
-UAB 和 UABX 都使用 ELF header 加 EROFS bundle 的格式，但用途和内容不同。
+UAB 和 UABX 都使用 ELF header 加只读文件系统 bundle 的格式。bundle 默认使用
+EROFS，也可以通过 `--bundle-format squashfs` 选择 SquashFS。格式信息记录在
+`linglong.meta` 的 `sections.bundleFormat` 字段中；旧 UAB 缺少该字段时按 EROFS 处理。
 
 ### Distribution 模式
 

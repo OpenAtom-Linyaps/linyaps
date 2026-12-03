@@ -47,6 +47,7 @@ _ll-builder() {
                 export)
                     _arguments \
                         '(-f --file)'{-f,--file} '--icon' '--layer' '--uabx' '--loader' '--no-develop' \
+                        '--bundle-format: :(erofs squashfs)' \
                         '(-o --output)'{-o,--output} '--modules' \
                         '(-z --compressor)'{-z,--compressor}': :(lz4 lzma zstd)' \
                         '--ref: :($( _ll_builder_get_commited_list ))' \

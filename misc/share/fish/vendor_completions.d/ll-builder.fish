@@ -31,8 +31,9 @@ complete -c ll-builder -f -n "__fish_seen_subcommand_from run" -s f -l file -l m
 complete -c ll-builder -f -n "__fish_seen_subcommand_from run" -l extensions -a "(__ll_builder_get_refs)"
 
 # 6. Export options
-complete -c ll-builder -f -n "__fish_seen_subcommand_from export" -s f -l file -l icon -l layer -l uabx -l loader -l no-develop -s o -l output -l modules
+complete -c ll-builder -f -n "__fish_seen_subcommand_from export" -s f -l file -l icon -l layer -l uabx -l loader -l no-develop -l bundle-format -s o -l output -l modules
 complete -c ll-builder -f -n "__fish_seen_subcommand_from export" -s z -l compressor -a "lz4 lzma zstd"
+complete -c ll-builder -f -n "__fish_seen_subcommand_from export" -l bundle-format -a "erofs squashfs"
 complete -c ll-builder -f -n "__fish_seen_subcommand_from export" -l ref -a "(__ll_builder_get_refs)"
 
 # 7. Remove options

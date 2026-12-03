@@ -39,6 +39,9 @@ YAML 为文件软链接时，读取链接目标的内容，但资源 lock 写在
 **--version**
 : 显示版本信息
 
+**-v, --verbose**
+: 提高调试详细程度，可重复；`-v` 输出调试信息，`-vv` 额外启用调用栈回溯。
+
 ## COMMANDS
 
 | Command | Man Page                              | Description                       |

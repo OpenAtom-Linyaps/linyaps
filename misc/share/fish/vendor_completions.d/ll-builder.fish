@@ -17,6 +17,7 @@ complete -c ll-builder -n "__fish_use_subcommand" -l version
 
 complete -c ll-builder -s h -l help
 complete -c ll-builder -l help-all
+complete -c ll-builder -s v -l verbose
 
 # 3. Subcommands
 set -l cmds create build run export push import extract clean repo remove list

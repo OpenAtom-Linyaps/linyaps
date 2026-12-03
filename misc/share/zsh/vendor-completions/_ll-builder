@@ -18,6 +18,7 @@ _ll-builder() {
 
     _arguments -C \
         '--version' \
+        '(--verbose -v)'{--verbose,-v} \
         '(-h --help --help-all)'{-h,--help,--help-all} \
         '1: :->cmds' \
         '*:: :->args'

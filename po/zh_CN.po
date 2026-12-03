@@ -702,9 +702,13 @@ msgstr "使用点对点 DBus，仅在 DBus 守护程序不可用时使用"
 msgid "Use json format to output result"
 msgstr "使用json格式输出结果"
 
-#: ../apps/ll-cli/src/main.cpp:612
-msgid "Show debug info; repeat to enable backtrace"
-msgstr "显示调试信息；重复该参数可启用调用栈回溯"
+#: ../apps/ll-builder/src/main.cpp:492 ../apps/ll-cli/src/main.cpp:619
+msgid ""
+"Increase debugging verbosity; repeatable.\n"
+"-v outputs debug information; -vv also enables backtrace"
+msgstr ""
+"提高调试详细程度，可重复。\n"
+"-v 输出调试信息；-vv 额外启用调用栈回溯。"
 
 #: ../apps/ll-cli/src/main.cpp:615
 msgid "Don't output progress information"

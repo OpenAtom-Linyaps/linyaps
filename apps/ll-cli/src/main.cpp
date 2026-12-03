@@ -616,7 +616,8 @@ You can report bugs to the linyaps team under this project: https://github.com/O
     GlobalOptions globalOptions{ .verbose = 0, .noProgress = false };
     commandParser.add_flag("-v,--verbose",
                            globalOptions.verbose,
-                           _("Show debug info; repeat to enable backtrace"));
+                           _("Increase debugging verbosity; repeatable.\n"
+                             "-v outputs debug information; -vv also enables backtrace"));
     commandParser.add_flag("--no-progress",
                            globalOptions.noProgress,
                            _("Don't output progress information"));

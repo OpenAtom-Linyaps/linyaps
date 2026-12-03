@@ -42,12 +42,12 @@ _ll_builder_complete() {
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
 
     local subcommands="create build run export push import extract clean repo list remove"
-    local version_options="--version"
+    local global_options="--version -v --verbose"
     local common_options="-h --help --help-all"
 
     # 处理一级子命令及根选项补全
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        output_options="${subcommands} ${version_options} ${common_options}"
+        output_options="${subcommands} ${global_options} ${common_options}"
         COMPREPLY=($(compgen -W "${output_options}" -- "${cur}"))
         return 0
     fi

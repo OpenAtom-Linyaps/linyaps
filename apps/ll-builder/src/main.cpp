@@ -34,6 +34,7 @@
 #include <QCoreApplication>
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <list>
@@ -485,6 +486,11 @@ You can report bugs to the linyaps team under this project: https://github.com/O
     // add builder flags
     bool versionFlag = false;
     commandParser.add_flag("--version", versionFlag, _("Show version"));
+    int verbose = 0;
+    commandParser.add_flag("-v,--verbose",
+                           verbose,
+                           _("Increase debugging verbosity; repeatable.\n"
+                             "-v outputs debug information; -vv also enables backtrace"));
 
     // add builder create
     auto buildCreate =
@@ -711,6 +717,13 @@ You can report bugs to the linyaps team under this project: https://github.com/O
         std::cout << _("linyaps build tool version ") << linglong::common::versionFull()
                   << std::endl;
         return 0;
+    }
+
+    if (verbose > 0) {
+        linglong::utils::log::setLogLevel(linglong::utils::log::LogLevel::Debug);
+    }
+    if (verbose > 1) {
+        ::setenv("LINYAPS_BACKTRACE", "1", 1);
     }
 
     // command which runs container need run in new user namespace and mount namespace

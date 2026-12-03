@@ -41,7 +41,7 @@ set(LINGLONG_CDI_DRV_LIB_DIR "${_cdi_drv_default_lib_dir}" CACHE PATH
     "Target system library directory used by the CDI driver generator")
 
 get_real_target_name(CDI_DRV_TARGET linglong::cdi_drv)
-if(HAVE_SYSTEMD)
+if(HAVE_SD_DEVICE)
   target_link_libraries(${CDI_DRV_TARGET} PRIVATE PkgConfig::systemd)
 endif()
 target_compile_definitions(

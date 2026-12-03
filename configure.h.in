@@ -7,6 +7,7 @@
 #pragma once
 
 #cmakedefine01 HAVE_SYSTEMD
+#cmakedefine01 HAVE_SD_DEVICE
 
 #define BINDIR "@CMAKE_INSTALL_FULL_BINDIR@"
 #define DATADIR "@CMAKE_INSTALL_FULL_DATADIR@"

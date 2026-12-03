@@ -19,7 +19,7 @@ class MockUabFile : public package::UABFile
 public:
     // Mock virtual methods that need to be overridden for testing
     std::function<bool(const std::string &)> wrapIsFileReadableFunc;
-    std::function<utils::error::Result<void>(const std::string &)> wrapSaveErofsToFileFunc;
+    std::function<utils::error::Result<void>(const std::string &)> wrapSaveBundleToFileFunc;
     std::function<utils::error::Result<void>(const std::string &)> wrapMkdirDirFunc;
     std::function<bool(const std::string &)> wrapCheckCommandExistsFunc;
     std::function<ssize_t(int, const void *, std::size_t)> wrapWriteDataFunc;
@@ -39,10 +39,10 @@ protected:
                                       : UABFile::isFileReadable(path);
     }
 
-    utils::error::Result<void> saveErofsToFile(const std::string &path) override
+    utils::error::Result<void> saveBundleToFile(const std::string &path) override
     {
-        return wrapSaveErofsToFileFunc ? wrapSaveErofsToFileFunc(path)
-                                       : UABFile::saveErofsToFile(path);
+        return wrapSaveBundleToFileFunc ? wrapSaveBundleToFileFunc(path)
+                                        : UABFile::saveBundleToFile(path);
     }
 
     utils::error::Result<void> mkdirDir(const std::string &path) noexcept override

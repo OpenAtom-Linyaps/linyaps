@@ -30,7 +30,13 @@ ll-builder-export - Export Linyaps layer or UAB file
 : Specify the output path for the UAB file; mutually exclusive with `--layer`
 
 **-z, --compressor** _x_
-: Specify the compression algorithm. Supports `lz4` (UAB default), `lzma` (layer default), `zstd`
+: Specify the compression algorithm. Both formats default to `lz4`; EROFS also supports `lzma` and `zstd`, while SquashFS also supports `gzip`, `lzo`, `lzma`, `xz`, and `zstd`
+
+**--compression-level** _N_
+: Specify the compression level; requires an explicit `-z` and is supported only by selected format/compressor combinations
+
+**--bundle-format** _FORMAT_
+: Specify the bundle filesystem format. Supports `erofs` (default) and `squashfs`
 
 **--icon** _file_
 : Embed an icon in an exported UABX; requires `--uabx`
@@ -42,7 +48,7 @@ ll-builder-export - Export Linyaps layer or UAB file
 : Use a custom UABX loader; requires `--uabx`. When omitted, `entry.sh` is generated from the package `command` in the application root and the default loader forwards to it
 
 **--layer**
-: **(Deprecated)** Export in layer format instead of UAB; mutually exclusive with `--icon`, `--loader`, `--output`, `--ref`, and `--modules`
+: **(Deprecated)** Export in layer format instead of UAB; mutually exclusive with `--icon`, `--loader`, `--output`, `--ref`, `--modules`, `--bundle-format`, and `--compression-level`
 
 **--no-develop**
 : Do not export the `develop` module with layer files; must be used with `--layer`
@@ -68,6 +74,12 @@ ll-builder export --ref main:org.example.demo/1.0.0.0/x86_64
 
 # Export UAB file using zstd compression
 ll-builder export -z zstd -o my-app-zstd.uab
+
+# Export a SquashFS-based UAB
+ll-builder export --bundle-format squashfs -z lz4 -o my-app-squashfs.uab
+
+# Export with a SquashFS compression level
+ll-builder export --bundle-format squashfs -z gzip --compression-level 7 -o my-app-gzip.uab
 
 ```
 
@@ -97,7 +109,23 @@ ll-builder export --layer
 
 ## Advanced Notes
 
-UAB and UABX use an ELF header with an EROFS bundle, but have different purposes and contents.
+UAB and UABX use an ELF header with a read-only filesystem bundle. The bundle uses EROFS
+by default and can use SquashFS via `--bundle-format squashfs`. The format is recorded in
+`sections.bundleFormat` in `linglong.meta`; bundles without this field are treated as EROFS.
+
+SquashFS uses 1 MiB data blocks by default. Supported compression levels are:
+
+| Bundle | Compressor | Level |
+|---|---|---|
+| EROFS | `lzma` | `0-9`, `100-109` |
+| EROFS | `zstd` | `0-22` |
+| SquashFS | `gzip` | `1-9` |
+| SquashFS | `lzo` | `1-9` |
+| SquashFS | `zstd` | `1-22` |
+
+`lz4`, SquashFS `xz`, and SquashFS `lzma` do not support a numeric compression level.
+SquashFS `lzma` refers to the deprecated, kernel-unsupported LZMA1 format, which remains
+readable through the current userspace UAB paths.
 
 ### Distribution Mode
 

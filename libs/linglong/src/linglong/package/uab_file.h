@@ -61,8 +61,8 @@ private:
 
     // 判断fd是否可在其他进程读取
     virtual bool isFileReadable(const std::string &path) const;
-    // 将fd保存为文件，可以避免文件无权限的问题
-    virtual utils::error::Result<void> saveErofsToFile(const std::string &path);
+    // 将bundle section保存为文件，可以避免文件无权限的问题
+    virtual utils::error::Result<void> saveBundleToFile(const std::string &path);
     // 创建目录，用于单元测试
     virtual utils::error::Result<void> mkdirDir(const std::string &path) noexcept;
     // 判断命令是否存在

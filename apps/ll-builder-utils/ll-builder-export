@@ -1,8 +1,8 @@
-# SPDX-FileCopyrightText: 2025 UnionTech Software Technology Co., Ltd.
+#!/bin/bash
+
+# SPDX-FileCopyrightText: 2025 - 2026 UnionTech Software Technology Co., Ltd.
 #
 # SPDX-License-Identifier: LGPL-3.0-or-later
-
-#!/bin/bash
 
 # Usage: $0 [OPTIONS]
 # Options:
@@ -10,6 +10,8 @@
 # --get-loader <target_path>  拷贝预置加载器到指定路径
 # --get-box <target_path>  拷贝预置 ll-box 到指定路径
 # --packdir <dir:output_path> 打包目录到压缩文件
+# --bundle-format <erofs|squashfs> 指定 bundle 文件系统格式
+# --compression-level <N> 指定压缩等级
 
 if [ $# -eq 0 ]; then
     exit 0
@@ -21,6 +23,75 @@ APPID="cn.org.linyaps.builder.utils"
 UAB_HEADER="/opt/apps/${APPID}/files/lib/linglong/builder/uab/uab-header"
 UAB_LOADER="/opt/apps/${APPID}/files/lib/linglong/builder/uab/uab-loader"
 LL_BOX="/opt/apps/${APPID}/files/bin/ll-box"
+BUNDLE_FORMAT="erofs"
+
+is_compression_level_in_range() {
+    local level=$1
+    local min=$2
+    local max=$3
+
+    if ! [[ "$level" =~ ^0*[0-9]{1,3}$ ]]; then
+        return 1
+    fi
+
+    ((10#$level >= min && 10#$level <= max))
+}
+
+validate_compression_options() {
+    local format=$1
+    local compressor=$2
+    local level=$3
+
+    case "$format" in
+        erofs)
+            case "$compressor" in
+                lz4 | lzma | zstd) ;;
+                *)
+                    echo "unsupported EROFS compressor: $compressor" >&2
+                    return 1
+                    ;;
+            esac
+            if [ -z "$level" ]; then
+                return 0
+            fi
+            if [ "$compressor" = "lzma" ] &&
+                { is_compression_level_in_range "$level" 0 9 ||
+                    is_compression_level_in_range "$level" 100 109; }; then
+                return 0
+            fi
+            if [ "$compressor" = "zstd" ] && is_compression_level_in_range "$level" 0 22; then
+                return 0
+            fi
+            echo "compression level $level is not valid for EROFS/$compressor" >&2
+            return 1
+            ;;
+        squashfs)
+            case "$compressor" in
+                gzip | lzo | lz4 | lzma | xz | zstd) ;;
+                *)
+                    echo "unsupported SquashFS compressor: $compressor" >&2
+                    return 1
+                    ;;
+            esac
+            if [ -z "$level" ]; then
+                return 0
+            fi
+            if [ "$compressor" = "gzip" ] || [ "$compressor" = "lzo" ]; then
+                if is_compression_level_in_range "$level" 1 9; then
+                    return 0
+                fi
+            elif [ "$compressor" = "zstd" ] && is_compression_level_in_range "$level" 1 22; then
+                return 0
+            fi
+            echo "compression level $level is not valid for SquashFS/$compressor" >&2
+            return 1
+            ;;
+        *)
+            echo "unsupported bundle format: $format" >&2
+            return 1
+            ;;
+    esac
+}
 
 # 参数解析
 while [[ $# -gt 0 ]]; do
@@ -57,7 +128,23 @@ while [[ $# -gt 0 ]]; do
             IFS=':' read -r PACK_DIR OUTPUT_FILE <<< "$2"
             shift 2
             ;;
-        -z)
+        --bundle-format)
+            if [ -z "$2" ]; then
+                echo "--bundle-format need format" >&2
+                exit 1
+            fi
+            BUNDLE_FORMAT="$2"
+            shift 2
+            ;;
+        --compression-level)
+            if [ -z "$2" ]; then
+                echo "--compression-level need value" >&2
+                exit 1
+            fi
+            COMPRESSION_LEVEL="$2"
+            shift 2
+            ;;
+        -z | --compressor)
             if [ -n "$2" ]; then
                 COMPRESSOR=$2
                 shift 2
@@ -70,6 +157,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [ -n "$COMPRESSION_LEVEL" ] && ! [[ "$COMPRESSION_LEVEL" =~ ^[0-9]+$ ]]; then
+    echo "compression level must be a non-negative integer: $COMPRESSION_LEVEL" >&2
+    exit 1
+fi
 
 # copy uab-header
 if [ -n "$TARGET_HEADER" ]; then
@@ -98,23 +190,42 @@ if [ -n "$TARGET_BOX" ]; then
     fi
 fi
 
-# make erofs image
+# make bundle image
 if [ -n "$PACK_DIR" ] && [ -n "$OUTPUT_FILE" ]; then
     if [ ! -d "$PACK_DIR" ]; then
         echo "$PACK_DIR not exist" >&2
         exit 1
     fi
-    mkdir -p "$(dirname "$OUTPUT_FILE")"
-    if [ -z ${COMPRESSOR} ]; then
-        mkfs.erofs -Efragments,dedupe,ztailpacking -C1048576 -b4096 ${OUTPUT_FILE} ${PACK_DIR}
-    else
-        mkfs.erofs -z ${COMPRESSOR} -Efragments,dedupe,ztailpacking -C1048576 -b4096 ${OUTPUT_FILE} ${PACK_DIR}
-    fi
+    COMPRESSOR="${COMPRESSOR:-lz4}"
 
-    if [ $? -ne 0 ]; then
-        echo "packdir failed"
+    if ! validate_compression_options "$BUNDLE_FORMAT" "$COMPRESSOR" "$COMPRESSION_LEVEL"; then
         exit 1
     fi
+
+    mkdir -p "$(dirname "$OUTPUT_FILE")"
+    case "$BUNDLE_FORMAT" in
+        erofs)
+            EROFS_COMPRESSOR="$COMPRESSOR"
+            if [ -n "$COMPRESSION_LEVEL" ]; then
+                EROFS_COMPRESSOR="${COMPRESSOR},level=${COMPRESSION_LEVEL}"
+            fi
+            if ! mkfs.erofs -z "$EROFS_COMPRESSOR" -Efragments,dedupe,ztailpacking \
+                -C1048576 -b4096 "$OUTPUT_FILE" "$PACK_DIR"; then
+                echo "packdir failed" >&2
+                exit 1
+            fi
+            ;;
+        squashfs)
+            SQUASHFS_ARGS=(-noappend -no-progress -b 1M -comp "$COMPRESSOR")
+            if [ -n "$COMPRESSION_LEVEL" ]; then
+                SQUASHFS_ARGS+=(-Xcompression-level "$COMPRESSION_LEVEL")
+            fi
+            if ! mksquashfs "$PACK_DIR" "$OUTPUT_FILE" "${SQUASHFS_ARGS[@]}"; then
+                echo "packdir failed" >&2
+                exit 1
+            fi
+            ;;
+    esac
 fi
 
 exit 0

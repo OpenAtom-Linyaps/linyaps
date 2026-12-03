@@ -38,6 +38,9 @@
 运行单元测试（`ll-tests`）还需要安装：
 
 - `erofs-utils`（提供 `mkfs.erofs`，供 `LayerPackagerTest` 和 `UabFileTest` 测试套件初始化时使用）
+- `squashfs-tools`（提供 `mksquashfs` 和 `unsquashfs`，用于 SquashFS UAB 测试）
+- `libsquashfuse-dev`（提供 SquashFS FUSE 静态开发文件）
+- `liblzo2-dev` 和 `zlib1g-dev`（UABX header 静态链接所需依赖）
 
 `libgtest-dev` 和 `libgmock-dev` 仅在 `ENABLE_TESTING=ON` 时需要，该选项默认开启。如需启用 Wayland 安全上下文支持，还需安装 `libwayland-dev` 和 `wayland-protocols`，并在配置时设置 `LINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT=ON`。
 

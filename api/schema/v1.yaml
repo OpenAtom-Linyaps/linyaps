@@ -206,6 +206,14 @@ $defs:
               Name of the section contains the read only filesystem image.
               It SHOULD always be 'linglong.bundle'.
             type: string
+          bundleFormat:
+            description:
+              The filesystem format of the bundle image. If omitted, consumers
+              SHOULD treat it as EROFS for compatibility with older bundles.
+            type: string
+            enum:
+              - erofs
+              - squashfs
           icon:
             description: Name of the section contains the icon of this UAB file.
               It SHOULD always be 'linglong.icon'.

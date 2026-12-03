@@ -22,6 +22,16 @@ namespace linglong {
 namespace api {
 namespace types {
 namespace v1 {
+enum class BundleFormat : int;
+}
+}
+}
+}
+
+namespace linglong {
+namespace api {
+namespace types {
+namespace v1 {
 using nlohmann::json;
 
 struct Sections {
@@ -30,6 +40,11 @@ struct Sections {
 * 'linglong.bundle'.
 */
 std::string bundle;
+/**
+* The filesystem format of the bundle image. If omitted, consumers SHOULD treat it as EROFS
+* for compatibility with older bundles.
+*/
+std::optional<BundleFormat> bundleFormat;
 /**
 * Name of the section contains the icon of this UAB file. It SHOULD always be
 * 'linglong.icon'.

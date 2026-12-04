@@ -24,6 +24,7 @@
 #include "linglong/package/reference.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/repo/config.h"
+#include "linglong/repo/http2.h"
 #include "linglong/utils/cmd.h"
 #include "linglong/utils/env.h"
 #include "linglong/utils/error/error.h"
@@ -285,10 +286,12 @@ updateOstreeRepoConfig(OstreeRepo *repo,
         GVariantBuilder builder;
         g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
         g_variant_builder_add(&builder, "{sv}", "gpg-verify", g_variant_new_boolean(FALSE));
-        // NOTE:
-        // libcurl 8.2.1 has a http2 bug https://github.com/curl/curl/issues/11859
-        // We disable http2 for now.
-        g_variant_builder_add(&builder, "{sv}", "http2", g_variant_new_boolean(FALSE));
+        // Decide http2 by the runtime libcurl version so the GOAWAY retry fix
+        // (https://github.com/curl/curl/issues/11859) is taken into account.
+        g_variant_builder_add(&builder,
+                              "{sv}",
+                              "http2",
+                              g_variant_new_boolean(curlRuntimeSupportsHttp2()));
         // add contenturl to use mirrorlist
         if (repoCfg.mirrorEnabled.value_or(false)) {
             auto mirrorlist = std::string("mirrorlist=") + repoCfg.url + "/api/v2/mirrors/stable";
@@ -330,6 +333,60 @@ updateOstreeRepoConfig(OstreeRepo *repo,
     }
 
     return LINGLONG_OK;
+}
+
+// Brings the persisted http2 option of every remote in line with the runtime
+// libcurl version. Only writes when a remote differs, so existing installs
+// regain HTTP/2 after upgrading to a fixed libcurl without extra I/O on every
+// startup. Failures are logged and never block the repository open.
+void reconcileHttp2Config(OstreeRepo *repo) noexcept
+{
+    g_autoptr(GError) gErr = nullptr;
+
+    g_auto(GStrv) remoteNames = ostree_repo_remote_list(repo, nullptr);
+    if (remoteNames == nullptr) {
+        return;
+    }
+
+    const gboolean desired = curlRuntimeSupportsHttp2() ? TRUE : FALSE;
+
+    GKeyFile *configKeyFile = ostree_repo_get_config(repo);
+    if (configKeyFile == nullptr) {
+        LogW("failed to get config for http2 reconcile");
+        return;
+    }
+
+    bool changed = false;
+    for (auto remoteName = remoteNames; *remoteName != nullptr; remoteName++) {
+        gboolean http2 = FALSE;
+        g_autoptr(GError) optionErr = nullptr;
+        if (ostree_repo_get_remote_boolean_option(repo,
+                                                  *remoteName,
+                                                  "http2",
+                                                  TRUE,
+                                                  &http2,
+                                                  &optionErr)
+            == FALSE) {
+            LogW("failed to read http2 option of remote {}: {}", *remoteName, ptr_view(optionErr));
+            continue;
+        }
+
+        if (http2 == desired) {
+            continue;
+        }
+
+        g_autofree char *group = g_strdup_printf("remote \"%s\"", *remoteName);
+        g_key_file_set_boolean(configKeyFile, group, "http2", desired);
+        changed = true;
+    }
+
+    if (!changed) {
+        return;
+    }
+
+    if (ostree_repo_write_config(repo, configKeyFile, &gErr) == FALSE) {
+        LogW("failed to write http2 reconcile config: {}", ptr_view(gErr));
+    }
 }
 
 utils::error::Result<OstreeRepo *>
@@ -652,6 +709,8 @@ utils::error::Result<void> OSTreeRepo::init(bool create) noexcept
         }
         this->ostreeRepo.reset(*result);
     }
+
+    reconcileHttp2Config(this->ostreeRepo.get());
 
     return initCache(create);
 }

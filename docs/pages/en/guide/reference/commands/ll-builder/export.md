@@ -32,6 +32,9 @@ ll-builder-export - Export Linyaps layer or UAB file
 **-z, --compressor** _x_
 : Specify the compression algorithm. Supports `lz4` (UAB default), `lzma` (layer default), `zstd`
 
+**--bundle-format** _FORMAT_
+: Specify the bundle filesystem format. Supports `erofs` (default) and `squashfs`
+
 **--icon** _file_
 : Embed an icon in an exported UABX; requires `--uabx`
 
@@ -69,6 +72,9 @@ ll-builder export --ref main:org.example.demo/1.0.0.0/x86_64
 # Export UAB file using zstd compression
 ll-builder export -z zstd -o my-app-zstd.uab
 
+# Export a SquashFS-based UAB
+ll-builder export --bundle-format squashfs -z lz4 -o my-app-squashfs.uab
+
 ```
 
 ### Export an Exec-mode UABX
@@ -97,7 +103,9 @@ ll-builder export --layer
 
 ## Advanced Notes
 
-UAB and UABX use an ELF header with an EROFS bundle, but have different purposes and contents.
+UAB and UABX use an ELF header with a read-only filesystem bundle. The bundle uses EROFS
+by default and can use SquashFS via `--bundle-format squashfs`. The format is recorded in
+`sections.bundleFormat` in `linglong.meta`; bundles without this field are treated as EROFS.
 
 ### Distribution Mode
 

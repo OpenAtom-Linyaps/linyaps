@@ -31,3 +31,4 @@
 # Python 冒烟套件的字节码缓存
 __pycache__/
 *.pyc
+.ll-builder.lock

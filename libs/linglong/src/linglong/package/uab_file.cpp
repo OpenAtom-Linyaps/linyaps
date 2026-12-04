@@ -4,6 +4,7 @@
 
 #include "linglong/package/uab_file.h"
 
+#include "linglong/api/types/v1/BundleFormat.hpp"
 #include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/common/error.h"
 #include "linglong/common/formatter.h"
@@ -318,45 +319,71 @@ utils::error::Result<void> UABFile::unpack(const std::filesystem::path &destinat
         return LINGLONG_ERR("failed to create directory " + destination.string(), ret);
     }
 
-    // 如果erofsfuse存在，则使用erofsfuse挂载
-    if (this->checkCommandExists("erofsfuse")) {
-        auto isFileReadable = this->isFileReadable(uabFile.string());
-        if (!isFileReadable) {
-            offset = 0;
-            uabFile = destination.parent_path() / "bundle.erofs";
-            auto ret = this->saveErofsToFile(uabFile);
+    const auto bundleFormat =
+      metaInfo.sections.bundleFormat.value_or(api::types::v1::BundleFormat::Erofs);
+
+    if (bundleFormat == api::types::v1::BundleFormat::Erofs) {
+        // 如果erofsfuse存在，则使用erofsfuse挂载
+        if (this->checkCommandExists("erofsfuse")) {
+            auto isFileReadable = this->isFileReadable(uabFile.string());
+            if (!isFileReadable) {
+                offset = 0;
+                uabFile = destination.parent_path() / "bundle.erofs";
+                auto ret = this->saveBundleToFile(uabFile);
+                if (!ret) {
+                    return LINGLONG_ERR(ret.error());
+                }
+            }
+            auto ret = utils::Cmd("erofsfuse")
+                         .exec(std::vector<std::string>{ fmt::format("--offset={}", offset),
+                                                         uabFile.string(),
+                                                         destination.string() });
             if (!ret) {
                 return LINGLONG_ERR(ret.error());
             }
+            this->m_mountPoint = destination;
+            return LINGLONG_OK;
         }
-        auto ret = utils::Cmd("erofsfuse")
-                     .exec(std::vector<std::string>{ fmt::format("--offset={}", offset),
-                                                     uabFile.string(),
-                                                     destination.string() });
-        if (!ret) {
-            return LINGLONG_ERR(ret.error());
+        // 如果erofsfuse不存在，则使用fsck.erofs解压erofs文件
+        if (this->checkCommandExists("fsck.erofs")) {
+            uabFile = destination.parent_path() / "bundle.erofs";
+            auto ret = this->saveBundleToFile(uabFile);
+            if (!ret) {
+                return LINGLONG_ERR(ret.error());
+            }
+            auto cmdRet = utils::Cmd("fsck.erofs")
+                            .exec(std::vector<std::string>{ "--extract=" + destination.string(),
+                                                            uabFile.string() });
+            if (!cmdRet) {
+                return LINGLONG_ERR(cmdRet);
+            }
+            return LINGLONG_OK;
         }
-        this->m_mountPoint = destination;
-        return LINGLONG_OK;
+        return LINGLONG_ERR(
+          "erofsfuse or fsck.erofs not found, please install erofs-utils or erofsfuse",
+          utils::error::ErrorCode::AppInstallErofsNotFound);
     }
-    // 如果erofsfuse不存在，则使用fsck.erofs解压erofs文件
-    if (this->checkCommandExists("fsck.erofs")) {
-        uabFile = destination.parent_path() / "bundle.erofs";
-        auto ret = this->saveErofsToFile(uabFile);
+
+    if (bundleFormat == api::types::v1::BundleFormat::Squashfs) {
+        if (!this->checkCommandExists("unsquashfs")) {
+            return LINGLONG_ERR("unsquashfs not found, please install squashfs-tools",
+                                utils::error::ErrorCode::AppInstallSquashfsNotFound);
+        }
+
+        uabFile = destination.parent_path() / "bundle.squashfs";
+        auto ret = this->saveBundleToFile(uabFile);
         if (!ret) {
             return LINGLONG_ERR(ret.error());
         }
-        auto cmdRet = utils::Cmd("fsck.erofs")
-                        .exec(std::vector<std::string>{ "--extract=" + destination.string(),
-                                                        uabFile.string() });
+        auto cmdRet = utils::Cmd("unsquashfs")
+                        .exec({ "-no-progress", "-d", destination.string(), uabFile.string() });
         if (!cmdRet) {
             return LINGLONG_ERR(cmdRet);
         }
         return LINGLONG_OK;
     }
-    return LINGLONG_ERR(
-      "erofsfuse or fsck.erofs not found, please install erofs-utils or erofsfuse",
-      utils::error::ErrorCode::AppInstallErofsNotFound);
+
+    return LINGLONG_ERR("unsupported bundle format");
 }
 
 utils::error::Result<std::filesystem::path>
@@ -468,9 +495,9 @@ ssize_t UABFile::writeData(int fd, const void *data, std::size_t size) const noe
     return ::write(fd, data, size);
 }
 
-utils::error::Result<void> UABFile::saveErofsToFile(const std::string &path)
+utils::error::Result<void> UABFile::saveBundleToFile(const std::string &path)
 {
-    LINGLONG_TRACE("save erofs file");
+    LINGLONG_TRACE("save bundle file");
 
     auto metaInfoRet = getMetaInfo();
     if (!metaInfoRet) {

@@ -38,6 +38,15 @@
 
 namespace linglong::package {
 
+namespace {
+
+bool isSupportedCompressor(std::string_view compressor) noexcept
+{
+    return compressor == "lz4" || compressor == "lzma" || compressor == "zstd";
+}
+
+} // namespace
+
 utils::error::Result<void> detail::copyDirectoryForDistributedBundle(
   const std::filesystem::path &source, const std::filesystem::path &destination) noexcept
 {
@@ -625,12 +634,16 @@ utils::error::Result<void> UABPackager::packBundle(UABPackagerMode mode) noexcep
         return ret;
     }
 
+    if (!isSupportedCompressor(this->compressor)) {
+        return LINGLONG_ERR(fmt::format("unsupported compressor: {}", this->compressor));
+    }
+
     if (bundleCB) {
         ret = bundleCB(bundleFile, bundleDir);
         if (!ret) {
             return LINGLONG_ERR("bundle error", ret);
         }
-    } else {
+    } else if (bundleFormat == api::types::v1::BundleFormat::Erofs) {
         // https://github.com/erofs/erofs-utils/blob/b526c0d7da46b14f1328594cf1d1b2401770f59b/README#L171-L183
         if (auto ret = utils::Cmd("mkfs.erofs")
                          .exec({ "-z" + compressor,
@@ -642,6 +655,15 @@ utils::error::Result<void> UABPackager::packBundle(UABPackagerMode mode) noexcep
             !ret) {
             return LINGLONG_ERR(ret);
         }
+    } else if (bundleFormat == api::types::v1::BundleFormat::Squashfs) {
+        if (auto ret =
+              utils::Cmd("mksquashfs")
+                .exec({ bundleDir, bundleFile, "-noappend", "-no-progress", "-comp", compressor });
+            !ret) {
+            return LINGLONG_ERR(ret);
+        }
+    } else {
+        return LINGLONG_ERR("unsupported bundle format");
     }
 
     // calculate digest
@@ -662,6 +684,7 @@ utils::error::Result<void> UABPackager::packBundle(UABPackagerMode mode) noexcep
         return LINGLONG_ERR(ret);
     }
     this->meta.sections.bundle = bundleSection;
+    this->meta.sections.bundleFormat = this->bundleFormat;
 
     return LINGLONG_OK;
 }
@@ -714,6 +737,11 @@ void UABPackager::setLoader(std::filesystem::path loader) noexcept
 void UABPackager::setCompressor(std::string compressor) noexcept
 {
     this->compressor = std::move(compressor);
+}
+
+void UABPackager::setBundleFormat(api::types::v1::BundleFormat format) noexcept
+{
+    this->bundleFormat = format;
 }
 
 void UABPackager::setDefaultHeader(std::filesystem::path header) noexcept

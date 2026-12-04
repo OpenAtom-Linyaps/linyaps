@@ -35,6 +35,7 @@ struct ExportOption
     std::string iconPath;
     std::string loader;
     std::string compressor;
+    std::string bundleFormat{ "erofs" };
     std::string ref;
     std::vector<std::string> modules;
     bool noExportDevelop{ false };

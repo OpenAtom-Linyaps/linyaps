@@ -5,9 +5,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "../mocks/uab_file_mock.h"
 #include "common/tempdir.h"
 #include "linglong/api/types/v1/Generators.hpp"
+#include "linglong/package/bundle_format.h"
+#include "linglong/package/uab_file.h"
 #include "linglong/package/uab_packager.h"
+#include "linglong/utils/cmd.h"
 #include "linglong/utils/temporary_directory.h"
 
 #include <filesystem>
@@ -19,6 +23,20 @@
 
 namespace linglong::package {
 namespace {
+
+TEST(BundleFormatTest, ParsesSupportedFormats)
+{
+    auto erofs = parseBundleFormat("erofs");
+    ASSERT_TRUE(erofs.has_value()) << erofs.error().message();
+    EXPECT_EQ(*erofs, api::types::v1::BundleFormat::Erofs);
+
+    auto squashfs = parseBundleFormat("squashfs");
+    ASSERT_TRUE(squashfs.has_value()) << squashfs.error().message();
+    EXPECT_EQ(*squashfs, api::types::v1::BundleFormat::Squashfs);
+    EXPECT_EQ(bundleFormatToString(*squashfs), "squashfs");
+
+    EXPECT_FALSE(parseBundleFormat("unknown").has_value());
+}
 
 TEST(UABPackagerTest, CopyDirectoryForDistributedBundleCreatesHardLinks)
 {
@@ -422,6 +440,54 @@ std::filesystem::path makeUabHeader(TempDir &dir)
 }
 
 } // namespace
+
+TEST(UABPackagerTest, PackAndUnpackSquashfsDistributionBundle)
+{
+    if (!utils::Cmd("mksquashfs").exists()) {
+        GTEST_SKIP() << "mksquashfs is not available";
+    }
+    if (!utils::Cmd("unsquashfs").exists()) {
+        GTEST_SKIP() << "unsquashfs is not available";
+    }
+
+    TempDir buildDir("uab-squashfs-build-");
+    TempDir headerDir("uab-squashfs-header-");
+    ExecLayerFixture base("base", "org.deepin.base", false);
+    ExecLayerFixture app("app", "com.example.app", true);
+
+    UABPackager packager(buildDir.path());
+    packager.setDefaultHeader(makeUabHeader(headerDir));
+    packager.setCompressor("lzma");
+    packager.setBundleFormat(api::types::v1::BundleFormat::Squashfs);
+    ASSERT_TRUE(packager.appendLayer(LayerDir{ base.path }).has_value());
+    ASSERT_TRUE(packager.appendLayer(LayerDir{ app.path }).has_value());
+
+    const auto output = buildDir.path() / "squashfs.uab";
+    auto packed = packager.pack(output, UABPackagerMode::Distribution);
+    ASSERT_TRUE(packed.has_value()) << packed.error().message();
+
+    auto uab = UABFile::loadFromFile(output);
+    ASSERT_TRUE(uab.has_value()) << uab.error().message();
+    auto meta = (*uab)->getMetaInfo();
+    ASSERT_TRUE(meta.has_value()) << meta.error().message();
+    ASSERT_TRUE(meta->get().sections.bundleFormat.has_value());
+    EXPECT_EQ(*meta->get().sections.bundleFormat, api::types::v1::BundleFormat::Squashfs);
+
+    const auto unpackDir = buildDir.path() / "unpacked";
+    auto unpacked = (*uab)->unpack(unpackDir);
+    ASSERT_TRUE(unpacked.has_value()) << unpacked.error().message();
+    EXPECT_TRUE(std::filesystem::exists(unpackDir / "layers" / "com.example.app" / "binary"
+                                        / "files" / "usr" / "bin" / "demo"));
+
+    MockUabFile missingUnsquashfs(output.string());
+    missingUnsquashfs.wrapCheckCommandExistsFunc = [](const std::string &command) {
+        return command != "unsquashfs";
+    };
+    auto missing = missingUnsquashfs.unpack(buildDir.path() / "missing-unsquashfs");
+    ASSERT_FALSE(missing.has_value());
+    EXPECT_EQ(missing.error().code(),
+              static_cast<int>(utils::error::ErrorCode::AppInstallSquashfsNotFound));
+}
 
 TEST(UABPackagerTest, PackExecModeUsesProvidedLoader)
 {

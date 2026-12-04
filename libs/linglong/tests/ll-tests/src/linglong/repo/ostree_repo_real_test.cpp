@@ -12,8 +12,11 @@
 #include "linglong/package/layer_dir.h"
 #include "linglong/package/reference.h"
 #include "linglong/package_manager/task.h"
+#include "linglong/repo/http2.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/utils/finally/finally.h"
+
+#include <glib.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -34,6 +37,50 @@ using linglong::package::FuzzyReference;
 using linglong::package::LayerDir;
 using linglong::package::Reference;
 using linglong::repo::OSTreeRepo;
+
+// Reads the http2 option of a remote from the on-disk OSTree config file.
+std::optional<bool> readRemoteHttp2(const fs::path &repoRoot,
+                                    const std::string &remoteName) noexcept
+{
+    const auto configPath = repoRoot / "repo" / "config";
+    g_autoptr(GKeyFile) keyFile = g_key_file_new();
+    g_autoptr(GError) loadErr = nullptr;
+    if (!g_key_file_load_from_file(keyFile, configPath.c_str(), G_KEY_FILE_NONE, &loadErr)) {
+        return std::nullopt;
+    }
+
+    const auto group = "remote \"" + remoteName + "\"";
+    g_autoptr(GError) keyErr = nullptr;
+    const auto value = g_key_file_get_boolean(keyFile, group.c_str(), "http2", &keyErr);
+    if (keyErr != nullptr) {
+        return std::nullopt;
+    }
+    return static_cast<bool>(value);
+}
+
+// Overwrites the http2 option of a remote in the on-disk OSTree config to
+// simulate an existing install that predates automatic http2 switching.
+bool setRemoteHttp2(const fs::path &repoRoot, const std::string &remoteName, bool value) noexcept
+{
+    const auto configPath = repoRoot / "repo" / "config";
+    g_autoptr(GKeyFile) keyFile = g_key_file_new();
+    g_autoptr(GError) loadErr = nullptr;
+    if (!g_key_file_load_from_file(keyFile, configPath.c_str(), G_KEY_FILE_NONE, &loadErr)) {
+        return false;
+    }
+
+    const auto group = "remote \"" + remoteName + "\"";
+    g_key_file_set_boolean(keyFile, group.c_str(), "http2", value ? TRUE : FALSE);
+    gsize length = 0;
+    g_autofree char *data = g_key_file_to_data(keyFile, &length, &loadErr);
+    if (data == nullptr) {
+        return false;
+    }
+
+    std::ofstream configStream{ configPath };
+    configStream.write(data, static_cast<std::streamsize>(length));
+    return configStream.good();
+}
 
 RepoConfigV2 makeRepoConfig()
 {
@@ -248,6 +295,56 @@ TEST_F(RealRepoTest, ConfigHelpersAndSetConfig)
     auto set = repo->setConfig(newCfg);
     ASSERT_TRUE(set.has_value()) << set.error().message();
     EXPECT_EQ(repo->getConfig().repos.size(), 2);
+}
+
+TEST_F(RealRepoTest, CreateWritesRuntimeHttp2Option)
+{
+    auto http2 = readRemoteHttp2(repoRoot, "stable");
+    ASSERT_TRUE(http2.has_value()) << "failed to read http2 option";
+    EXPECT_EQ(*http2, curlRuntimeSupportsHttp2());
+}
+
+TEST_F(RealRepoTest, SetConfigRefreshesRuntimeHttp2Option)
+{
+    auto updated = repo->getConfig();
+    updated.repos.front().url = "https://example.com/updated";
+    ASSERT_TRUE(repo->setConfig(updated).has_value());
+
+    auto http2 = readRemoteHttp2(repoRoot, "stable");
+    ASSERT_TRUE(http2.has_value()) << "failed to read http2 option";
+    EXPECT_EQ(*http2, curlRuntimeSupportsHttp2());
+}
+
+TEST_F(RealRepoTest, ReloadReconcilesStaleHttp2Option)
+{
+    // Simulate an existing install that persisted http2=false before
+    // automatic http2 switching was introduced.
+    ASSERT_TRUE(setRemoteHttp2(repoRoot, "stable", false));
+
+    auto expected = curlRuntimeSupportsHttp2();
+    repo.reset();
+    auto reopened = OSTreeRepo::loadFromPath(repoRoot);
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    repo = std::move(*reopened);
+
+    auto http2 = readRemoteHttp2(repoRoot, "stable");
+    ASSERT_TRUE(http2.has_value()) << "failed to read http2 option";
+    EXPECT_EQ(*http2, expected);
+
+    // The other persisted options must survive the reconciliation.
+    const auto configPath = repoRoot / "repo" / "config";
+    g_autoptr(GKeyFile) keyFile = g_key_file_new();
+    g_autoptr(GError) loadErr = nullptr;
+    ASSERT_TRUE(g_key_file_load_from_file(keyFile, configPath.c_str(), G_KEY_FILE_NONE, &loadErr))
+      << "failed to load ostree config";
+    const auto group = std::string("remote \"stable\"");
+    g_autoptr(GError) gpgErr = nullptr;
+    // gpg-verify is written as false on create and must survive reconciliation.
+    EXPECT_FALSE(g_key_file_get_boolean(keyFile, group.c_str(), "gpg-verify", &gpgErr));
+    g_autoptr(GError) spaceErr = nullptr;
+    const auto minFreeSpace =
+      g_key_file_get_string(keyFile, "core", "min-free-space-size", &spaceErr);
+    EXPECT_STREQ(minFreeSpace, "600MB");
 }
 
 TEST_F(RealRepoTest, SetConfigPreservesDeletedLayersAcrossReload)

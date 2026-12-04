@@ -76,6 +76,7 @@ pfl_add_executable(
   src/linglong/package/versionv2_test.cpp
   src/linglong/repo/client_factory_test.cpp
   src/linglong/repo/config_test.cpp
+  src/linglong/repo/http2_test.cpp
   src/linglong/repo/migrate_test.cpp
   src/linglong/repo/ostree_repo_test.cpp
   src/linglong/repo/ostree_repo_real_test.cpp

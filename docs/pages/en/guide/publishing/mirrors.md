@@ -10,9 +10,14 @@ When mirror functionality is enabled for a repository, the ostree config file is
 ```diff
 url=$repo_url/repos/$repo_name
 gpg-verify=false
-http2=false
+# http2 is written automatically by linyaps based on the runtime libcurl
+# version: http2=true for libcurl >= 8.4.0, http2=false otherwise
 + contenturl=mirrorlist=$repo_url/api/v2/mirrors/$repo_name
 ```
+
+linyaps decides the http2 option from the runtime libcurl version: when libcurl
+is 8.4.0 or newer (which includes the curl#11859 fix) it writes `http2=true`,
+otherwise it writes `http2=false`.
 
 After adding the contenturl configuration item, ostree will prioritize using contenturl to download static files such as files, while url is only used to obtain metadata like summary. The contenturl supports three protocols: file://, http://, and https://.
 

@@ -10,9 +10,12 @@ description: "在ll-cli和ll-builder中添加了enable-mirror和disable-mirror�
 ```diff
 url=$repo_url/repos/$repo_name
 gpg-verify=false
-http2=false
+# http2 由 linyaps 按运行时 libcurl 版本自动写入：>= 8.4.0 写入 http2=true，否则为 false
 + contenturl=mirrorlist=$repo_url/api/v2/mirrors/$repo_name
 ```
+
+linyaps 会根据运行时 libcurl 的版本自动决定 http2 选项：libcurl 版本高于或等于
+8.4.0（包含 curl#11859 的修复）时写入 `http2=true`，否则写入 `http2=false`。
 
 当添加contenturl配置项后，ostree会优先使用contenturl下载静态文件如files, url仅用于获取元数据如summary, contenturl支持file://、http://、https://三种协议。
 

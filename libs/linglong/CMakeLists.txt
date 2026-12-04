@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
+find_package(CURL 7.58.0 REQUIRED)
+
 pfl_add_library(
   MERGED_HEADER_PLACEMENT
   DISABLE_INSTALL
@@ -108,6 +110,8 @@ pfl_add_library(
   src/linglong/repo/client_factory.h
   src/linglong/repo/config.cpp
   src/linglong/repo/config.h
+  src/linglong/repo/http2.cpp
+  src/linglong/repo/http2.h
   src/linglong/repo/migrate.cpp
   src/linglong/repo/migrate.h
   src/linglong/repo/ostree_repo.cpp
@@ -153,7 +157,8 @@ pfl_add_library(
   linglong::oci-cfg-generators
   CLI11::CLI11
   ${YAML_CPP}
-  PkgConfig::uuid)
+  PkgConfig::uuid
+  CURL::libcurl)
 
 if(LINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT)
   # pkg_get_variable() cannot reliably get variables in a .pc file if those

@@ -97,6 +97,7 @@ pfl_add_executable(
   src/linglong/utils/overlayfs_test.cpp
   src/linglong/utils/packageinfo_handler_test.cpp
   src/linglong/utils/runtime_config_test.cpp
+  src/linglong/utils/serialize/json_test.cpp
   src/linglong/utils/utils_edge_test.cpp
   src/linglong/utils/sha256_test.cpp
   src/linglong/utils/temporary_directory_test.cpp

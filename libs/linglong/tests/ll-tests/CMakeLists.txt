@@ -111,6 +111,7 @@ pfl_add_executable(
 
   # ll-driver-detect tests
   ${PROJECT_SOURCE_DIR}/apps/ll-driver-detect/src/nvidia_driver_detector.cpp
+  ${PROJECT_SOURCE_DIR}/apps/ll-driver-detect/src/repo_driver_detector.cpp
   ${PROJECT_SOURCE_DIR}/apps/ll-driver-detect/src/intel_media_driver_detector.cpp
   ${PROJECT_SOURCE_DIR}/apps/ll-driver-detect/src/driver_detection_config.cpp
   ${PROJECT_SOURCE_DIR}/apps/ll-driver-detect/src/dbus_notifier.cpp

@@ -9,6 +9,7 @@
 #include "intel_media_driver_detector.h"
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -206,4 +207,51 @@ TEST_F(IntelMediaDriverDetectorTest, Detect_RemoteRepoQueryFailure)
     auto result = detector.detect();
 
     ASSERT_FALSE(result.has_value());
+}
+
+TEST_F(IntelMediaDriverDetectorTest, DetectParsesSearchAndInstalledVersionsWithoutProgress)
+{
+    TempDir tempDir;
+    const auto cliPath = tempDir.path() / "ll-cli";
+    std::ofstream(cliPath) << R"(#!/bin/sh
+set -eu
+test "$1" = "--json"
+shift
+if [ "$1" = "--no-progress" ]; then
+    shift
+elif [ "$1" = "search" ]; then
+    printf '%s\n' '{"message":"searching ...","percentage":0}'
+fi
+case "$1" in
+search)
+    test "$2" = "org.deepin.driver.media.intel"
+    cat <<'JSON'
+{"stable":[{"id":"org.deepin.driver.media.intel","version":"1.0.9"},{"id":"org.deepin.driver.media.intel-tools","version":"9.0.0"}],
+ "testing":[{"id":"org.deepin.driver.media.intel","version":"1.0.10"}]}
+JSON
+    ;;
+list)
+    test "$2" = "--type=extension"
+    cat <<'JSON'
+[{"id":"org.deepin.driver.media.intel-tools","version":"9.0.0"},
+ {"id":"org.deepin.driver.media.intel","version":"1.0.9"}]
+JSON
+    ;;
+*) exit 1 ;;
+esac
+)";
+    std::filesystem::permissions(cliPath,
+                                 std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::add);
+    IntelMediaDriverDetector detector({ createGpuModulePath(tempDir) }, cliPath.string());
+
+    auto installed = detector.checkPackageInstalled(detector.getDriverIdentify());
+    ASSERT_TRUE(installed.has_value()) << installed.error().message();
+    EXPECT_TRUE(*installed);
+
+    auto result = detector.detect();
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    EXPECT_EQ(result->packageName, detector.getDriverIdentify());
+    EXPECT_EQ(result->packageVersion, "1.0.10");
+    EXPECT_EQ(result->repoName, "testing");
 }

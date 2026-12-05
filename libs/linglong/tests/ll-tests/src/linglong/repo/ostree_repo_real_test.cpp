@@ -75,11 +75,13 @@ protected:
 
     // Creates a layer directory on disk (info.json + files), commits it into
     // the real ostree repo, and returns the resulting local reference.
-    std::optional<Reference> importLayer(const std::string &id,
-                                         const std::string &version,
-                                         const std::string &kind,
-                                         const std::string &module,
-                                         const std::vector<std::string> &relFiles)
+    std::optional<Reference>
+    importLayer(const std::string &id,
+                const std::string &version,
+                const std::string &kind,
+                const std::string &module,
+                const std::vector<std::string> &relFiles,
+                const std::optional<std::vector<std::string>> &command = std::nullopt)
     {
         std::error_code ec;
         auto layerDir = repoRoot / ("layersrc-" + id);
@@ -102,6 +104,7 @@ protected:
         info.channel = "stable";
         info.arch = { "x86_64" };
         info.packageInfoV2Module = module;
+        info.command = command;
         nlohmann::json j = info;
         std::ofstream{ layerDir / "info.json" } << j.dump();
 
@@ -937,6 +940,205 @@ TEST_F(RealRepoExportTest, PriorityGroupsAliasesAndFallbackCandidates)
     GError otherError{ G_FILE_ERROR, G_FILE_ERROR_FAILED, nullptr };
     otherError.message = const_cast<gchar *>("other");
     EXPECT_FALSE(repo->shouldFallbackToRuntimeBranch("binary", &otherError));
+}
+
+// A power failure during an install or an upgrade can leave a deployed layer
+// directory that is missing or only partially written, while the repository
+// cache keeps claiming that the layer is installed. Opening the repository for
+// writing has to repair such a layer from its ostree commit instead of leaving
+// the application unusable.
+TEST_F(RealRepoTest, RepairRedeploysVanishedLayer)
+{
+    auto item = repo->getLayerItem(*appRef, "binary");
+    ASSERT_TRUE(item.has_value()) << item.error().message();
+
+    std::error_code ec;
+    const auto layerDir = repoRoot / "layers" / item->commit;
+    ASSERT_TRUE(fs::exists(layerDir / "info.json"));
+    fs::remove_all(layerDir, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    ASSERT_FALSE(fs::exists(layerDir));
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    repo = std::move(*reopened);
+
+    EXPECT_TRUE(fs::exists(layerDir / "info.json"));
+    EXPECT_TRUE(fs::exists(layerDir / "files" / "usr" / "bin" / "hello"));
+    EXPECT_TRUE(
+      fs::exists(layerDir / "files" / "share" / "applications" / "com.example.app.desktop"));
+
+    auto restored = repo->getLayerDir(*appRef, "binary");
+    ASSERT_TRUE(restored.has_value()) << restored.error().message();
+    auto info = restored->info();
+    ASSERT_TRUE(info.has_value()) << info.error().message();
+    EXPECT_EQ(info->id, "com.example.app");
+    EXPECT_EQ(info->version, "1.0.0");
+}
+
+// A directory that was already created but never filled in completely (the
+// process died before the deployment finished) is recognised by its missing
+// info.json and deployed again.
+TEST_F(RealRepoTest, RepairRedeploysLayerWithoutInfoFile)
+{
+    auto item = repo->getLayerItem(*runtimeRef, "binary");
+    ASSERT_TRUE(item.has_value()) << item.error().message();
+
+    std::error_code ec;
+    const auto layerDir = repoRoot / "layers" / item->commit;
+    ASSERT_TRUE(fs::exists(layerDir / "info.json"));
+    ASSERT_TRUE(fs::remove(layerDir / "info.json", ec));
+    ASSERT_FALSE(ec) << ec.message();
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    repo = std::move(*reopened);
+
+    EXPECT_TRUE(fs::exists(layerDir / "info.json"));
+    auto restored = repo->getLayerDir(*runtimeRef, "binary");
+    ASSERT_TRUE(restored.has_value()) << restored.error().message();
+    auto info = restored->info();
+    ASSERT_TRUE(info.has_value()) << info.error().message();
+    EXPECT_EQ(info->id, "org.deepin.runtime");
+    EXPECT_TRUE(fs::exists(layerDir / "files" / "usr" / "lib" / "libruntime.so"));
+}
+
+TEST_F(RealRepoTest, RepairRedeploysLayersWithEmptyOrTruncatedMetadata)
+{
+    auto app = repo->getLayerItem(*appRef, "binary");
+    auto runtime = repo->getLayerItem(*runtimeRef, "binary");
+    ASSERT_TRUE(app.has_value()) << app.error().message();
+    ASSERT_TRUE(runtime.has_value()) << runtime.error().message();
+
+    const auto appInfo = repoRoot / "layers" / app->commit / "info.json";
+    const auto runtimeInfo = repoRoot / "layers" / runtime->commit / "info.json";
+    ASSERT_TRUE(fs::remove(appInfo));
+    ASSERT_TRUE(fs::remove(runtimeInfo));
+    ASSERT_TRUE(bool(std::ofstream(appInfo)));
+    std::ofstream(runtimeInfo) << R"({"id":)";
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    auto restoredApp = LayerDir(appInfo.parent_path()).info();
+    auto restoredRuntime = LayerDir(runtimeInfo.parent_path()).info();
+    ASSERT_TRUE(restoredApp.has_value()) << restoredApp.error().message();
+    ASSERT_TRUE(restoredRuntime.has_value()) << restoredRuntime.error().message();
+    EXPECT_EQ(restoredApp->id, app->info.id);
+    EXPECT_EQ(restoredRuntime->id, runtime->info.id);
+}
+
+TEST_F(RealRepoTest, RepairRecreatesMissingLayersAndReexportsAppWrapper)
+{
+    auto wrapperRef = importLayer("com.example.wrapper",
+                                  "1.0.0",
+                                  "app",
+                                  "binary",
+                                  { "files/usr/bin/hello" },
+                                  std::vector<std::string>{ "/usr/bin/hello" });
+    ASSERT_TRUE(wrapperRef.has_value());
+    const auto layers = repoRoot / "layers";
+    const auto entries = repoRoot / "entries";
+    ASSERT_TRUE(fs::create_directory(entries));
+    ASSERT_GT(fs::remove_all(layers), 0U);
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    repo = std::move(*reopened);
+
+    auto app = repo->getLayerDir(*wrapperRef, "binary");
+    auto runtime = repo->getLayerDir(*runtimeRef, "binary");
+    ASSERT_TRUE(app.has_value()) << app.error().message();
+    ASSERT_TRUE(runtime.has_value()) << runtime.error().message();
+    EXPECT_TRUE(fs::exists(app->filesDirPath() / "usr/bin/hello"));
+    EXPECT_TRUE(fs::exists(runtime->filesDirPath() / "usr/lib/libruntime.so"));
+    EXPECT_TRUE(fs::is_symlink(entries / "bin/com.example.wrapper"));
+    EXPECT_TRUE(fs::is_regular_file(entries / "bin/com.example.wrapper"));
+}
+
+// A crash after moving the old deployment aside must preserve that complete
+// copy even when the new checkout has not reached its final name.
+TEST_F(RealRepoTest, RepairRestoresBackupWhenTargetIsMissing)
+{
+    auto item = repo->getLayerItem(*appRef, "binary");
+    ASSERT_TRUE(item.has_value()) << item.error().message();
+
+    std::error_code ec;
+    const auto layerDir = repoRoot / "layers" / item->commit;
+    const auto backup = repoRoot / "layers" / (".old-" + item->commit + "-interrupted");
+    std::ofstream{ layerDir / "recovery-marker" } << "preserve this deployment";
+    fs::rename(layerDir, backup, ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    repo = std::move(*reopened);
+
+    EXPECT_TRUE(fs::exists(layerDir / "recovery-marker"));
+    EXPECT_TRUE(fs::exists(layerDir / "info.json"));
+    EXPECT_FALSE(fs::exists(backup));
+
+    repo.reset();
+    reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    repo = std::move(*reopened);
+    EXPECT_TRUE(fs::exists(layerDir / "recovery-marker"));
+}
+
+// The temporary directories of the deployment must not pile up, and the layers
+// that are deployed correctly must be kept.
+TEST_F(RealRepoTest, RepairRemovesStaleDeploymentDirectories)
+{
+    std::error_code ec;
+    const auto layersDir = repoRoot / "layers";
+    const auto staging = layersDir / ".tmp-deadbeef-00000000000000000000000000000000";
+    const auto backup = layersDir / ".old-deadbeef-00000000000000000000000000000000";
+    ASSERT_TRUE(fs::create_directories(staging / "files", ec));
+    ASSERT_FALSE(ec) << ec.message();
+    ASSERT_TRUE(fs::create_directories(backup, ec));
+    ASSERT_FALSE(ec) << ec.message();
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    repo = std::move(*reopened);
+
+    EXPECT_FALSE(fs::exists(staging));
+    EXPECT_FALSE(fs::exists(backup));
+
+    // The deployed layers are left untouched by the cleanup.
+    for (const auto &ref : { *appRef, *runtimeRef }) {
+        auto item = repo->getLayerItem(ref, "binary");
+        ASSERT_TRUE(item.has_value()) << item.error().message();
+        EXPECT_TRUE(fs::exists(layersDir / item->commit / "info.json"));
+    }
+}
+
+// Importing a layer publishes it completely and does not leave any of the
+// temporary directories used while deploying behind.
+TEST_F(RealRepoTest, ImportLeavesNoDeploymentLeftovers)
+{
+    std::error_code ec;
+    const auto layersDir = repoRoot / "layers";
+    auto items = repo->listLayerItem();
+    ASSERT_TRUE(items.has_value()) << items.error().message();
+    ASSERT_FALSE(items->empty());
+
+    for (const auto &entry : fs::directory_iterator(layersDir, ec)) {
+        const auto name = entry.path().filename().string();
+        EXPECT_EQ(name.rfind(".tmp-", 0), std::string::npos) << name;
+        EXPECT_EQ(name.rfind(".old-", 0), std::string::npos) << name;
+    }
+    ASSERT_FALSE(ec) << ec.message();
+
+    for (const auto &item : *items) {
+        EXPECT_TRUE(fs::is_directory(layersDir / item.commit));
+        EXPECT_TRUE(fs::exists(layersDir / item.commit / "info.json"));
+    }
 }
 
 } // namespace

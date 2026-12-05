@@ -25,11 +25,16 @@
 
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 namespace linglong::service {
 
 class Action;
+
+namespace tests {
+class ActionTest;
+}
 
 class PackageManager : public QObject, protected QDBusContext
 {
@@ -118,6 +123,12 @@ public
                                                   const std::string &module) noexcept;
 
 private:
+    friend class tests::ActionTest;
+
+    // Call with m_repoLockMutex held for the entire repository operation.
+    [[nodiscard]] utils::error::Result<void> lockRepo() noexcept;
+    [[nodiscard]] utils::error::Result<void> unlockRepo() noexcept;
+
     QVariantMap installFromLayer(const QDBusUnixFileDescriptor &fd,
                                  const api::types::v1::CommonOptions &options,
                                  const CallerContext &ctx) noexcept;
@@ -141,11 +152,8 @@ private:
 
     utils::error::Result<void> setConfigurationImpl(const QVariantMap &parameters) noexcept;
 
-    [[nodiscard]] utils::error::Result<void> lockRepo() noexcept;
-    [[nodiscard]] utils::error::Result<void> unlockRepo() noexcept;
-    [[nodiscard]] static utils::error::Result<
-      std::vector<api::types::v1::ContainerProcessStateInfo>>
-    getAllRunningContainers() noexcept;
+    [[nodiscard]] utils::error::Result<std::vector<api::types::v1::ContainerProcessStateInfo>>
+    getAllRunningContainers() const noexcept;
     utils::error::Result<bool> isRefBusy(const package::Reference &ref) noexcept;
     void deferredUninstall() noexcept;
     utils::error::Result<void>
@@ -156,11 +164,15 @@ private:
 
     std::unique_ptr<linglong::repo::OSTreeRepo> repo;
     std::unique_ptr<linglong::runtime::ContainerBuilder> containerBuilder;
+    // Other threads wait for the current operation. Same-thread re-entry reaches
+    // lockRepo(), which rejects it without releasing the active file lock.
+    std::recursive_mutex m_repoLockMutex;
+    std::filesystem::path m_repoLockPath;
+    int lockFd{ -1 };
     PackageTaskQueue tasks;
     PackageTaskQueue m_search_queue;
     PackageTaskQueue m_init_run_context_queue;
 
-    int lockFd{ -1 };
     bool daemonModeInitialized{ false };
     bool m_peerMode{ false };
 };

@@ -56,6 +56,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 
@@ -122,6 +123,7 @@ PackageManager::PackageManager(
     : QObject(parent)
     , repo(std::move(repo))
     , containerBuilder(std::move(containerBuilder))
+    , m_repoLockPath(common::dir::repoLockPath)
     , tasks(this)
     , m_search_queue(this)
     , m_init_run_context_queue(this)
@@ -232,6 +234,7 @@ void PackageManager::initDaemonMode(bool peerMode) noexcept
 
 PackageManager::~PackageManager()
 {
+    const std::lock_guard operationLock(m_repoLockMutex);
     auto ret = unlockRepo();
     if (!ret) {
         LogE("failed to unlock repo: {}", ret.error());
@@ -242,6 +245,7 @@ utils::error::Result<bool> PackageManager::isRefBusy(const package::Reference &r
 {
     LINGLONG_TRACE(fmt::format("check if ref[{}] is used by some apps", ref.toString()));
 
+    const std::lock_guard operationLock(m_repoLockMutex);
     auto ret = lockRepo();
     if (!ret) {
         return LINGLONG_ERR("failed to lock repo, underlying data will not be removed", ret);
@@ -286,14 +290,16 @@ utils::error::Result<bool> PackageManager::isRefBusy(const package::Reference &r
 }
 
 utils::error::Result<std::vector<api::types::v1::ContainerProcessStateInfo>>
-PackageManager::getAllRunningContainers() noexcept
+PackageManager::getAllRunningContainers() const noexcept
 {
     LINGLONG_TRACE("get all running containers");
 
+    // The repository lock and per-user container state share the runtime directory.
+    const auto runtimeDir = m_repoLockPath.parent_path();
     std::error_code ec;
-    auto user_iterator = std::filesystem::directory_iterator{ "/run/linglong", ec };
+    auto user_iterator = std::filesystem::directory_iterator{ runtimeDir, ec };
     if (ec) {
-        return LINGLONG_ERR("failed to list /run/linglong", ec);
+        return LINGLONG_ERR(fmt::format("failed to list {}", runtimeDir), ec);
     }
 
     std::vector<api::types::v1::ContainerProcessStateInfo> result;
@@ -341,43 +347,59 @@ PackageManager::getAllRunningContainers() noexcept
 
 [[nodiscard]] utils::error::Result<void> PackageManager::lockRepo() noexcept
 {
-    LINGLONG_TRACE("lock whole repo")
-    lockFd = ::open(common::dir::repoLockPath, O_WRONLY);
-    if (lockFd == -1) {
-        return LINGLONG_ERR(fmt::format("failed to create lock file {}: {}",
-                                        common::dir::repoLockPath,
+    LINGLONG_TRACE("lock whole repo");
+
+    if (lockFd != -1) {
+        return LINGLONG_ERR("repository is already locked");
+    }
+
+    auto fd = ::open(m_repoLockPath.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd == -1) {
+        return LINGLONG_ERR(fmt::format("failed to open lock file {}: {}",
+                                        m_repoLockPath.string(),
                                         common::error::errorString(errno)));
     }
 
     struct flock locker{ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
 
-    if (::fcntl(lockFd, F_SETLK, &locker) == -1) {
+    if (::fcntl(fd, F_SETLK, &locker) == -1) {
+        const auto err = errno;
+        ::close(fd);
         return LINGLONG_ERR(fmt::format("failed to lock {}: {}",
-                                        common::dir::repoLockPath,
-                                        common::error::errorString(errno)));
+                                        m_repoLockPath.string(),
+                                        common::error::errorString(err)));
     }
 
+    lockFd = fd;
     return LINGLONG_OK;
 }
 
 [[nodiscard]] utils::error::Result<void> PackageManager::unlockRepo() noexcept
 {
-    LINGLONG_TRACE("unlock whole repo")
+    LINGLONG_TRACE("unlock whole repo");
 
     if (lockFd == -1) {
         return LINGLONG_OK;
     }
 
+    const auto fd = std::exchange(lockFd, -1);
+
     struct flock unlocker{ .l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
 
-    if (::fcntl(lockFd, F_SETLK, &unlocker)) {
-        return LINGLONG_ERR(fmt::format("failed to unlock {}: {}",
-                                        common::dir::repoLockPath,
-                                        common::error::errorString(errno)));
+    int fcntlRet = ::fcntl(fd, F_SETLK, &unlocker);
+    int fcntlErr = errno;
+
+    if (::close(fd) == -1) {
+        LogW("failed to close lock file {}: {}",
+             m_repoLockPath.string(),
+             common::error::errorString(errno));
     }
 
-    ::close(lockFd);
-    lockFd = -1;
+    if (fcntlRet == -1) {
+        return LINGLONG_ERR(fmt::format("failed to unlock {}: {}",
+                                        m_repoLockPath.string(),
+                                        common::error::errorString(fcntlErr)));
+    }
 
     return LINGLONG_OK;
 }
@@ -452,6 +474,7 @@ utils::error::Result<void> PackageManager::switchAppVersion(const package::Refer
 
 void PackageManager::deferredUninstall() noexcept
 {
+    const std::lock_guard operationLock(m_repoLockMutex);
     if (auto ret = lockRepo(); !ret) {
         LogE("failed to lock repo: {}", ret.error());
         return;

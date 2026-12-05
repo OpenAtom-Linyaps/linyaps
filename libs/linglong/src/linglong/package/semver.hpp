@@ -27,6 +27,7 @@ SOFTWARE.
 
 #include <QRegularExpression>
 
+#include <algorithm>
 #include <iostream>
 #include <ostream>
 #include <string>
@@ -191,8 +192,9 @@ public:
             if (digit == std::string::npos) {
                 value = "1" + std::string(value.size(), '0');
             } else {
-                ++value[digit];
-                value.replace(digit + 1, std::string::npos, value.size() - digit - 1, '0');
+                auto *digits = value.data();
+                ++digits[digit];
+                std::fill(digits + digit + 1, digits + value.size(), '0');
             }
             new_parts[last_numeric_index] = prerelease_part(std::move(value));
         } else {

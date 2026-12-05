@@ -519,6 +519,7 @@ pfl_add_libraries(
   cdi_drv
   APPS
   ll-init
+  ll-dialog
   ll-builder
   ll-cli
   ll-cdi-drv

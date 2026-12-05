@@ -8,12 +8,16 @@
 #include <gtest/gtest.h>
 
 #include "../../common/tempdir.h"
+#include "linglong/api/types/v1/Generators.hpp"
+#include "linglong/package/layer_dir.h"
 #include "linglong/package_manager/action.h"
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/container_builder.h"
 #include "linglong/utils/finally/finally.h"
 #include "ocppi/cli/crun/Crun.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <QCoreApplication>
 #include <QEventLoop>
@@ -59,10 +63,13 @@ public:
     {
     }
 
+    utils::error::Result<void> initialize() { return init(true); }
+
     MOCK_METHOD(utils::error::Result<std::vector<api::types::v1::RepositoryCacheLayersItem>>,
                 listLocalBy,
                 (const repo::repoCacheQuery &query),
                 (override, const, noexcept));
+    MOCK_METHOD(utils::error::Result<void>, prune, (), (override));
 };
 
 class MockAction : public service::Action
@@ -463,31 +470,52 @@ TEST_F(ActionTest, PackageManagerRepoLockLifecycle)
 
 TEST_F(ActionTest, PackageManagerRepoLockSerializesDeferredUninstallAndTask)
 {
-    const auto lockFilePath = tempDir->path() / "test_repo_deferred_uninstall.lock";
+    const auto runtimeDir = tempDir->path() / "runtime";
+    ASSERT_TRUE(std::filesystem::create_directory(runtimeDir));
+    const auto lockFilePath = runtimeDir / "lock";
     {
         std::ofstream ofs(lockFilePath);
         ASSERT_TRUE(ofs.is_open());
     }
     setRepoLockPath(lockFilePath);
 
-    const auto ref = package::Reference::parse("main:org.example.RepoLockTest/1.0.0/x86_64");
-    ASSERT_TRUE(ref);
-    const auto baseline = isRefBusy(*ref);
-    if (!baseline) {
-        // The runtime directory may be absent when testing outside the daemon.
-        ASSERT_THAT(baseline.error().message(),
-                    ::testing::HasSubstr("failed to get running containers"));
+    const auto initialized = repo->initialize();
+    ASSERT_TRUE(initialized) << initialized.error().message();
+    const auto sourceLayer = tempDir->path() / "layer-source";
+    ASSERT_TRUE(std::filesystem::create_directories(sourceLayer / "files"));
+    api::types::v1::PackageInfoV2 info{};
+    info.id = "org.example.RepoLockTest";
+    info.channel = "main";
+    info.version = "1.0.0";
+    info.kind = "app";
+    info.arch = { "x86_64" };
+    info.packageInfoV2Module = "binary";
+    {
+        std::ofstream infoFile(sourceLayer / "info.json");
+        infoFile << nlohmann::json(info).dump();
+        ASSERT_TRUE(infoFile);
     }
 
-    int argc = 0;
+    const auto ref = package::Reference::fromPackageInfo(info);
+    ASSERT_TRUE(ref);
+    const auto layer = repo->importLayerDir(package::LayerDir{ sourceLayer });
+    ASSERT_TRUE(layer) << layer.error().message();
+    const auto deployedLayer = repo->getLayerDir(*ref, info.packageInfoV2Module);
+    ASSERT_TRUE(deployedLayer) << deployedLayer.error().message();
+    const auto marked = repo->markDeleted(*ref, true, info.packageInfoV2Module);
+    ASSERT_TRUE(marked) << marked.error().message();
+
+    int argc = 1;
+    char programName[] = "ll-tests";
+    char *argv[] = { programName, nullptr };
     std::optional<QCoreApplication> app;
     if (!QCoreApplication::instance()) {
-        app.emplace(argc, nullptr);
+        app.emplace(argc, argv);
     }
 
     constexpr auto waitLimit = std::chrono::seconds(5);
-    std::promise<void> timerHasLock;
-    auto timerHasLockFuture = timerHasLock.get_future();
+    std::promise<void> pruningStarted;
+    auto pruningStartedFuture = pruningStarted.get_future();
     std::promise<void> taskEnteringBusyCheck;
     auto taskEnteringBusyCheckFuture = taskEnteringBusyCheck.get_future();
     std::promise<utils::error::Result<bool>> taskResult;
@@ -495,7 +523,7 @@ TEST_F(ActionTest, PackageManagerRepoLockSerializesDeferredUninstallAndTask)
 
     PackageTaskQueue queue(nullptr);
     auto queuedTask = queue.addPackageTask([&](Task &task) {
-        if (timerHasLockFuture.wait_for(waitLimit) != std::future_status::ready) {
+        if (pruningStartedFuture.wait_for(waitLimit) != std::future_status::ready) {
             return;
         }
         taskEnteringBusyCheck.set_value();
@@ -507,6 +535,10 @@ TEST_F(ActionTest, PackageManagerRepoLockSerializesDeferredUninstallAndTask)
 
     EXPECT_CALL(*repo, listLocalBy(_)).WillOnce([&](const repo::repoCacheQuery &query) {
         EXPECT_EQ(query.deleted, true);
+        return repo->OSTreeRepo::listLocalBy(query);
+    });
+    EXPECT_CALL(*repo, prune()).WillOnce([&]() {
+        EXPECT_FALSE(std::filesystem::exists(deployedLayer->path()));
         EXPECT_GE(getLockFd(), 0);
 
         const auto nested = isRefBusy(*ref);
@@ -515,11 +547,14 @@ TEST_F(ActionTest, PackageManagerRepoLockSerializesDeferredUninstallAndTask)
             EXPECT_THAT(nested.error().message(), ::testing::HasSubstr("already locked"));
         }
 
-        timerHasLock.set_value();
+        pruningStarted.set_value();
         EXPECT_EQ(taskEnteringBusyCheckFuture.wait_for(waitLimit), std::future_status::ready);
         EXPECT_EQ(taskResultFuture.wait_for(std::chrono::milliseconds(100)),
                   std::future_status::timeout);
-        return std::vector<api::types::v1::RepositoryCacheLayersItem>{};
+        auto pruned = repo->OSTreeRepo::prune();
+        EXPECT_TRUE(pruned) << pruned.error().message();
+        EXPECT_EQ(taskResultFuture.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+        return pruned;
     });
 
     QEventLoop loop;
@@ -532,12 +567,8 @@ TEST_F(ActionTest, PackageManagerRepoLockSerializesDeferredUninstallAndTask)
 
     ASSERT_EQ(taskResultFuture.wait_for(waitLimit), std::future_status::ready);
     const auto result = taskResultFuture.get();
-    ASSERT_EQ(result.has_value(), baseline.has_value());
-    if (baseline) {
-        EXPECT_EQ(*result, *baseline);
-    } else {
-        EXPECT_EQ(result.error().message(), baseline.error().message());
-    }
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_FALSE(*result);
     EXPECT_EQ(getLockFd(), -1);
 }
 

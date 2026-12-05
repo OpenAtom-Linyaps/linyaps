@@ -152,9 +152,8 @@ private:
 
     utils::error::Result<void> setConfigurationImpl(const QVariantMap &parameters) noexcept;
 
-    [[nodiscard]] static utils::error::Result<
-      std::vector<api::types::v1::ContainerProcessStateInfo>>
-    getAllRunningContainers() noexcept;
+    [[nodiscard]] utils::error::Result<std::vector<api::types::v1::ContainerProcessStateInfo>>
+    getAllRunningContainers() const noexcept;
     utils::error::Result<bool> isRefBusy(const package::Reference &ref) noexcept;
     void deferredUninstall() noexcept;
     utils::error::Result<void>

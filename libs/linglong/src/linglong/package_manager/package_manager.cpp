@@ -290,14 +290,16 @@ utils::error::Result<bool> PackageManager::isRefBusy(const package::Reference &r
 }
 
 utils::error::Result<std::vector<api::types::v1::ContainerProcessStateInfo>>
-PackageManager::getAllRunningContainers() noexcept
+PackageManager::getAllRunningContainers() const noexcept
 {
     LINGLONG_TRACE("get all running containers");
 
+    // The repository lock and per-user container state share the runtime directory.
+    const auto runtimeDir = m_repoLockPath.parent_path();
     std::error_code ec;
-    auto user_iterator = std::filesystem::directory_iterator{ "/run/linglong", ec };
+    auto user_iterator = std::filesystem::directory_iterator{ runtimeDir, ec };
     if (ec) {
-        return LINGLONG_ERR("failed to list /run/linglong", ec);
+        return LINGLONG_ERR(fmt::format("failed to list {}", runtimeDir), ec);
     }
 
     std::vector<api::types::v1::ContainerProcessStateInfo> result;

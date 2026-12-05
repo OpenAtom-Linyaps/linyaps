@@ -21,6 +21,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
@@ -173,11 +174,17 @@ utils::error::Result<pid_t> startCommand(const std::filesystem::path &path,
     return pid;
 }
 
-utils::error::Result<void> communicate(io::Pipe &input,
-                                       io::Pipe &output,
-                                       const std::string &content,
-                                       const Deadline &deadline,
-                                       std::string &result) noexcept
+struct StdinTransfer
+{
+    std::size_t written = 0;
+    int error = 0;
+};
+
+utils::error::Result<StdinTransfer> communicate(io::Pipe &input,
+                                                io::Pipe &output,
+                                                const std::string &content,
+                                                const Deadline &deadline,
+                                                std::string &result) noexcept
 {
     LINGLONG_TRACE("exchange command input and output");
     for (const auto fd : { input.writeEnd(), output.readEnd() }) {
@@ -210,7 +217,7 @@ utils::error::Result<void> communicate(io::Pipe &input,
         }
     }
 
-    std::size_t written = 0;
+    StdinTransfer transfer;
     std::array<char, 8192> buffer{};
     while (input || output) {
         const auto remaining = remainingMilliseconds(deadline);
@@ -222,7 +229,8 @@ utils::error::Result<void> communicate(io::Pipe &input,
             return LINGLONG_ERR(ready);
         }
         for (int i = 0; i < ready->count; ++i) {
-            const auto fd = ready->events[i].data.fd;
+            const auto &event = ready->events[i];
+            const auto fd = event.data.fd;
             if (fd == output.readEnd()) {
                 const auto size = ::read(fd, buffer.data(), buffer.size());
                 if (size > 0) {
@@ -232,26 +240,28 @@ utils::error::Result<void> communicate(io::Pipe &input,
                     output.closeReadEnd();
                 }
             } else if (fd == input.writeEnd()) {
-                const auto size = ::write(fd, content.data() + written, content.size() - written);
-                if (size < 0) {
-                    const auto error = errno;
-                    if (error == EINTR || error == EAGAIN) {
-                        continue;
+                if ((event.events & (EPOLLERR | EPOLLHUP)) != 0) {
+                    transfer.error = EPIPE;
+                } else {
+                    const auto size = ::write(fd,
+                                              content.data() + transfer.written,
+                                              content.size() - transfer.written);
+                    if (size > 0) {
+                        transfer.written += static_cast<std::size_t>(size);
+                    } else if (size == 0) {
+                        transfer.error = EPIPE;
+                    } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                        transfer.error = errno;
                     }
-                    if (error != EPIPE) {
-                        return LINGLONG_ERR("failed to write command input", error);
-                    }
-                } else if (size > 0) {
-                    written += static_cast<std::size_t>(size);
                 }
-                if (size <= 0 || written == content.size()) {
+                if (transfer.error != 0 || transfer.written == content.size()) {
                     loop->remove(fd);
                     input.closeWriteEnd();
                 }
             }
         }
     }
-    return LINGLONG_OK;
+    return transfer;
 }
 
 std::string timeoutMessage(std::chrono::milliseconds timeout,
@@ -268,9 +278,32 @@ std::string timeoutMessage(std::chrono::milliseconds timeout,
     return message;
 }
 
-utils::error::Result<std::string> commandResult(int status, std::string output)
+utils::error::Result<std::string> commandResult(int status,
+                                                std::string output,
+                                                const StdinTransfer &input,
+                                                std::size_t inputSize)
 {
     LINGLONG_TRACE("check command result");
+    if (input.error != 0) {
+        std::string childState = "abnormal exit";
+        if (WIFEXITED(status)) {
+            childState = fmt::format("exit code {}", WEXITSTATUS(status));
+        } else if (WIFSIGNALED(status)) {
+            childState = fmt::format("killed by signal {}", WTERMSIG(status));
+        }
+
+        const auto reason = input.error == EPIPE
+          ? std::string{ "child closed stdin (broken pipe)" }
+          : fmt::format("failed to write to child stdin: {}",
+                        common::error::errorString(input.error));
+        return LINGLONG_ERR(fmt::format("{} while writing {} of {} bytes, {}: {}",
+                                        reason,
+                                        input.written,
+                                        inputSize,
+                                        childState,
+                                        output),
+                            input.error);
+    }
     if (WIFEXITED(status)) {
         const auto exitCode = WEXITSTATUS(status);
         if (exitCode == 0) {
@@ -329,6 +362,14 @@ std::filesystem::path Cmd::getCommandPath()
     return {};
 }
 
+// Run the command and capture its stdout.
+//
+// stdin and stdout are connected through pipes whose ownership is split across
+// fork(): the parent keeps the read end of stdout and the write end of stdin,
+// while the child gets the write end of stdout and the read end of stdin. Each
+// side closes the end it does not use, so the child observes EOF on stdin once
+// m_stdinContent has been written, and the parent observes EOF on stdout once
+// the child is gone.
 utils::error::Result<std::string> Cmd::exec(const std::vector<std::string> &args) noexcept
 {
     LINGLONG_TRACE(fmt::format("exec cmd: {} args: {}", m_command, fmt::join(args, ", ")));
@@ -367,7 +408,8 @@ utils::error::Result<std::string> Cmd::exec(const std::vector<std::string> &args
     ChildProcess child(*started, createProcessGroup);
     pipes->closeChildEnds();
 
-    // Block only in the parent so the executed command keeps the caller's signal mask.
+    // Block SIGPIPE in this thread so a racing pipe closure becomes a write error.
+    // The child has already started with the caller's signal mask.
     sigset_t blocked;
     ::sigemptyset(&blocked);
     ::sigaddset(&blocked, SIGPIPE);
@@ -408,7 +450,7 @@ utils::error::Result<std::string> Cmd::exec(const std::vector<std::string> &args
         }
         return LINGLONG_ERR(status);
     }
-    return commandResult(*status, std::move(output));
+    return commandResult(*status, std::move(output), *result, m_stdinContent.size());
 }
 
 Cmd &Cmd::setEnv(const std::string &name, const std::string &value) noexcept

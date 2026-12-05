@@ -27,11 +27,14 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <utility>
 
 namespace linglong::service {
 
 class Action;
+
+namespace tests {
+class ActionTest;
+}
 
 class PackageManager : public QObject, protected QDBusContext
 {
@@ -119,26 +122,13 @@ public
     utils::error::Result<void> uninstallRefModule(const package::Reference &ref,
                                                   const std::string &module) noexcept;
 
-protected:
+private:
+    friend class tests::ActionTest;
+
+    // Call with m_repoLockMutex held for the entire repository operation.
     [[nodiscard]] utils::error::Result<void> lockRepo() noexcept;
     [[nodiscard]] utils::error::Result<void> unlockRepo() noexcept;
 
-    void setRepoLockPath(std::filesystem::path path) noexcept
-    {
-        const std::lock_guard<std::mutex> lock(m_repoLockMutex);
-        m_repoLockPath = std::move(path);
-    }
-
-    [[nodiscard]] int getLockFd() const noexcept
-    {
-        const std::lock_guard<std::mutex> lock(m_repoLockMutex);
-        return lockFd;
-    }
-
-    int lockFd{ -1 };
-    mutable std::mutex m_repoLockMutex;
-
-private:
     QVariantMap installFromLayer(const QDBusUnixFileDescriptor &fd,
                                  const api::types::v1::CommonOptions &options,
                                  const CallerContext &ctx) noexcept;
@@ -175,11 +165,15 @@ private:
 
     std::unique_ptr<linglong::repo::OSTreeRepo> repo;
     std::unique_ptr<linglong::runtime::ContainerBuilder> containerBuilder;
+    // Other threads wait for the current operation. Same-thread re-entry reaches
+    // lockRepo(), which rejects it without releasing the active file lock.
+    std::recursive_mutex m_repoLockMutex;
+    std::filesystem::path m_repoLockPath;
+    int lockFd{ -1 };
     PackageTaskQueue tasks;
     PackageTaskQueue m_search_queue;
     PackageTaskQueue m_init_run_context_queue;
 
-    std::filesystem::path m_repoLockPath;
     bool daemonModeInitialized{ false };
     bool m_peerMode{ false };
 };

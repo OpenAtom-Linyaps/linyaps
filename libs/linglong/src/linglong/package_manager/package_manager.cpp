@@ -123,10 +123,10 @@ PackageManager::PackageManager(
     : QObject(parent)
     , repo(std::move(repo))
     , containerBuilder(std::move(containerBuilder))
+    , m_repoLockPath(common::dir::repoLockPath)
     , tasks(this)
     , m_search_queue(this)
     , m_init_run_context_queue(this)
-    , m_repoLockPath(common::dir::repoLockPath)
 {
 }
 
@@ -234,6 +234,7 @@ void PackageManager::initDaemonMode(bool peerMode) noexcept
 
 PackageManager::~PackageManager()
 {
+    const std::lock_guard operationLock(m_repoLockMutex);
     auto ret = unlockRepo();
     if (!ret) {
         LogE("failed to unlock repo: {}", ret.error());
@@ -244,6 +245,7 @@ utils::error::Result<bool> PackageManager::isRefBusy(const package::Reference &r
 {
     LINGLONG_TRACE(fmt::format("check if ref[{}] is used by some apps", ref.toString()));
 
+    const std::lock_guard operationLock(m_repoLockMutex);
     auto ret = lockRepo();
     if (!ret) {
         return LINGLONG_ERR("failed to lock repo, underlying data will not be removed", ret);
@@ -345,8 +347,6 @@ PackageManager::getAllRunningContainers() noexcept
 {
     LINGLONG_TRACE("lock whole repo");
 
-    const std::lock_guard<std::mutex> lock(m_repoLockMutex);
-
     if (lockFd != -1) {
         return LINGLONG_ERR("repository is already locked");
     }
@@ -375,8 +375,6 @@ PackageManager::getAllRunningContainers() noexcept
 [[nodiscard]] utils::error::Result<void> PackageManager::unlockRepo() noexcept
 {
     LINGLONG_TRACE("unlock whole repo");
-
-    const std::lock_guard<std::mutex> lock(m_repoLockMutex);
 
     if (lockFd == -1) {
         return LINGLONG_OK;
@@ -474,6 +472,7 @@ utils::error::Result<void> PackageManager::switchAppVersion(const package::Refer
 
 void PackageManager::deferredUninstall() noexcept
 {
+    const std::lock_guard operationLock(m_repoLockMutex);
     if (auto ret = lockRepo(); !ret) {
         LogE("failed to lock repo: {}", ret.error());
         return;

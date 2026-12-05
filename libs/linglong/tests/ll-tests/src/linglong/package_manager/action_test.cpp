@@ -15,12 +15,20 @@
 #include "linglong/utils/finally/finally.h"
 #include "ocppi/cli/crun/Crun.hpp"
 
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QTimer>
+
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -86,21 +94,9 @@ public:
     }
 };
 
-class TestPackageManager : public service::PackageManager
-{
-public:
-    using service::PackageManager::getLockFd;
-    using service::PackageManager::lockRepo;
-    using service::PackageManager::PackageManager;
-    using service::PackageManager::setRepoLockPath;
-    using service::PackageManager::unlockRepo;
+} // namespace
 
-    void injectLockFdForTest(int fd) noexcept
-    {
-        const std::lock_guard<std::mutex> lock(m_repoLockMutex);
-        lockFd = fd;
-    }
-};
+namespace linglong::service::tests {
 
 class ActionTest : public ::testing::Test
 {
@@ -113,9 +109,9 @@ protected:
         cli = ocppi::cli::crun::Crun::New(tempDir->path()).value();
         auto containerBuilderOwner = std::make_unique<runtime::ContainerBuilder>(*cli);
         containerBuilder = containerBuilderOwner.get();
-        pm = std::make_unique<TestPackageManager>(std::move(repoOwner),
-                                                  std::move(containerBuilderOwner),
-                                                  nullptr);
+        pm = std::make_unique<PackageManager>(std::move(repoOwner),
+                                              std::move(containerBuilderOwner),
+                                              nullptr);
         mockAction = std::make_unique<MockAction>(*pm, *repo, api::types::v1::CommonOptions());
     }
 
@@ -127,11 +123,36 @@ protected:
         tempDir.reset();
     }
 
+    void setRepoLockPath(const std::filesystem::path &path) { pm->m_repoLockPath = path; }
+
+    int getLockFd() const { return pm->lockFd; }
+
+    void injectLockFd(int fd) { pm->lockFd = fd; }
+
+    utils::error::Result<void> lockRepo()
+    {
+        const std::lock_guard lock(pm->m_repoLockMutex);
+        return pm->lockRepo();
+    }
+
+    utils::error::Result<void> unlockRepo()
+    {
+        const std::lock_guard lock(pm->m_repoLockMutex);
+        return pm->unlockRepo();
+    }
+
+    void deferredUninstall() { pm->deferredUninstall(); }
+
+    utils::error::Result<bool> isRefBusy(const package::Reference &ref)
+    {
+        return pm->isRefBusy(ref);
+    }
+
     std::unique_ptr<TempDir> tempDir;
     std::unique_ptr<ocppi::cli::crun::Crun> cli;
     runtime::ContainerBuilder *containerBuilder{ nullptr };
     MockRepo *repo{ nullptr };
-    std::unique_ptr<TestPackageManager> pm;
+    std::unique_ptr<PackageManager> pm;
     std::unique_ptr<MockAction> mockAction;
 };
 
@@ -410,129 +431,114 @@ TEST_F(ActionTest, PackageManagerRepoLockLifecycle)
         ASSERT_TRUE(ofs.is_open());
     }
 
-    pm->setRepoLockPath(lockFilePath);
+    setRepoLockPath(lockFilePath);
 
     // Initial state: not locked, unlockRepo returns success cleanly.
-    EXPECT_EQ(pm->getLockFd(), -1);
-    EXPECT_TRUE(pm->unlockRepo());
-    EXPECT_EQ(pm->getLockFd(), -1);
+    EXPECT_EQ(getLockFd(), -1);
+    EXPECT_TRUE(unlockRepo());
+    EXPECT_EQ(getLockFd(), -1);
 
     // Acquire repo lock
-    auto lockRet = pm->lockRepo();
+    auto lockRet = lockRepo();
     ASSERT_TRUE(lockRet) << lockRet.error().message();
-    EXPECT_NE(pm->getLockFd(), -1);
+    EXPECT_NE(getLockFd(), -1);
 
     // Verify FD_CLOEXEC flag is set on the opened descriptor
-    int flags = ::fcntl(pm->getLockFd(), F_GETFD);
+    int flags = ::fcntl(getLockFd(), F_GETFD);
     ASSERT_NE(flags, -1);
     EXPECT_TRUE((flags & FD_CLOEXEC) != 0);
 
     // Re-entrant lock attempt must be rejected
-    auto secondLock = pm->lockRepo();
+    auto secondLock = lockRepo();
     EXPECT_FALSE(secondLock);
 
     // Unlocking releases the lock and resets lockFd to -1
-    EXPECT_TRUE(pm->unlockRepo());
-    EXPECT_EQ(pm->getLockFd(), -1);
+    EXPECT_TRUE(unlockRepo());
+    EXPECT_EQ(getLockFd(), -1);
 
     // Double unlock is safe and idempotent
-    EXPECT_TRUE(pm->unlockRepo());
-    EXPECT_EQ(pm->getLockFd(), -1);
+    EXPECT_TRUE(unlockRepo());
+    EXPECT_EQ(getLockFd(), -1);
 }
 
-TEST_F(ActionTest, PackageManagerRepoLockConcurrentReentrancyProtection)
+TEST_F(ActionTest, PackageManagerRepoLockSerializesDeferredUninstallAndTask)
 {
-    const auto lockFilePath = tempDir->path() / "test_repo_concurrent.lock";
+    const auto lockFilePath = tempDir->path() / "test_repo_deferred_uninstall.lock";
     {
         std::ofstream ofs(lockFilePath);
         ASSERT_TRUE(ofs.is_open());
     }
+    setRepoLockPath(lockFilePath);
 
-    pm->setRepoLockPath(lockFilePath);
-
-    constexpr int kThreadCount = 8;
-    std::vector<std::thread> threads;
-    threads.reserve(kThreadCount);
-
-    std::atomic<bool> startFlag{ false };
-    std::atomic<int> readyCount{ 0 };
-    std::vector<utils::error::Result<void>> results(kThreadCount);
-
-    for (int i = 0; i < kThreadCount; ++i) {
-        threads.emplace_back([&, i] {
-            readyCount.fetch_add(1, std::memory_order_release);
-            while (!startFlag.load(std::memory_order_acquire)) {
-                std::this_thread::yield();
-            }
-            results[i] = pm->lockRepo();
-        });
+    const auto ref = package::Reference::parse("main:org.example.RepoLockTest/1.0.0/x86_64");
+    ASSERT_TRUE(ref);
+    const auto baseline = isRefBusy(*ref);
+    if (!baseline) {
+        // The runtime directory may be absent when testing outside the daemon.
+        ASSERT_THAT(baseline.error().message(),
+                    ::testing::HasSubstr("failed to get running containers"));
     }
 
-    // Wait until all threads are ready to race
-    while (readyCount.load(std::memory_order_acquire) < kThreadCount) {
-        std::this_thread::yield();
+    int argc = 0;
+    std::optional<QCoreApplication> app;
+    if (!QCoreApplication::instance()) {
+        app.emplace(argc, nullptr);
     }
 
-    // Release all threads simultaneously
-    startFlag.store(true, std::memory_order_release);
+    constexpr auto waitLimit = std::chrono::seconds(5);
+    std::promise<void> timerHasLock;
+    auto timerHasLockFuture = timerHasLock.get_future();
+    std::promise<void> taskEnteringBusyCheck;
+    auto taskEnteringBusyCheckFuture = taskEnteringBusyCheck.get_future();
+    std::promise<utils::error::Result<bool>> taskResult;
+    auto taskResultFuture = taskResult.get_future();
 
-    for (auto &t : threads) {
-        t.join();
-    }
-
-    // Exactly one thread must succeed in locking
-    int successCount = 0;
-    int failureCount = 0;
-    for (const auto &res : results) {
-        if (res.has_value()) {
-            ++successCount;
-        } else {
-            ++failureCount;
-            EXPECT_THAT(res.error().message(), ::testing::HasSubstr("already locked"));
+    PackageTaskQueue queue(nullptr);
+    auto queuedTask = queue.addPackageTask([&](Task &task) {
+        if (timerHasLockFuture.wait_for(waitLimit) != std::future_status::ready) {
+            return;
         }
+        taskEnteringBusyCheck.set_value();
+        taskResult.set_value(isRefBusy(*ref));
+        task.updateState(api::types::v1::State::Succeed, "busy check finished");
+    });
+    ASSERT_TRUE(queuedTask);
+    QCoreApplication::processEvents();
+
+    EXPECT_CALL(*repo, listLocalBy(_)).WillOnce([&](const repo::repoCacheQuery &query) {
+        EXPECT_EQ(query.deleted, true);
+        EXPECT_GE(getLockFd(), 0);
+
+        const auto nested = isRefBusy(*ref);
+        EXPECT_FALSE(nested);
+        if (!nested) {
+            EXPECT_THAT(nested.error().message(), ::testing::HasSubstr("already locked"));
+        }
+
+        timerHasLock.set_value();
+        EXPECT_EQ(taskEnteringBusyCheckFuture.wait_for(waitLimit), std::future_status::ready);
+        EXPECT_EQ(taskResultFuture.wait_for(std::chrono::milliseconds(100)),
+                  std::future_status::timeout);
+        return std::vector<api::types::v1::RepositoryCacheLayersItem>{};
+    });
+
+    QEventLoop loop;
+    QTimer::singleShot(0, &loop, [&] {
+        deferredUninstall();
+        loop.quit();
+    });
+    QTimer::singleShot(waitLimit, &loop, &QEventLoop::quit);
+    loop.exec();
+
+    ASSERT_EQ(taskResultFuture.wait_for(waitLimit), std::future_status::ready);
+    const auto result = taskResultFuture.get();
+    ASSERT_EQ(result.has_value(), baseline.has_value());
+    if (baseline) {
+        EXPECT_EQ(*result, *baseline);
+    } else {
+        EXPECT_EQ(result.error().message(), baseline.error().message());
     }
-
-    EXPECT_EQ(successCount, 1);
-    EXPECT_EQ(failureCount, kThreadCount - 1);
-    EXPECT_NE(pm->getLockFd(), -1);
-
-    // Test concurrent unlocking: multiple threads calling unlockRepo concurrently
-    std::atomic<bool> unlockStartFlag{ false };
-    std::atomic<int> unlockReadyCount{ 0 };
-    std::vector<utils::error::Result<void>> unlockResults(kThreadCount);
-    std::vector<std::thread> unlockThreads;
-    unlockThreads.reserve(kThreadCount);
-
-    for (int i = 0; i < kThreadCount; ++i) {
-        unlockThreads.emplace_back([&, i] {
-            unlockReadyCount.fetch_add(1, std::memory_order_release);
-            while (!unlockStartFlag.load(std::memory_order_acquire)) {
-                std::this_thread::yield();
-            }
-            unlockResults[i] = pm->unlockRepo();
-        });
-    }
-
-    while (unlockReadyCount.load(std::memory_order_acquire) < kThreadCount) {
-        std::this_thread::yield();
-    }
-    unlockStartFlag.store(true, std::memory_order_release);
-
-    for (auto &t : unlockThreads) {
-        t.join();
-    }
-
-    for (const auto &res : unlockResults) {
-        EXPECT_TRUE(res);
-    }
-    EXPECT_EQ(pm->getLockFd(), -1);
-
-    // After unlocking, subsequent lock and unlock work cleanly
-    auto finalLock = pm->lockRepo();
-    EXPECT_TRUE(finalLock);
-    EXPECT_NE(pm->getLockFd(), -1);
-    EXPECT_TRUE(pm->unlockRepo());
-    EXPECT_EQ(pm->getLockFd(), -1);
+    EXPECT_EQ(getLockFd(), -1);
 }
 
 TEST_F(ActionTest, PackageManagerRepoLockContentionNoLeak)
@@ -543,7 +549,7 @@ TEST_F(ActionTest, PackageManagerRepoLockContentionNoLeak)
         ASSERT_TRUE(ofs.is_open());
     }
 
-    pm->setRepoLockPath(lockFilePath);
+    setRepoLockPath(lockFilePath);
 
     int childReadyPipe[2]{ -1, -1 };
     int parentDonePipe[2]{ -1, -1 };
@@ -657,13 +663,18 @@ TEST_F(ActionTest, PackageManagerRepoLockContentionNoLeak)
 
     // With the child holding the lock, lockRepo() must fail and close descriptor immediately
     for (int i = 0; i < 5; ++i) {
-        auto ret = pm->lockRepo();
+        auto ret = lockRepo();
         EXPECT_FALSE(ret);
-        EXPECT_EQ(pm->getLockFd(), -1);
+        if (!ret) {
+            EXPECT_THAT(ret.error().message(), ::testing::HasSubstr("failed to lock"));
+        }
+        EXPECT_EQ(getLockFd(), -1);
     }
 
     size_t fdsAfter = 0;
     ASSERT_TRUE(countOpenFds(fdsAfter));
+    RecordProperty("fds_before", std::to_string(fdsBefore));
+    RecordProperty("fds_after", std::to_string(fdsAfter));
     EXPECT_EQ(fdsBefore, fdsAfter);
 
     // Signal child to release lock and exit
@@ -691,36 +702,46 @@ TEST_F(ActionTest, PackageManagerRepoLockContentionNoLeak)
     ASSERT_EQ(WEXITSTATUS(status), 0);
 
     // After child exits, repo lock is free and lockRepo() should succeed
-    auto lockRet = pm->lockRepo();
+    auto lockRet = lockRepo();
     EXPECT_TRUE(lockRet);
-    EXPECT_NE(pm->getLockFd(), -1);
-    EXPECT_TRUE(pm->unlockRepo());
-    EXPECT_EQ(pm->getLockFd(), -1);
+    EXPECT_NE(getLockFd(), -1);
+    EXPECT_TRUE(unlockRepo());
+    EXPECT_EQ(getLockFd(), -1);
 }
 
 TEST_F(ActionTest, PackageManagerRepoUnlockFailureCleansUpAndResets)
 {
-    // Create a pipe: valid open descriptor, but fcntl(F_SETLK) fails with EINVAL on FIFOs/pipes
-    int pipeFds[2]{ -1, -1 };
-    ASSERT_EQ(::pipe(pipeFds), 0);
-    ::close(pipeFds[1]); // Close write end
+    const auto lockFilePath = tempDir->path() / "test_repo_unlock_failure.lock";
+    {
+        std::ofstream ofs(lockFilePath);
+        ASSERT_TRUE(ofs.is_open());
+    }
+    setRepoLockPath(lockFilePath);
 
-    int testFd = pipeFds[0];
-    pm->injectLockFdForTest(testFd);
+    // Linux accepts F_GETFD on O_PATH descriptors and rejects record locking with EBADF.
+    const int testFd = ::open(lockFilePath.c_str(), O_PATH | O_CLOEXEC);
+    ASSERT_GE(testFd, 0);
+    injectLockFd(testFd);
+    ASSERT_EQ(::fcntl(testFd, F_GETFD), FD_CLOEXEC);
+    struct flock unlocker{ .l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
+    ASSERT_EQ(::fcntl(testFd, F_SETLK, &unlocker), -1);
+    ASSERT_EQ(errno, EBADF);
 
-    // unlockRepo must fail because fcntl(F_UNLCK) is not supported on a pipe
-    auto unlockRet = pm->unlockRepo();
-    EXPECT_FALSE(unlockRet);
+    const auto unlockRet = unlockRepo();
+    const int flags = ::fcntl(testFd, F_GETFD);
+    const int fdError = errno;
+    if (flags != -1 && getLockFd() == -1) {
+        ::close(testFd);
+    }
+    ASSERT_FALSE(unlockRet);
+    EXPECT_THAT(unlockRet.error().message(), ::testing::HasSubstr("failed to unlock"));
+    EXPECT_EQ(getLockFd(), -1);
+    EXPECT_EQ(flags, -1);
+    EXPECT_EQ(fdError, EBADF);
 
-    // lockFd MUST be reset to -1 despite the fcntl failure
-    EXPECT_EQ(pm->getLockFd(), -1);
-
-    // testFd MUST be closed unconditionally by unlockRepo()
-    EXPECT_EQ(::close(testFd), -1);
-    EXPECT_EQ(errno, EBADF);
-
-    // Subsequent unlock call returns success cleanly
-    EXPECT_TRUE(pm->unlockRepo());
+    EXPECT_TRUE(unlockRepo());
+    ASSERT_TRUE(lockRepo());
+    EXPECT_TRUE(unlockRepo());
 }
 
-} // namespace
+} // namespace linglong::service::tests

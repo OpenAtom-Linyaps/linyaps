@@ -377,8 +377,7 @@ TEST_F(DBusNotifierTest, MatchingActionEndsWaitWithoutCloseSignal)
     EXPECT_TRUE(result->success);
     EXPECT_EQ(result->action, QStringLiteral("install"));
     // Must return shortly after the action signal, not after the full timeout.
-    EXPECT_LT(elapsed, 3000)
-      << "call blocked until timeout despite a matching ActionInvoked";
+    EXPECT_LT(elapsed, 3000) << "call blocked until timeout despite a matching ActionInvoked";
 }
 
 // An ActionInvoked whose ID does not match the pending notification must not
@@ -439,8 +438,7 @@ TEST_F(DBusNotifierTest, NotificationClosedStillEndsWait)
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_FALSE(result->success);
     EXPECT_TRUE(result->action.isEmpty());
-    EXPECT_LT(elapsed, 3000)
-      << "matching NotificationClosed no longer ends the wait";
+    EXPECT_LT(elapsed, 3000) << "matching NotificationClosed no longer ends the wait";
 }
 
 #include "dbus_notifier_test.moc"

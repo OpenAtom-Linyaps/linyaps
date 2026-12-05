@@ -39,6 +39,9 @@ When a YAML file is a symbolic link, its contents are read from the target, but 
 **--version**
 : Display version information
 
+**-v, --verbose**
+: Increase debugging verbosity; repeatable. `-v` shows debug information; `-vv` also enables backtrace.
+
 ## COMMANDS
 
 | Command | Man Page                              | Description                                   |

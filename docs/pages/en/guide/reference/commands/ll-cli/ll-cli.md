@@ -27,7 +27,7 @@ ll-cli is a package manager frontend for managing Linyaps application installati
 : Display version information
 
 **-v, --verbose**
-: Show debug information (detailed logs)
+: Increase debugging verbosity; repeatable. `-v` shows debug information; `-vv` also enables backtrace.
 
 **--json**
 : Output results in JSON format

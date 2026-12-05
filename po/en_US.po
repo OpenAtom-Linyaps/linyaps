@@ -708,9 +708,13 @@ msgstr ""
 msgid "Use json format to output result"
 msgstr "Use JSON format to output result"
 
-#: ../apps/ll-cli/src/main.cpp:612
-msgid "Show debug info; repeat to enable backtrace"
-msgstr "Show debug info; repeat to enable backtrace"
+#: ../apps/ll-builder/src/main.cpp:492 ../apps/ll-cli/src/main.cpp:619
+msgid ""
+"Increase debugging verbosity; repeatable.\n"
+"-v outputs debug information; -vv also enables backtrace"
+msgstr ""
+"Increase debugging verbosity; repeatable.\n"
+"-v outputs debug information; -vv also enables backtrace"
 
 #: ../apps/ll-cli/src/main.cpp:615
 msgid "Don't output progress information"

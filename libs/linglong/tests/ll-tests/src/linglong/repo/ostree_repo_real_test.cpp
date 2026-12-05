@@ -75,11 +75,13 @@ protected:
 
     // Creates a layer directory on disk (info.json + files), commits it into
     // the real ostree repo, and returns the resulting local reference.
-    std::optional<Reference> importLayer(const std::string &id,
-                                         const std::string &version,
-                                         const std::string &kind,
-                                         const std::string &module,
-                                         const std::vector<std::string> &relFiles)
+    std::optional<Reference>
+    importLayer(const std::string &id,
+                const std::string &version,
+                const std::string &kind,
+                const std::string &module,
+                const std::vector<std::string> &relFiles,
+                const std::optional<std::vector<std::string>> &command = std::nullopt)
     {
         std::error_code ec;
         auto layerDir = repoRoot / ("layersrc-" + id);
@@ -102,6 +104,7 @@ protected:
         info.channel = "stable";
         info.arch = { "x86_64" };
         info.packageInfoV2Module = module;
+        info.command = command;
         nlohmann::json j = info;
         std::ofstream{ layerDir / "info.json" } << j.dump();
 
@@ -998,6 +1001,60 @@ TEST_F(RealRepoTest, RepairRedeploysLayerWithoutInfoFile)
     ASSERT_TRUE(info.has_value()) << info.error().message();
     EXPECT_EQ(info->id, "org.deepin.runtime");
     EXPECT_TRUE(fs::exists(layerDir / "files" / "usr" / "lib" / "libruntime.so"));
+}
+
+TEST_F(RealRepoTest, RepairRedeploysLayersWithEmptyOrTruncatedMetadata)
+{
+    auto app = repo->getLayerItem(*appRef, "binary");
+    auto runtime = repo->getLayerItem(*runtimeRef, "binary");
+    ASSERT_TRUE(app.has_value()) << app.error().message();
+    ASSERT_TRUE(runtime.has_value()) << runtime.error().message();
+
+    const auto appInfo = repoRoot / "layers" / app->commit / "info.json";
+    const auto runtimeInfo = repoRoot / "layers" / runtime->commit / "info.json";
+    ASSERT_TRUE(fs::remove(appInfo));
+    ASSERT_TRUE(fs::remove(runtimeInfo));
+    ASSERT_TRUE(bool(std::ofstream(appInfo)));
+    std::ofstream(runtimeInfo) << R"({"id":)";
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    auto restoredApp = LayerDir(appInfo.parent_path()).info();
+    auto restoredRuntime = LayerDir(runtimeInfo.parent_path()).info();
+    ASSERT_TRUE(restoredApp.has_value()) << restoredApp.error().message();
+    ASSERT_TRUE(restoredRuntime.has_value()) << restoredRuntime.error().message();
+    EXPECT_EQ(restoredApp->id, app->info.id);
+    EXPECT_EQ(restoredRuntime->id, runtime->info.id);
+}
+
+TEST_F(RealRepoTest, RepairRecreatesMissingLayersAndReexportsAppWrapper)
+{
+    auto wrapperRef = importLayer("com.example.wrapper",
+                                  "1.0.0",
+                                  "app",
+                                  "binary",
+                                  { "files/usr/bin/hello" },
+                                  std::vector<std::string>{ "/usr/bin/hello" });
+    ASSERT_TRUE(wrapperRef.has_value());
+    const auto layers = repoRoot / "layers";
+    const auto entries = repoRoot / "entries";
+    ASSERT_TRUE(fs::create_directory(entries));
+    ASSERT_GT(fs::remove_all(layers), 0U);
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    repo = std::move(*reopened);
+
+    auto app = repo->getLayerDir(*wrapperRef, "binary");
+    auto runtime = repo->getLayerDir(*runtimeRef, "binary");
+    ASSERT_TRUE(app.has_value()) << app.error().message();
+    ASSERT_TRUE(runtime.has_value()) << runtime.error().message();
+    EXPECT_TRUE(fs::exists(app->filesDirPath() / "usr/bin/hello"));
+    EXPECT_TRUE(fs::exists(runtime->filesDirPath() / "usr/lib/libruntime.so"));
+    EXPECT_TRUE(fs::is_symlink(entries / "bin/com.example.wrapper"));
+    EXPECT_TRUE(fs::is_regular_file(entries / "bin/com.example.wrapper"));
 }
 
 // A crash after moving the old deployment aside must preserve that complete

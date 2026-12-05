@@ -311,4 +311,150 @@ TEST_F(ActionTest, InstallSameRuntime)
     EXPECT_EQ(result->newRef->reference.toString(), "main:id1/1.0.0/x86_64");
 }
 
+TEST_F(ActionTest, ExtraModuleWithInstalledBinaryModule)
+{
+    api::types::v1::PackageInfoV2 packageInfo = {
+        .arch = std::vector<std::string>{ "x86_64" },
+        .channel = "main",
+        .id = "id1",
+        .kind = "app",
+        .packageInfoV2Module = "develop",
+        .version = "1.0.0",
+    };
+    auto ref = package::Reference::fromPackageInfo(packageInfo);
+    ASSERT_TRUE(ref);
+
+    auto matchesQuery = [](const repo::repoCacheQuery &query) {
+        return query.id == "id1" && query.channel == "main" && query.version == "1.0.0"
+            && query.deleted.value_or(true) == false
+            && query.architecture.value_or("") == "x86_64";
+    };
+    EXPECT_CALL(*repo, listLocalBy(::testing::Truly(matchesQuery)))
+      .WillOnce(Return(std::vector<api::types::v1::RepositoryCacheLayersItem>{
+        api::types::v1::RepositoryCacheLayersItem{ .info = {
+                                                     .arch = std::vector<std::string>{ "x86_64" },
+                                                     .channel = "main",
+                                                     .id = "id1",
+                                                     .kind = "app",
+                                                     .packageInfoV2Module = "binary",
+                                                     .version = "1.0.0",
+                                                   } } }));
+
+    auto result = service::Action::checkExtraModuleRequiresMain(*repo,
+                                                                *ref,
+                                                                "1.0.0",
+                                                                "develop");
+    EXPECT_TRUE(result);
+}
+
+TEST_F(ActionTest, ExtraModuleWithInstalledRuntimeModule)
+{
+    api::types::v1::PackageInfoV2 packageInfo = {
+        .arch = std::vector<std::string>{ "x86_64" },
+        .channel = "main",
+        .id = "id1",
+        .kind = "app",
+        .packageInfoV2Module = "develop",
+        .version = "1.0.0",
+    };
+    auto ref = package::Reference::fromPackageInfo(packageInfo);
+    ASSERT_TRUE(ref);
+
+    EXPECT_CALL(*repo, listLocalBy(_))
+      .WillOnce(Return(std::vector<api::types::v1::RepositoryCacheLayersItem>{
+        api::types::v1::RepositoryCacheLayersItem{ .info = {
+                                                     .arch = std::vector<std::string>{ "x86_64" },
+                                                     .channel = "main",
+                                                     .id = "id1",
+                                                     .kind = "runtime",
+                                                     .packageInfoV2Module = "runtime",
+                                                     .version = "1.0.0",
+                                                   } } }));
+
+    auto result = service::Action::checkExtraModuleRequiresMain(*repo,
+                                                                *ref,
+                                                                "1.0.0",
+                                                                "develop");
+    EXPECT_TRUE(result);
+}
+
+TEST_F(ActionTest, ExtraModuleWithoutInstalledMainModule)
+{
+    api::types::v1::PackageInfoV2 packageInfo = {
+        .arch = std::vector<std::string>{ "x86_64" },
+        .channel = "main",
+        .id = "id1",
+        .kind = "app",
+        .packageInfoV2Module = "develop",
+        .version = "1.0.0",
+    };
+    auto ref = package::Reference::fromPackageInfo(packageInfo);
+    ASSERT_TRUE(ref);
+
+    EXPECT_CALL(*repo, listLocalBy(_))
+      .WillOnce(Return(std::vector<api::types::v1::RepositoryCacheLayersItem>{
+        api::types::v1::RepositoryCacheLayersItem{ .info = {
+                                                     .arch = std::vector<std::string>{ "x86_64" },
+                                                     .channel = "main",
+                                                     .id = "id1",
+                                                     .kind = "app",
+                                                     .packageInfoV2Module = "develop",
+                                                     .version = "1.0.0",
+                                                   } } }));
+
+    auto result = service::Action::checkExtraModuleRequiresMain(*repo,
+                                                                *ref,
+                                                                "1.0.0",
+                                                                "develop");
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code(),
+              static_cast<int>(utils::error::ErrorCode::AppInstallModuleRequireAppFirst));
+    EXPECT_NE(result.error().message().find("please install it first"), std::string::npos);
+}
+
+TEST_F(ActionTest, MainModuleSkipsMainModuleCheck)
+{
+    api::types::v1::PackageInfoV2 packageInfo = {
+        .arch = std::vector<std::string>{ "x86_64" },
+        .channel = "main",
+        .id = "id1",
+        .kind = "app",
+        .packageInfoV2Module = "binary",
+        .version = "1.0.0",
+    };
+    auto ref = package::Reference::fromPackageInfo(packageInfo);
+    ASSERT_TRUE(ref);
+
+    EXPECT_CALL(*repo, listLocalBy(_)).Times(0);
+
+    auto result = service::Action::checkExtraModuleRequiresMain(*repo,
+                                                                *ref,
+                                                                "1.0.0",
+                                                                "binary");
+    EXPECT_TRUE(result);
+}
+
+TEST_F(ActionTest, ExtraModuleMainModuleQueryFailureIsPropagated)
+{
+    api::types::v1::PackageInfoV2 packageInfo = {
+        .arch = std::vector<std::string>{ "x86_64" },
+        .channel = "main",
+        .id = "id1",
+        .kind = "app",
+        .packageInfoV2Module = "develop",
+        .version = "1.0.0",
+    };
+    auto ref = package::Reference::fromPackageInfo(packageInfo);
+    ASSERT_TRUE(ref);
+
+    EXPECT_CALL(*repo, listLocalBy(_)).WillOnce(Return(LINGLONG_ERR("query failed")));
+
+    auto result = service::Action::checkExtraModuleRequiresMain(*repo,
+                                                                *ref,
+                                                                "1.0.0",
+                                                                "develop");
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message().find("query failed"), std::string::npos);
+}
+
 } // namespace

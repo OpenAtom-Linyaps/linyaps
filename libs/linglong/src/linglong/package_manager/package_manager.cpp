@@ -24,6 +24,7 @@
 #include "linglong/package/layer_file.h"
 #include "linglong/package/layer_packager.h"
 #include "linglong/package/reference.h"
+#include "linglong/package_manager/action.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/package_manager/package_update.h"
 #include "linglong/package_manager/polkit_authority.h"
@@ -607,34 +608,14 @@ QVariantMap PackageManager::installFromLayer(const QDBusUnixFileDescriptor &fd,
       api::types::v1::InteractionMessageType::Install;
 
     additionalMessage.remoteRef = packageRef.toString();
-    // When installing an extra module (anything other than the main binary/runtime
-    // module), make sure the main module of the same version is already installed;
-    // an extra module is unusable on its own.
-    if (packageInfo.packageInfoV2Module != "binary"
-        && packageInfo.packageInfoV2Module != "runtime") {
-        linglong::repo::repoCacheQuery mainQuery{ .id = packageRef.id,
-                                                  .channel = packageRef.channel,
-                                                  .version = packageRef.version.toString() };
-        auto installed = this->repo->listLocalBy(mainQuery);
-        if (installed) {
-            bool hasMainModule = false;
-            for (const auto &item : *installed) {
-                if (item.info.packageInfoV2Module == "binary"
-                    || item.info.packageInfoV2Module == "runtime") {
-                    hasMainModule = true;
-                    break;
-                }
-            }
-            if (!hasMainModule) {
-                return toDBusReply(utils::error::ErrorCode::Failed,
-                                   fmt::format("can't install module '{}' of {}: the main module "
-                                               "(binary/runtime) of version {} is not installed, "
-                                               "please install it first",
-                                               packageInfo.packageInfoV2Module,
-                                               packageRef.id,
-                                               packageRef.version.toString()));
-            }
-        }
+    // An extra module is unusable on its own. Reject it unless the matching main
+    // module of the same version is already installed.
+    if (auto ret = Action::checkExtraModuleRequiresMain(*this->repo,
+                                                        packageRef,
+                                                        packageInfo.version,
+                                                        packageInfo.packageInfoV2Module);
+        !ret) {
+        return toDBusReply(ret);
     }
 
     // Note: same as InstallRef, we should fuzzy the id instead of version

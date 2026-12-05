@@ -6,7 +6,52 @@
 
 #include "linglong/repo/ostree_repo.h"
 
+#include <fmt/format.h>
+
 namespace linglong::service {
+
+bool Action::isMainModule(const std::string &module)
+{
+    return module == "binary" || module == "runtime";
+}
+
+utils::error::Result<void>
+Action::checkExtraModuleRequiresMain(repo::OSTreeRepo &repo,
+                                     const package::Reference &packageRef,
+                                     const std::string &version,
+                                     const std::string &module)
+{
+    LINGLONG_TRACE("check extra module requires main module");
+
+    if (isMainModule(module)) {
+        return LINGLONG_OK;
+    }
+
+    repo::repoCacheQuery query{ .id = packageRef.id,
+                                .channel = packageRef.channel,
+                                .version = version,
+                                .deleted = false,
+                                .architecture = packageRef.arch.toString() };
+    auto installed = repo.listLocalBy(query);
+    if (!installed) {
+        return LINGLONG_ERR(installed);
+    }
+
+    for (const auto &item : *installed) {
+        if (isMainModule(item.info.packageInfoV2Module)) {
+            return LINGLONG_OK;
+        }
+    }
+
+    return LINGLONG_ERR(fmt::format("can't install module '{}' of {}: the main module "
+                                    "(binary/runtime) of version {} ({}) is not installed, "
+                                    "please install it first",
+                                    module,
+                                    packageRef.id,
+                                    version,
+                                    packageRef.arch.toString()),
+                        utils::error::ErrorCode::AppInstallModuleRequireAppFirst);
+}
 
 utils::error::Result<ActionOperation>
 Action::getActionOperation(const api::types::v1::PackageInfoV2 &target, bool extraModuleOnly)

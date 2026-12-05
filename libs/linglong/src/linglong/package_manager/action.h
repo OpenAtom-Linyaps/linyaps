@@ -6,6 +6,9 @@
 
 #include "linglong/api/types/v1/CommonOptions.hpp"
 #include "linglong/package/reference.h"
+#include "linglong/utils/error/error.h"
+
+#include <string>
 
 namespace linglong::repo {
 class OSTreeRepo;
@@ -44,6 +47,18 @@ public:
     }
 
     virtual ~Action() = default;
+
+    // Main modules are the only modules an application can run on directly.
+    static bool isMainModule(const std::string &module);
+
+    // Refuse to install an extra module unless the matching main module of the same
+    // version is already installed. The raw version string is used for the local query
+    // because the cache stores versions exactly as they were written by the builder.
+    static utils::error::Result<void>
+    checkExtraModuleRequiresMain(repo::OSTreeRepo &repo,
+                                 const package::Reference &packageRef,
+                                 const std::string &version,
+                                 const std::string &module);
 
     virtual utils::error::Result<void> prepare() = 0;
     virtual utils::error::Result<void> doAction(PackageTask &task) = 0;

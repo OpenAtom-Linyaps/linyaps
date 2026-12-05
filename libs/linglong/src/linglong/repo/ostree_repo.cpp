@@ -29,12 +29,14 @@
 #include "linglong/utils/env.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/file.h"
+#include "linglong/utils/filelock.h"
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 #include "linglong/utils/serialize/json.h"
 #include "linglong/utils/serialize/packageinfo_handler.h"
 #include "linglong/utils/temporary_directory.h"
 #include "linglong/utils/transaction.h"
+#include "linglong/utils/unique_fd.h"
 
 #include <gio/gio.h>
 #include <glib.h>
@@ -93,16 +95,18 @@ std::error_code syncCheckout(const std::filesystem::path &path, bool recursive =
     if (std::filesystem::is_symlink(status)) {
         return {};
     }
-    if (recursive && std::filesystem::is_directory(status)) {
-        for (const auto &entry : std::filesystem::directory_iterator(path, ec)) {
-            if (auto childError = syncCheckout(entry.path()); childError) {
+    const bool directory = std::filesystem::is_directory(status);
+    if (recursive && directory) {
+        for (std::filesystem::directory_iterator entry(path, ec), end; !ec && entry != end;
+             entry.increment(ec)) {
+            if (auto childError = syncCheckout(entry->path()); childError) {
                 return childError;
             }
         }
         if (ec) {
             return ec;
         }
-    } else if (!std::filesystem::is_regular_file(status)) {
+    } else if (!directory && !std::filesystem::is_regular_file(status)) {
         return {};
     }
 
@@ -117,6 +121,36 @@ std::error_code syncCheckout(const std::filesystem::path &path, bool recursive =
         ec = { errno, std::generic_category() };
     }
     return ec;
+}
+
+utils::error::Result<utils::filelock::FileLock>
+lockLayerDeployment(const std::filesystem::path &repoDir) noexcept
+{
+    LINGLONG_TRACE("lock layer deployment");
+    using utils::filelock::LockType;
+    auto lock = utils::filelock::FileLock::create(repoDir / ".layer-deploy.lock", LockType::Write);
+    if (!lock) {
+        return LINGLONG_ERR(lock);
+    }
+    if (auto result = lock->lock(LockType::Write); !result) {
+        return LINGLONG_ERR(result);
+    }
+    return std::move(*lock);
+}
+
+bool isCompleteLayer(const std::filesystem::path &path,
+                     const api::types::v1::PackageInfoV2 &expected)
+{
+    std::error_code ec;
+    package::LayerDir layer(path);
+    if (!std::filesystem::is_directory(layer.filesDirPath(), ec)
+        || !std::filesystem::is_regular_file(path / "info.json", ec)) {
+        return false;
+    }
+    auto info = layer.info();
+    return info && info->id == expected.id && info->version == expected.version
+      && info->channel == expected.channel && info->arch == expected.arch
+      && info->packageInfoV2Module == expected.packageInfoV2Module;
 }
 
 struct ostreeUserData
@@ -661,24 +695,17 @@ utils::error::Result<void> OSTreeRepo::deployLayer(const std::string &commit,
         std::filesystem::remove_all(staging, ignored);
     });
 
-    int root = open("/", O_DIRECTORY);
-    if (root == -1) {
-        return LINGLONG_ERR("failed to open the root directory");
+    utils::fd::UniqueFd parent(open(staging.parent_path().c_str(), O_DIRECTORY | O_CLOEXEC));
+    if (!parent) {
+        return LINGLONG_ERR("failed to open the layers directory", errno);
     }
-    auto closeRoot = utils::finally::finally([root]() noexcept {
-        ::close(root);
-    });
-
-    // ostree_repo_checkout_at() checks the commit out relatively to the
-    // directory descriptor it is given, and the root directory is used here, so
-    // the leading '/' is dropped from the destination path.
-    const auto relativeStaging = staging.relative_path().string();
+    const auto stagingName = staging.filename().string();
 
     g_autoptr(GError) gErr = nullptr;
     if (ostree_repo_checkout_at(this->ostreeRepo.get(),
                                 nullptr,
-                                root,
-                                relativeStaging.c_str(),
+                                parent.get(),
+                                stagingName.c_str(),
                                 commit.c_str(),
                                 nullptr,
                                 &gErr)
@@ -767,36 +794,39 @@ utils::error::Result<void> OSTreeRepo::repairLayers() noexcept
 
     std::error_code ec;
     const auto layersDir = this->repoDir / "layers";
-    const auto layersDirExists = std::filesystem::exists(layersDir, ec);
+    const auto items = this->cache->queryExistingLayerItem();
+    const bool layersDirExists = std::filesystem::exists(layersDir, ec);
     if (ec) {
-        return LINGLONG_ERR(fmt::format("failed to check {}", layersDir.string()), ec);
+        return LINGLONG_ERR(fmt::format("failed to check {}", layersDir), ec);
     }
-    if (!layersDirExists) {
-        // Nothing is deployed yet, so there is nothing to repair.
+    if (!layersDirExists && items.empty()) {
         return LINGLONG_OK;
+    }
+    if (auto result = utils::ensureDirectory(layersDir); !result) {
+        return LINGLONG_ERR(result);
     }
 
     // Collect first and remove afterwards: removing a directory while its
     // parent is being iterated is not portable.
     std::vector<std::filesystem::path> leftovers;
-    for (const auto &entry : std::filesystem::directory_iterator(layersDir, ec)) {
-        const auto name = entry.path().filename().string();
+    for (std::filesystem::directory_iterator entry(layersDir, ec), end; !ec && entry != end;
+         entry.increment(ec)) {
+        const auto name = entry->path().filename().string();
         if (name.rfind(".tmp-", 0) == 0 || name.rfind(".old-", 0) == 0) {
-            leftovers.emplace_back(entry.path());
+            leftovers.emplace_back(entry->path());
         }
     }
     if (ec) {
         return LINGLONG_ERR(fmt::format("failed to scan {}", layersDir.string()), ec);
     }
 
-    for (const auto &item : this->cache->queryExistingLayerItem()) {
+    for (const auto &item : items) {
         const auto layerDir = this->layerPath(item.commit);
         if (!std::filesystem::exists(layerDir, ec) && !ec) {
             const auto backupPrefix = fmt::format(".old-{}-", item.commit);
             for (const auto &leftover : leftovers) {
                 if (leftover.filename().string().rfind(backupPrefix, 0) != 0
-                    || !std::filesystem::is_regular_file(leftover / "info.json", ec)) {
-                    ec.clear();
+                    || !isCompleteLayer(leftover, item.info)) {
                     continue;
                 }
                 // A crash between the two renames leaves the previous complete
@@ -805,34 +835,25 @@ utils::error::Result<void> OSTreeRepo::repairLayers() noexcept
                 if (ec) {
                     return LINGLONG_ERR(fmt::format("failed to restore {}", layerDir), ec);
                 }
+                if (auto syncError = syncCheckout(layersDir, false); syncError) {
+                    return LINGLONG_ERR("failed to sync the restored layer", syncError);
+                }
                 break;
             }
         }
         if (ec) {
             return LINGLONG_ERR(fmt::format("failed to check {}", layerDir), ec);
         }
-        if (std::filesystem::exists(layerDir / "info.json", ec)) {
-            ec.clear();
+        if (isCompleteLayer(layerDir, item.info)) {
             continue;
         }
-        ec.clear();
 
         LogW("the deployed layer {} of {} is incomplete, deploying it again from {}",
              item.commit,
              item.info.id,
              item.repo);
 
-        auto commit = this->resolveRefspecCommit(ostreeRefSpecFromLayerItem(item));
-        if (!commit) {
-            // The reference may have been removed by a prune, in which case it
-            // cannot be used to deploy the layer again.
-            LogW("failed to resolve the ostree reference of the layer {}: {}",
-                 item.commit,
-                 commit.error().message());
-            continue;
-        }
-
-        auto deployed = this->deployLayer(*commit, layerDir);
+        auto deployed = this->deployLayer(item.commit, layerDir);
         if (!deployed) {
             LogE("failed to deploy the layer {} again: {}",
                  item.commit,
@@ -871,6 +892,10 @@ utils::error::Result<void> OSTreeRepo::handleRepositoryUpdate(
     std::string refspec = ostreeRefSpecFromLayerItem(layer);
     LINGLONG_TRACE(fmt::format("checkout {} from ostree repository to layers dir", refspec));
 
+    auto lock = lockLayerDeployment(this->repoDir);
+    if (!lock) {
+        return LINGLONG_ERR(lock);
+    }
     auto commit = this->resolveRefspecCommit(refspec);
     if (!commit) {
         return LINGLONG_ERR(commit);
@@ -976,6 +1001,14 @@ utils::error::Result<void> OSTreeRepo::init(bool create) noexcept
 
     reconcileHttp2Config(this->ostreeRepo.get());
 
+    std::optional<utils::filelock::FileLock> deploymentLock;
+    if (create) {
+        auto lock = lockLayerDeployment(this->repoDir);
+        if (!lock) {
+            return LINGLONG_ERR(lock);
+        }
+        deploymentLock.emplace(std::move(*lock));
+    }
     auto ret = initCache(create);
     if (!ret) {
         return LINGLONG_ERR(ret);

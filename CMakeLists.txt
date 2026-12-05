@@ -373,6 +373,8 @@ gen_library_target(CLI11)
 gen_library_target(fmt)
 if(ENABLE_TESTING)
   include(CTest)
+  add_test(NAME layer-icon-checker
+           COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/layer-icon-checker.test.sh")
   pkg_search_module(CRYPTO REQUIRED IMPORTED_TARGET libcrypto)
   gen_library_target(gtest)
   gen_library_target(gmock)

@@ -24,6 +24,9 @@ TEST(StringsTest, StringEqual)
     EXPECT_FALSE(stringEqual("hello", "", true));
     EXPECT_FALSE(stringEqual("", "hello", false));
     EXPECT_FALSE(stringEqual("hello", "hello world", true));
+
+    const std::string highByte{ static_cast<char>(0xFF) };
+    EXPECT_TRUE(stringEqual(highByte, highByte, false));
 }
 
 TEST(StringsTest, Trim)

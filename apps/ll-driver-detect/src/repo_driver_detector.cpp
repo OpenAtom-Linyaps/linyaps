@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2025-2026 UnionTech Software Technology Co., Ltd.
+//
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
 #include "driver_detector.h"
 #include "linglong/package/version.h"
 #include "linglong/utils/cmd.h"
@@ -60,6 +64,7 @@ RepoDriverDetector::getPackageInfoFromRemoteRepo(const std::string &packageName)
     GraphicsDriverInfo driverInfo;
     driverInfo.identify = getDriverIdentify();
     driverInfo.packageName = packageName;
+    // In JSON mode, progress would add a second JSON document to stdout.
     auto ret =
       linglong::utils::Cmd(cliCommand_).exec({ "--json", "--no-progress", "search", packageName });
     if (!ret) {

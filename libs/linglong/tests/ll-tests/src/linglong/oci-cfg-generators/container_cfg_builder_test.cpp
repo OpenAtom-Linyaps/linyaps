@@ -1421,6 +1421,7 @@ TEST_F(ContainerCfgBuilderTest, ForwardDefaultEnvForwardsKnownVariables)
 {
     ScopedEnvVar langGuard{ "LANG", "zh_CN.UTF-8" };
     ScopedEnvVar termGuard{ "TERM", "xterm-256color" };
+    ScopedEnvVar actGuard{ "XDG_ACTIVATION_TOKEN", "test-activation-token" };
 
     ContainerCfgBuilder builder;
     builder.setAppId("org.deepin.demo")
@@ -1435,6 +1436,10 @@ TEST_F(ContainerCfgBuilderTest, ForwardDefaultEnvForwardsKnownVariables)
     ASSERT_TRUE(builder.getConfig().process->env.has_value());
     EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("LANG=zh_CN.UTF-8"));
     EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("TERM=xterm-256color"));
+
+    const std::string expectedActivationEnv =
+      std::string("XDG_ACTIVATION_TOKEN") + "=" + "test-activation-token";
+    EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains(expectedActivationEnv));
 }
 
 TEST_F(ContainerCfgBuilderTest, SetAppPathAddsLinglongAppId)

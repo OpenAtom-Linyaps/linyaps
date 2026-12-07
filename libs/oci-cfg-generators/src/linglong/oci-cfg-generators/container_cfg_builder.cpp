@@ -499,6 +499,7 @@ ContainerCfgBuilder &ContainerCfgBuilder::forwardDefaultEnv() noexcept
       "XDG_SESSION_DESKTOP",
       "XDG_SESSION_TYPE",
       "XDG_CURRENT_DESKTOP",
+      "XDG_ACTIVATION_TOKEN", // Wayland xdg-activation-v1，由启动器在拉起 ll-cli run 时下发
       "DESKTOP_SESSION",
       "GDMSESSION",
       "GNOME_DESKTOP_SESSION_ID",  // gnome 桌面标识，部分应用会读取此变量以使用 gsettings 配置

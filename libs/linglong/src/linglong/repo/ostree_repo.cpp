@@ -1662,26 +1662,57 @@ OSTreeRepo::searchRemote(const package::FuzzyReference &fuzzyRef,
     std::vector<api::types::v1::PackageInfoV2> pkgInfos;
     pkgInfos.reserve(response->data->count);
     for (auto *entry = response->data->firstEntry; entry != nullptr; entry = entry->nextListEntry) {
+        if (entry->data == nullptr) {
+            LogW("skip null package info entry from repo {}", repo.name);
+            continue;
+        }
+
         auto *item = (request_register_struct_t *)entry->data;
-        auto packageInfo = api::types::v1::PackageInfoV2{
-            .arch = { item->arch },
-            .base = { item->base },
-            .channel = item->channel,
-            .description = item->description,
-            .id = item->app_id,
-            .kind = item->kind,
-            .packageInfoV2Module = item->module,
-            .name = item->name,
-            .runtime = item->runtime,
-            .size = item->size,
-            .version = item->version,
-        };
+        nlohmann::json pkgJson = nlohmann::json::object();
+        if (item->arch != nullptr) {
+            pkgJson["arch"] = nlohmann::json::array({ item->arch });
+        }
+        if (item->base != nullptr) {
+            pkgJson["base"] = item->base;
+        }
+        if (item->channel != nullptr) {
+            pkgJson["channel"] = item->channel;
+        }
+        if (item->app_id != nullptr) {
+            pkgJson["id"] = item->app_id;
+        }
+        if (item->kind != nullptr) {
+            pkgJson["kind"] = item->kind;
+        }
+        if (item->module != nullptr) {
+            pkgJson["module"] = item->module;
+        }
+        if (item->name != nullptr) {
+            pkgJson["name"] = item->name;
+        }
+        if (item->version != nullptr) {
+            pkgJson["version"] = item->version;
+        }
+        pkgJson["schema_version"] = PACKAGE_INFO_VERSION;
+        pkgJson["size"] = item->size;
+        if (item->description != nullptr) {
+            pkgJson["description"] = item->description;
+        }
+        if (item->runtime != nullptr) {
+            pkgJson["runtime"] = item->runtime;
+        }
+
+        auto pkgInfo = utils::serialize::LoadJSON<api::types::v1::PackageInfoV2>(pkgJson);
+        if (!pkgInfo) {
+            LogW("skip invalid package info from repo {}: {}", repo.name, pkgInfo.error());
+            continue;
+        }
 
         // apply semantic matching to search results to correctly filter:
         // versions like app/1.10 when match for app/1.1
         // id like app.1 when match for app
         if (semanticMatching) {
-            auto matched = semanticMatch(fuzzyRef, packageInfo);
+            auto matched = semanticMatch(fuzzyRef, *pkgInfo);
             if (!matched) {
                 LogE("invalid packageInfo", matched.error());
                 continue;
@@ -1692,7 +1723,7 @@ OSTreeRepo::searchRemote(const package::FuzzyReference &fuzzyRef,
             }
         }
 
-        pkgInfos.emplace_back(std::move(packageInfo));
+        pkgInfos.emplace_back(std::move(*pkgInfo));
     }
 
     return pkgInfos;

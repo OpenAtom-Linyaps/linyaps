@@ -190,6 +190,17 @@ public:
                    LayerView *view = nullptr,
                    AppVersionPolicy appVersionPolicy = AppVersionPolicy::KeepAll) noexcept;
 
+    using LayerDownloader = std::function<utils::error::Result<LayerItem>(
+      service::Task &, const package::ReferenceWithRepo &, const std::string &)>;
+
+    void setLayerDownloader(LayerDownloader acquire) { layerDownloader = std::move(acquire); }
+
+    static utils::error::Result<LayerItem> downloadLayer(const std::filesystem::path &root,
+                                                         service::Task &task,
+                                                         const package::ReferenceWithRepo &source,
+                                                         const std::string &module,
+                                                         const std::string &commit = {}) noexcept;
+
     // Select the newest matching available primary. Architecture defaults to the host.
     [[nodiscard]] virtual utils::error::Result<package::Reference>
     resolveLocal(const package::FuzzyReference &fuzzyRef,
@@ -229,8 +240,10 @@ public:
     remove(const std::vector<LayerItem> &items) noexcept;
     // After a successful Builder import, collect inactive layers of this exact reference.
     utils::error::Result<void> cleanupInactiveLayers(const package::Reference &ref) noexcept;
+    utils::error::Result<void> releaseDownloadRef(const std::string &commit) noexcept;
+    // Explicit cleanup removes download refs and all layers outside the reserved set.
     utils::error::Result<void> clean(const std::vector<LayerItem> &reserved) noexcept;
-    // Keep every recorded layer, including pending and deferred removals.
+    // Keep download refs and every recorded layer, including pending and deferred removals.
     utils::error::Result<void> cleanOrphans() noexcept;
 
     virtual utils::error::Result<void> prune();
@@ -306,8 +319,10 @@ private:
                   const package::Reference &ref,
                   const std::string &module,
                   const std::optional<api::types::v1::Repo> &remoteRepo) noexcept;
-    utils::error::Result<void> prune(const RepositoryWriteLock &writeLock);
-    utils::error::Result<void> cleanOrphansLocked(const RepositoryWriteLock &writeLock);
+    utils::error::Result<void> prune(const RepositoryWriteLock &writeLock,
+                                     bool pruneDownloads = false);
+    utils::error::Result<void> cleanOrphansLocked(const RepositoryWriteLock &writeLock,
+                                                  bool pruneDownloads);
     utils::error::Result<LayerItem> downloadLayer(const RepositoryWriteLock &writeLock,
                                                   service::Task &taskContext,
                                                   const package::ReferenceWithRepo &refRepo,
@@ -352,6 +367,7 @@ private:
 
     std::unique_ptr<OstreeRepo, OstreeRepoDeleter> ostreeRepo = nullptr;
     std::filesystem::path repoDir;
+    LayerDownloader layerDownloader;
     std::unique_ptr<linglong::repo::RepoCache> cache{ nullptr };
 
     std::filesystem::path ostreeRepoDir() const noexcept;
@@ -380,7 +396,7 @@ private:
                                                 const std::vector<LayerView> &views) noexcept;
     utils::error::Result<std::vector<guint64>> getCommitSize(const std::string &remote,
                                                              const std::string &refString) noexcept;
-    GVariantBuilder initOStreePullOptions(const std::string &ref) noexcept;
+    static GVariantBuilder initOStreePullOptions(const std::string &ref) noexcept;
 
 protected:
     explicit OSTreeRepo(std::filesystem::path path) noexcept;

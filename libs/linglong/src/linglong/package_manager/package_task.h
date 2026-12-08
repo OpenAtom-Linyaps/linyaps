@@ -26,6 +26,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -51,7 +53,7 @@ class PackageTask : public QObject, protected QDBusContext, public Task, public 
 {
     Q_OBJECT
 public:
-    explicit PackageTask(std::function<void(Task &)> job, QObject *parent = nullptr);
+    PackageTask();
     PackageTask(PackageTask &&other) = delete;
     PackageTask &operator=(PackageTask &&other) = delete;
     ~PackageTask() override;
@@ -63,7 +65,12 @@ public:
     // report a standalone text output event
     void onMessage(const std::string &message) noexcept override;
 
-    void onDataArrived(uint arrived) noexcept override { Q_EMIT DataArrived(arrived); }
+    void onDataArrived(uint64_t arrived) noexcept override { Q_EMIT DataArrived(arrived); }
+
+    void onDataProgress(uint64_t total, uint64_t completed) noexcept override
+    {
+        Q_EMIT DataProgressChanged(total, completed);
+    }
 
     void onHandled(uint handled, uint total) noexcept override
     {
@@ -96,7 +103,8 @@ public Q_SLOTS:
 Q_SIGNALS:
     void TaskEvent(QString event, QVariantMap data);
     void TaskFinished(QVariantMap result);
-    void DataArrived(uint arrived);
+    void DataArrived(qulonglong arrived);
+    void DataProgressChanged(qulonglong totalBytes, qulonglong completedBytes);
     void PartChanged(uint fetched, uint request);
     void RequestInteraction(QString interactionId, int messageID, QVariantMap additionalMessage);
     void startRequested();
@@ -127,14 +135,13 @@ private:
     std::optional<QVariantMap> m_result;
 };
 
-// PackageTaskQueue is used to manage tasks and run them in a separated thread
-// however, the queue itself is not thread-safe and must be used from a single thread
+// Queues share the main thread for bookkeeping; repository queues default to one worker.
+// Following jobs are handed off only after the current worker has been joined.
 class PackageTaskQueue : public QObject
-
 {
     Q_OBJECT
 public:
-    explicit PackageTaskQueue(QObject *parent);
+    explicit PackageTaskQueue(QObject *parent, size_t concurrency = 1);
     ~PackageTaskQueue();
 
     template <typename Func>
@@ -146,14 +153,25 @@ public:
 
     utils::error::Result<std::reference_wrapper<Task>> getTask(const std::string &taskID) noexcept;
 
+    [[nodiscard]] QueueHandle weakHandle() const noexcept { return m_handle; }
+
+    void cancelAll();
+    void wait();
+
 private:
-    Task &enqueueTask(std::unique_ptr<Task> task);
-    void finishTask(Task &task) noexcept;
+    void enqueue(std::unique_ptr<Task> task);
+    static void taskFinished(Task &task) noexcept;
+    void jobFinished(std::list<std::unique_ptr<Task>>::iterator taskIt);
+    void transferTaskTo(std::list<std::unique_ptr<Task>>::iterator taskIt,
+                        const QueueHandle &target);
     void tryRunTask();
 
     std::list<std::unique_ptr<Task>> m_taskQueue;
-    std::thread m_taskThread;
-    Task *m_runningTask{ nullptr };
+    std::map<Task *, std::thread> m_running;
+    // Observes the queue's lifetime without giving jobs ownership of the queue.
+    std::shared_ptr<PackageTaskQueue *> m_handle;
+    size_t concurrency;
+    bool stopping{ false };
 };
 
 template <typename Func>
@@ -161,9 +179,14 @@ utils::error::Result<std::reference_wrapper<PackageTask>>
 PackageTaskQueue::addPackageTask(Func &&job, std::optional<CallerContext> ctx) noexcept
 {
     LINGLONG_TRACE("add package task");
-    static_assert(std::is_invocable_r_v<void, Func, Task &>, "mismatch function signature");
+    static_assert(std::is_invocable_r_v<utils::error::Result<void>, Func, Task &>,
+                  "mismatch function signature");
 
-    auto ownedTask = std::make_unique<PackageTask>(std::forward<Func>(job), this);
+    if (stopping) {
+        return LINGLONG_ERR("task queue is stopping", utils::error::ErrorCode::Canceled);
+    }
+
+    auto ownedTask = std::make_unique<PackageTask>();
     PackageTask &task = *ownedTask;
 
     if (ctx) {
@@ -175,17 +198,8 @@ PackageTaskQueue::addPackageTask(Func &&job, std::optional<CallerContext> ctx) n
         }
     }
 
-    enqueueTask(std::move(ownedTask));
-    QObject::connect(&task,
-                     &PackageTask::startRequested,
-                     this,
-                     &PackageTaskQueue::tryRunTask,
-                     Qt::QueuedConnection);
-    QObject::connect(&task,
-                     &PackageTask::terminalStateReached,
-                     this,
-                     &PackageTaskQueue::tryRunTask,
-                     Qt::QueuedConnection);
+    ownedTask->setJob(std::forward<Func>(job));
+    enqueue(std::move(ownedTask));
 
     return task;
 }
@@ -194,9 +208,18 @@ template <typename Func>
 utils::error::Result<std::reference_wrapper<Task>> PackageTaskQueue::addTask(Func &&job) noexcept
 {
     LINGLONG_TRACE("add task");
-    static_assert(std::is_invocable_r_v<void, Func, Task &>, "mismatch function signature");
+    static_assert(std::is_invocable_r_v<utils::error::Result<void>, Func, Task &>,
+                  "mismatch function signature");
 
-    auto &task = enqueueTask(std::make_unique<Task>(std::forward<Func>(job)));
+    if (stopping) {
+        return LINGLONG_ERR("task queue is stopping", utils::error::ErrorCode::Canceled);
+    }
+
+    auto ownedTask = std::make_unique<Task>();
+    Task &task = *ownedTask;
+
+    ownedTask->setJob(std::forward<Func>(job));
+    enqueue(std::move(ownedTask));
 
     return task;
 }

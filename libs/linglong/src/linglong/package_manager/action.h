@@ -7,6 +7,7 @@
 #include "linglong/api/types/v1/CommonOptions.hpp"
 #include "linglong/api/types/v1/InteractionMessageType.hpp"
 #include "linglong/package/reference.h"
+#include "linglong/package_manager/download_queue.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/utils/error/error.h"
 
@@ -63,16 +64,13 @@ protected:
         bool needsDownload() const noexcept { return !modulesToDownload.empty(); }
 
         bool needsInstall() const noexcept { return hasPendingModules || needsDownload(); }
-
-        repo::ModuleSources sources() const
-        {
-            repo::ModuleSources result;
-            for (const auto &module : modulesToDownload) {
-                result.emplace(module.module, module.repo);
-            }
-            return result;
-        }
     };
+
+    utils::error::Result<std::vector<DownloadQueue::Request>>
+    downloadRequests(const std::vector<RefToInstall> &refs, bool statistics = true);
+    utils::error::Result<void> installGroup(Task &task,
+                                            const RefToInstall &group,
+                                            DownloadQueue::Session &downloads);
 
     utils::error::Result<void>
     checkAppInstallPolicy(PackageTask &task,

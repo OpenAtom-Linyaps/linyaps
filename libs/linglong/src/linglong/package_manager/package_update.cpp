@@ -10,8 +10,9 @@
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/repo/ostree_repo.h"
-#include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
+
+#include <fmt/ranges.h>
 
 #include <unordered_set>
 
@@ -22,9 +23,11 @@ PackageUpdateAction::create(std::vector<api::types::v1::PackageManager1Package> 
                             bool depsOnly,
                             bool noAutoPrune,
                             PackageManager &pm,
-                            repo::OSTreeRepo &repo)
+                            repo::OSTreeRepo &repo,
+                            bool downloadOnly)
 {
-    auto p = new PackageUpdateAction(std::move(toUpgrade), depsOnly, noAutoPrune, pm, repo);
+    auto p =
+      new PackageUpdateAction(std::move(toUpgrade), depsOnly, noAutoPrune, pm, repo, downloadOnly);
     return std::shared_ptr<PackageUpdateAction>(p);
 }
 
@@ -33,13 +36,12 @@ PackageUpdateAction::PackageUpdateAction(
   bool depsOnly,
   bool noAutoPrune,
   PackageManager &pm,
-  repo::OSTreeRepo &repo)
+  repo::OSTreeRepo &repo,
+  bool downloadOnly)
     : Action(pm, repo, api::types::v1::CommonOptions{ .noAutoPrune = noAutoPrune })
     , toUpgrade(std::move(toUpgrade))
     , depsOnly(depsOnly)
-    , taskTotalSize(0)
-    , taskNeededSize(0)
-    , taskFetchedSize(0)
+    , downloadOnly(downloadOnly)
 {
 }
 
@@ -47,25 +49,15 @@ utils::error::Result<void> PackageUpdateAction::prepare()
 {
     LINGLONG_TRACE("package update prepare");
 
-    if (prepared) {
-        return LINGLONG_OK;
-    }
-
-    prepared = true;
     setTaskName(fmt::format("update apps"));
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> PackageUpdateAction::doAction(PackageTask &task)
+utils::error::Result<std::vector<api::types::v1::PackageInfoV2>> PackageUpdateAction::selectApps()
 {
-    LINGLONG_TRACE("package update action");
+    LINGLONG_TRACE("select applications to upgrade");
 
-    task.updateState(linglong::api::types::v1::State::Processing, "Updating applications");
-
-    if (!prepared) {
-        return LINGLONG_ERR("action not prepared");
-    }
-
+    std::vector<api::types::v1::PackageInfoV2> appsToUpgrade;
     if (toUpgrade.empty()) {
         auto apps = repo.listLocalApps();
         if (!apps) {
@@ -108,9 +100,43 @@ utils::error::Result<void> PackageUpdateAction::doAction(PackageTask &task)
         return LINGLONG_ERR("No apps to upgrade", utils::error::ErrorCode::AppUpgradeLocalNotFound);
     }
 
-    auto res = update(task);
-    if (!res) {
-        return LINGLONG_ERR(res.error());
+    return appsToUpgrade;
+}
+
+utils::error::Result<void> PackageUpdateAction::doAction(PackageTask &task)
+{
+    LINGLONG_TRACE("package update action");
+
+    task.updateState(api::types::v1::State::Processing,
+                     downloadOnly ? "Preparing downloads" : "Updating applications");
+
+    auto selected = selectApps();
+    if (!selected) {
+        return LINGLONG_ERR(selected);
+    }
+
+    auto result = update(task, *selected);
+    if (!result) {
+        return LINGLONG_ERR(result);
+    }
+
+    std::string partialFailure;
+    if (!result->failedApps.empty()) {
+        partialFailure = fmt::format("{} ({}/{}): {}",
+                                     downloadOnly ? "Failed to prepare update downloads"
+                                                  : "Failed to update applications",
+                                     result->failedApps.size(),
+                                     selected->size(),
+                                     fmt::join(result->failedApps, ", "));
+    }
+
+    if (downloadOnly) {
+        pm.enqueueDownloadJob(task,
+                              std::move(result->requests),
+                              depsOnly ? "Downloading application dependency updates"
+                                       : "Downloading application updates",
+                              std::move(partialFailure));
+        return LINGLONG_OK;
     }
 
     auto postUpdateRet = postUpdate(task);
@@ -118,61 +144,52 @@ utils::error::Result<void> PackageUpdateAction::doAction(PackageTask &task)
         return LINGLONG_ERR(postUpdateRet.error());
     }
 
-    task.updateState(linglong::api::types::v1::State::Succeed, "Update applications success");
+    if (!partialFailure.empty()) {
+        return LINGLONG_ERR(partialFailure, utils::error::ErrorCode::AppUpgradePartialFailed);
+    }
+
+    task.updateProgress(100);
+    task.updateStateMessage("Update applications success");
 
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> PackageUpdateAction::update(PackageTask &task)
+utils::error::Result<PackageUpdateAction::UpdateResult> PackageUpdateAction::update(
+  PackageTask &task, const std::vector<api::types::v1::PackageInfoV2> &apps)
 {
     LINGLONG_TRACE("package update");
 
-    DataMonitor monitor(5, 1, [this, &task](DataMonitor &m) {
-        task.updateStateMessage(
-          fmt::format("{} {:>9}", getTaskMessage(), fmt::format("[{}]", m.getHumanSpeed())));
-    });
-
-    const auto dataConnection =
-      QObject::connect(&task,
-                       &service::PackageTask::DataArrived,
-                       [this, &task, &monitor](uint arrived) {
-                           monitor.dataArrived(arrived);
-                           monitor.start();
-                           monitor.pause(false);
-
-                           if (taskTotalSize > 0 && taskNeededSize > 0) {
-                               taskFetchedSize += arrived;
-                               task.updateProgress(taskFetchedSize * 100.0 / taskNeededSize);
-                           }
-                       });
-
-    auto disconnectData = utils::finally::finally([dataConnection] {
-        QObject::disconnect(dataConnection);
-    });
-
-    bool allFailed = true;
-    for (const auto &app : appsToUpgrade) {
+    UpdateResult result;
+    for (const auto &app : apps) {
         if (task.isTaskDone()) {
-            return LINGLONG_ERR("task was cancelled");
+            return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
         }
 
-        auto res = updateApp(task, app, depsOnly);
+        auto res = updateApp(task, app);
         if (!res) {
-            LogW("failed to update app {}: {}", app.id, res.error());
-            task.sendMessage(
-              fmt::format("failed to update app {}: {}", app.id, res.error().message()));
+            const auto message = fmt::format("failed to {} {}: {}",
+                                             downloadOnly ? "prepare update for" : "update app",
+                                             app.id,
+                                             res.error().message());
+            LogW("{}", message);
+            task.sendMessage(message);
+            result.failedApps.push_back(app.id);
             continue;
         }
-        monitor.pause(true);
-        allFailed = false;
+
+        // The download session deduplicates the complete batch across applications.
+        for (auto &request : *res) {
+            result.requests.push_back(std::move(request));
+        }
     }
 
-    if (allFailed) {
-        return LINGLONG_ERR("all apps failed to upgrade",
+    if (result.failedApps.size() == apps.size()) {
+        return LINGLONG_ERR(downloadOnly ? "all apps failed to prepare"
+                                         : "all apps failed to upgrade",
                             utils::error::ErrorCode::AppUpgradeFailed);
     }
 
-    return LINGLONG_OK;
+    return result;
 }
 
 utils::error::Result<void> PackageUpdateAction::postUpdate([[maybe_unused]] Task &task)
@@ -186,16 +203,10 @@ utils::error::Result<void> PackageUpdateAction::postUpdate([[maybe_unused]] Task
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> PackageUpdateAction::updateApp(Task &task,
-                                                          const api::types::v1::PackageInfoV2 &app,
-                                                          bool depsOnly)
+utils::error::Result<std::vector<DownloadQueue::Request>>
+PackageUpdateAction::updateApp(PackageTask &task, const api::types::v1::PackageInfoV2 &app)
 {
     LINGLONG_TRACE(fmt::format("update app: {} depsOnly: {}", app.id, depsOnly));
-
-    // reset task status
-    taskTotalSize = 0;
-    taskNeededSize = 0;
-    taskFetchedSize = 0;
 
     const auto message = fmt::format("Checking for updates {}", app.id);
     setTaskMessage(message);
@@ -244,20 +255,19 @@ utils::error::Result<void> PackageUpdateAction::updateApp(Task &task,
         refsToInstall.push_back(std::move(*appToInstall));
     }
 
-    for (const auto &group : refsToInstall) {
-        for (const auto &item : group.modulesToDownload) {
-            auto stat = repo.getRefStatistics(item.meta);
-            if (!stat) {
-                LogW("failed to get stat {}", stat.error());
-                continue;
-            }
-
-            taskTotalSize += stat->archived;
-            taskNeededSize += stat->needed_archived;
-        }
+    auto requests = downloadRequests(refsToInstall);
+    if (!requests) {
+        return LINGLONG_ERR(requests);
     }
 
-    LogD("update total size {}, need download size {}", taskTotalSize, taskNeededSize);
+    if (downloadOnly) {
+        return std::move(*requests);
+    }
+
+    DataMonitor monitor(task, [this] {
+        return getTaskMessage();
+    });
+    auto downloads = pm.createDownloadSession(task, std::move(*requests));
 
     if (!refsToInstall.empty()) {
         snapshotDependenciesOnce();
@@ -267,7 +277,7 @@ utils::error::Result<void> PackageUpdateAction::updateApp(Task &task,
         setTaskMessage(message);
         task.updateStateMessage(message);
 
-        auto installed = pm.installRef(task, group.ref, group.modules, group.sources());
+        auto installed = installGroup(task, group, downloads);
         if (!installed) {
             return LINGLONG_ERR(installed);
         }
@@ -276,6 +286,8 @@ utils::error::Result<void> PackageUpdateAction::updateApp(Task &task,
         runPostInstallHooks(group.ref, group.modules);
     }
 
+    monitor.stop();
+
     if (targetRef) {
         auto cleaned = pm.cleanupOtherAppVersions(*targetRef);
         if (!cleaned) {
@@ -283,7 +295,7 @@ utils::error::Result<void> PackageUpdateAction::updateApp(Task &task,
         }
     }
 
-    return LINGLONG_OK;
+    return std::vector<DownloadQueue::Request>{};
 }
 
 utils::error::Result<std::optional<Action::RefToInstall>>

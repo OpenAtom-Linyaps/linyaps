@@ -71,6 +71,11 @@ public:
                 fetchRefMetaData,
                 (const package::ReferenceWithRepo &ref, const std::string &module, bool getInfo),
                 (override, noexcept));
+
+    MOCK_METHOD(utils::error::Result<repo::RefStatistics>,
+                getRefStatistics,
+                (const repo::RefMetaData &meta),
+                (override, const, noexcept));
 };
 
 namespace {
@@ -373,7 +378,11 @@ protected:
     {
         action->uabLayers = std::move(layers);
         action->uabMountPoint = tempDir.path() / "unpacked";
-        return action->installDistributionModeUAB(task);
+        task.resetProgress();
+        task.updateProgress(10);
+        auto progress = action->beginUnpack(task);
+        progress.next().updateProgress(100);
+        return action->installDistributionModeUAB(task, progress);
     }
 
     utils::error::Result<void> postInstall() { return action->postInstall(task); }
@@ -421,7 +430,7 @@ protected:
     std::unique_ptr<ocppi::cli::crun::Crun> cli;
     MockOSTreeRepo *repo{ nullptr };
     std::unique_ptr<MockUabPackageManager> pm;
-    PackageTask task{ {} };
+    PackageTask task;
     std::shared_ptr<UabInstallationAction> action;
 };
 
@@ -775,7 +784,7 @@ TEST_F(UabInstallationTest, OldVersionLookupFailureDoesNotFailInstallation)
 
     ASSERT_TRUE(installPreparedLayers());
     ASSERT_TRUE(postInstall());
-    EXPECT_EQ(task.state(), api::types::v1::State::Succeed);
+    EXPECT_FALSE(task.isTaskDone());
 }
 
 TEST_F(UabInstallationTest, CleansUpOtherVersionsWithoutAnActivePredecessor)
@@ -799,7 +808,7 @@ TEST_F(UabInstallationTest, CleansUpOtherVersionsWithoutAnActivePredecessor)
 
     ASSERT_TRUE(installPreparedLayers());
     ASSERT_TRUE(postInstall());
-    EXPECT_EQ(task.state(), api::types::v1::State::Succeed);
+    EXPECT_FALSE(task.isTaskDone());
 }
 
 TEST_F(UabInstallationTest, VersionSwitchFromReadyFallbackRequiresConfirmation)
@@ -1157,6 +1166,83 @@ TEST_F(UabInstallationTest, ActivationFailureIsReportedDuringInstallation)
     }
 }
 
+TEST_F(UabInstallationTest, DependencyDownloadProgressStaysWithinItsStageUntilFinalization)
+{
+    auto target = layer();
+    target.info.base = "base";
+    auto targetRef = package::Reference::fromPackageInfo(target.info).value();
+    auto base = baseDependency();
+    EXPECT_CALL(*pm, needToInstall(_, _))
+      .WillOnce(Return(std::optional<package::ReferenceWithRepo>{ base }));
+    EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", false))
+      .WillOnce(Return(repo::RefMetaData("base-commit")));
+    EXPECT_CALL(*repo, getRefStatistics(_))
+      .WillOnce(Return(repo::RefStatistics{ .needed_archived = 100 }));
+    ASSERT_TRUE(prepareInstall({ target }));
+    ASSERT_NO_FATAL_FAILURE(stageUnpackedLayer(target));
+
+    EXPECT_CALL(*repo, prepareModules(_, base.reference, _, _, _, _))
+      .WillOnce([&](Task &progress, auto &&...) {
+          EXPECT_NEAR(task.percentage(), 25, 0.001);
+          progress.reportDataArrived(50);
+          progress.reportDataProgress(100, 50);
+          EXPECT_NEAR(task.percentage(), 44.8, 0.001);
+          progress.reportDataProgress(100, 100);
+          EXPECT_NEAR(task.percentage(), 64.6, 0.001);
+          return utils::error::Result<void>{};
+      });
+    EXPECT_CALL(*pm, publishRef(base.reference, _)).WillOnce([&](auto &&...) {
+        EXPECT_NEAR(task.percentage(), 64.6, 0.001);
+        return utils::error::Result<void>{};
+    });
+    EXPECT_CALL(*pm, importLayers(targetRef, testing::SizeIs(1), _)).WillOnce([&](auto &&...) {
+        EXPECT_NEAR(task.percentage(), 65, 0.001);
+        EXPECT_EQ(task.Task::message(), "Installing " + targetRef.toString());
+        return utils::error::Result<void>{};
+    });
+    EXPECT_CALL(*pm, publishRef(targetRef, _)).WillOnce([&](auto &&...) {
+        EXPECT_NEAR(task.percentage(), 90, 0.001);
+        EXPECT_EQ(task.Task::message(), "Activating " + targetRef.toString());
+        return utils::error::Result<void>{};
+    });
+    EXPECT_CALL(*pm, cleanupOtherAppVersions(targetRef)).WillOnce([&](auto &&...) {
+        EXPECT_NEAR(task.percentage(), 95, 0.001);
+        EXPECT_EQ(task.Task::message(), "Finishing " + targetRef.toString());
+        EXPECT_FALSE(task.isTaskDone());
+        return utils::error::Result<bool>{ false };
+    });
+
+    ASSERT_TRUE(installPreparedLayers({ target }));
+    EXPECT_NEAR(task.percentage(), 95, 0.001);
+    EXPECT_FALSE(task.isTaskDone());
+    ASSERT_TRUE(postInstall());
+    EXPECT_DOUBLE_EQ(task.percentage(), 100);
+    EXPECT_FALSE(task.isTaskDone());
+}
+
+TEST_F(UabInstallationTest, NoDependenciesSkipsDownloadStatisticsAndStillCompletesAllStages)
+{
+    const auto target = layer();
+    const auto targetRef = package::Reference::fromPackageInfo(target.info).value();
+    EXPECT_CALL(*repo, getRefStatistics(_)).Times(0);
+    EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
+    ASSERT_TRUE(prepareInstall({ target }));
+    ASSERT_NO_FATAL_FAILURE(stageUnpackedLayer(target));
+    EXPECT_CALL(*pm, importLayers(targetRef, _, _)).WillOnce([&](auto &&...) {
+        EXPECT_NEAR(task.percentage(), 65, 0.001);
+        return utils::error::Result<void>{};
+    });
+    EXPECT_CALL(*pm, publishRef(targetRef, _)).WillOnce([&](auto &&...) {
+        EXPECT_NEAR(task.percentage(), 90, 0.001);
+        return utils::error::Result<void>{};
+    });
+
+    ASSERT_TRUE(installPreparedLayers({ target }));
+    EXPECT_NEAR(task.percentage(), 95, 0.001);
+    ASSERT_TRUE(postInstall());
+    EXPECT_DOUBLE_EQ(task.percentage(), 100);
+}
+
 TEST_F(UabInstallationTest, DependencyFailurePreventsVersionSwitch)
 {
     LINGLONG_TRACE("test dependency failure before uab activation");
@@ -1179,6 +1265,8 @@ TEST_F(UabInstallationTest, DependencyFailurePreventsVersionSwitch)
     auto result = installPreparedLayers({ target });
     ASSERT_FALSE(result);
     EXPECT_THAT(result.error().message(), testing::HasSubstr("dependency installation failed"));
+    EXPECT_NEAR(task.percentage(), 25, 0.001);
+    EXPECT_FALSE(task.isTaskDone());
 }
 
 TEST_F(UabInstallationTest, DependencyActivationFailurePreventsTargetImportAndVersionSwitch)
@@ -1253,7 +1341,7 @@ TEST_F(UabInstallationTest, DependenciesArePlannedOnceAndHooksRunAfterActivation
     EXPECT_EQ(dependencyCount(), 1);
     ASSERT_TRUE(installPreparedLayers());
     ASSERT_TRUE(postInstall());
-    EXPECT_EQ(task.state(), api::types::v1::State::Succeed);
+    EXPECT_FALSE(task.isTaskDone());
 }
 
 TEST_F(UabInstallationTest, DependenciesWithSameIdAndVersionInDifferentChannelsStaySeparate)
@@ -1398,10 +1486,12 @@ TEST_F(UabInstallationTest, CancellationBeforeImportStopsLocalInstallation)
     EXPECT_CALL(*pm, publishRef(_, _)).Times(0);
 
     task.Cancel();
+    const auto cancelledAt = task.percentage();
 
     const auto result = installPreparedLayers({ target });
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code(), static_cast<int>(utils::error::ErrorCode::Canceled));
+    EXPECT_DOUBLE_EQ(task.percentage(), cancelledAt);
 }
 
 TEST_F(UabInstallationTest, CancellationDuringImportPreventsActivation)
@@ -1438,7 +1528,7 @@ TEST_F(UabInstallationTest, PostInstallDoesNotRepeatActivationHooks)
         ASSERT_TRUE(prepareInstall({ target }));
 
         ASSERT_TRUE(postInstall());
-        EXPECT_EQ(task.state(), api::types::v1::State::Succeed);
+        EXPECT_FALSE(task.isTaskDone());
     }
 }
 
@@ -1561,11 +1651,11 @@ TEST_F(UabInstallationFlowTest, InstallsDistributionUabWithBaseLayer)
     auto baseLayer = createLayer("org.deepin.base", "1.0.0", "base", "binary");
     auto uab = createUab("base-only", { baseLayer });
 
-    service::PackageTask task([](service::Task &) { }, nullptr);
+    service::PackageTask task;
     auto result = runAction(uab, task);
 
     ASSERT_TRUE(result) << result.error().message();
-    EXPECT_EQ(task.state(), api::types::v1::State::Succeed);
+    EXPECT_FALSE(task.isTaskDone());
 
     auto installed = repo->queryLayers(repo::LayerQuery::all().id("org.deepin.base"));
     ASSERT_EQ(installed.size(), 1);
@@ -1597,11 +1687,11 @@ TEST_F(UabInstallationFlowTest, InstallsAppUabWhenBaseIsAlreadyInstalled)
     auto appLayer = createLayer("org.example.app", "1.0.0", "app", "binary", baseRef);
     auto uab = createUab("app-only", { appLayer });
 
-    service::PackageTask task([](service::Task &) { }, nullptr);
+    service::PackageTask task;
     auto result = runAction(uab, task);
 
     ASSERT_TRUE(result) << result.error().message();
-    EXPECT_EQ(task.state(), api::types::v1::State::Succeed);
+    EXPECT_FALSE(task.isTaskDone());
 
     auto installed = repo->queryLayers(repo::LayerQuery::all().id("org.example.app"));
     ASSERT_EQ(installed.size(), 1);
@@ -1613,7 +1703,7 @@ TEST_F(UabInstallationFlowTest, RejectsMalformedUabBeforeInstallingAnything)
     auto malformed = tempDir->path() / "malformed.uab";
     std::ofstream{ malformed } << "not an elf file";
 
-    service::PackageTask task([](service::Task &) { }, nullptr);
+    service::PackageTask task;
     auto result = runAction(malformed, task);
 
     EXPECT_FALSE(result.has_value());

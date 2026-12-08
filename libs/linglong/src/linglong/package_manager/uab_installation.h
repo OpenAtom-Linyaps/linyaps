@@ -35,7 +35,8 @@ private:
                           repo::OSTreeRepo &repo,
                           api::types::v1::CommonOptions options);
 
-    utils::error::Result<void> installDistributionModeUAB(PackageTask &task);
+    utils::error::Result<void> installDistributionModeUAB(PackageTask &task,
+                                                          TaskContainer &progress);
     utils::error::Result<void> installFile(PackageTask &task,
                                            const std::filesystem::path &path) override;
     utils::error::Result<void> loadUABFile(const std::filesystem::path &path);

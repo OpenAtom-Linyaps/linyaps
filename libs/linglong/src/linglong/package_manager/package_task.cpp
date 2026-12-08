@@ -18,16 +18,15 @@
 
 #include <QDBusConnectionInterface>
 #include <QDBusError>
+#include <QThread>
 
 #include <chrono>
 #include <utility>
 
 namespace linglong::service {
 
-PackageTask::PackageTask(std::function<void(Task &)> job, QObject *parent)
-    : QObject(parent)
-    , Task(job)
-    , m_cancelFlag(g_cancellable_new())
+PackageTask::PackageTask()
+    : m_cancelFlag(g_cancellable_new())
 {
     setReporter(this);
 }
@@ -358,106 +357,171 @@ utils::error::Result<void> PackageTask::exposeOnDBus() noexcept
     return LINGLONG_OK;
 }
 
-PackageTaskQueue::PackageTaskQueue(QObject *parent)
+PackageTaskQueue::PackageTaskQueue(QObject *parent, size_t concurrency)
     : QObject(parent)
+    , m_handle(std::make_shared<PackageTaskQueue *>(this))
+    , concurrency(std::max(size_t{ 1 }, concurrency))
 {
 }
 
 PackageTaskQueue::~PackageTaskQueue()
 {
-    if (auto *packageTask = dynamic_cast<PackageTask *>(m_runningTask); packageTask != nullptr) {
-        packageTask->completeInteraction(false);
-    }
-    if (m_taskThread.joinable()) {
-        m_taskThread.join();
+    cancelAll();
+    wait();
+}
+
+void PackageTaskQueue::cancelAll()
+{
+    stopping = true;
+    for (auto &task : m_taskQueue) {
+        if (auto *package = dynamic_cast<PackageTask *>(task.get())) {
+            package->completeInteraction(false);
+            g_cancellable_cancel(package->cancellable());
+        }
+        task->updateState(api::types::v1::State::Canceled, "service stopping");
     }
 }
 
-void PackageTaskQueue::finishTask(Task &task) noexcept
+void PackageTaskQueue::wait()
 {
-    LINGLONG_TRACE(fmt::format("finish task {}", task.taskID()));
-
-    if (!task.isTaskDone()) {
-        task.reportError(LINGLONG_ERRV("task returned without a terminal state"));
+    for (auto &[task, worker] : m_running) {
+        if (worker.joinable()) {
+            worker.join();
+        }
     }
+}
+
+void PackageTaskQueue::taskFinished(Task &task) noexcept
+{
+    LINGLONG_TRACE(fmt::format("task {} finished", task.taskID()));
 
     if (auto *packageTask = dynamic_cast<PackageTask *>(&task)) {
         packageTask->finish();
     }
 }
 
+void PackageTaskQueue::jobFinished(std::list<std::unique_ptr<Task>>::iterator taskIt)
+{
+    LINGLONG_TRACE("job finished");
+
+    auto &task = **taskIt;
+    auto &worker = m_running.at(&task);
+    if (worker.joinable()) {
+        worker.join();
+    }
+    m_running.erase(&task);
+
+    if (auto target = task.advance()) {
+        transferTaskTo(taskIt, *target);
+    }
+
+    tryRunTask();
+}
+
+void PackageTaskQueue::transferTaskTo(std::list<std::unique_ptr<Task>>::iterator taskIt,
+                                      const QueueHandle &target)
+{
+    LINGLONG_TRACE("transfer task");
+
+    auto &task = **taskIt;
+    const auto handle = target.lock();
+    auto *nextQueue = handle ? *handle : nullptr;
+    if (!nextQueue) {
+        task.reportError(LINGLONG_ERRV("next job queue no longer exists"));
+        return;
+    }
+
+    if (nextQueue->stopping) {
+        task.updateState(api::types::v1::State::Canceled, "task queue is stopping");
+        return;
+    }
+
+    Q_ASSERT(QThread::currentThread() == nextQueue->thread());
+
+    if (nextQueue == this) {
+        m_taskQueue.splice(m_taskQueue.end(), m_taskQueue, taskIt);
+        return;
+    }
+
+    if (auto *package = dynamic_cast<PackageTask *>(&task)) {
+        QObject::disconnect(package,
+                            &PackageTask::startRequested,
+                            this,
+                            &PackageTaskQueue::tryRunTask);
+        QObject::disconnect(package,
+                            &PackageTask::terminalStateReached,
+                            this,
+                            &PackageTaskQueue::tryRunTask);
+    }
+
+    nextQueue->enqueue(std::move(*taskIt));
+    m_taskQueue.erase(taskIt);
+}
+
 // tryRunTask runs on PackageTaskQueue's thread
 void PackageTaskQueue::tryRunTask()
 {
     for (auto it = m_taskQueue.begin(); it != m_taskQueue.end();) {
-        if (it->get() != m_runningTask && (*it)->isTaskDone()) {
-            LogD("task {} is done, remove it", (*it)->taskID());
-            finishTask(**it);
+        if (!m_running.count(it->get()) && (*it)->isTaskDone()) {
+            taskFinished(**it);
             it = m_taskQueue.erase(it);
-            continue;
+        } else {
+            ++it;
         }
-        ++it;
     }
 
-    if (m_runningTask != nullptr) {
+    if (stopping) {
         return;
     }
 
-    for (auto it = m_taskQueue.begin(); it != m_taskQueue.end(); ++it) {
-        // skip non-queued task
-        if ((*it)->state() != linglong::api::types::v1::State::Queued) {
-            LogD("task {} at front is not in queued state, skip it", (*it)->taskID());
+    for (auto it = m_taskQueue.begin(); it != m_taskQueue.end() && m_running.size() < concurrency;
+         ++it) {
+        auto *task = it->get();
+        if (m_running.count(task) || task->state() != api::types::v1::State::Queued) {
             continue;
         }
-
-        // std::list::iterator remains valid when other tasks are inserted or removed.
-        if (m_taskThread.joinable()) {
-            m_taskThread.join();
-        }
         auto taskIt = it;
-        m_runningTask = taskIt->get();
-        m_taskThread = std::thread([this, taskIt]() {
-            auto &task = **taskIt;
-            prctl(PR_SET_NAME, fmt::format("task-{}", task.taskID()).c_str(), 0, 0, 0);
-
-            LogD("task {} started", task.taskID());
-            if (!task.isTaskDone()) {
-                task.run();
-            }
-
-            if (!task.isTaskDone()) {
-                LogW("task {} is not done", task.taskID());
-            } else {
-                LogD("task {} is done", task.taskID());
-            }
-
+        // Insert before starting: bookkeeping and completion are confined to the owner thread.
+        auto &worker = m_running[task];
+        worker = std::thread([this, taskIt, task] {
+            prctl(PR_SET_NAME, "package-task", 0, 0, 0);
+            task->runJob();
             QMetaObject::invokeMethod(
               this,
-              [this, taskIt]() {
-                  finishTask(**taskIt);
-                  m_taskQueue.erase(taskIt);
-                  m_runningTask = nullptr;
-                  tryRunTask();
+              [this, taskIt] {
+                  jobFinished(taskIt);
               },
               Qt::QueuedConnection);
         });
-
-        return;
     }
 }
 
-Task &PackageTaskQueue::enqueueTask(std::unique_ptr<Task> task)
+void PackageTaskQueue::enqueue(std::unique_ptr<Task> ownedTask)
 {
-    LINGLONG_TRACE(fmt::format("enqueue task {}", task->taskID()));
-    auto &ref = m_taskQueue.emplace_back(std::move(task));
+    LINGLONG_TRACE(fmt::format("enqueue task {}", ownedTask->taskID()));
+
+    auto &task = *ownedTask;
+    if (auto *package = dynamic_cast<PackageTask *>(&task)) {
+        QObject::connect(package,
+                         &PackageTask::startRequested,
+                         this,
+                         &PackageTaskQueue::tryRunTask,
+                         Qt::QueuedConnection);
+        QObject::connect(package,
+                         &PackageTask::terminalStateReached,
+                         this,
+                         &PackageTaskQueue::tryRunTask,
+                         Qt::QueuedConnection);
+    }
+
+    m_taskQueue.emplace_back(std::move(ownedTask));
     QMetaObject::invokeMethod(
       this,
-      [this]() {
+      [this] {
           tryRunTask();
       },
       Qt::QueuedConnection);
-    LogD("task {} enqueued", ref->taskID());
-    return *ref;
+    LogD("task {} enqueued", task.taskID());
 }
 
 utils::error::Result<std::reference_wrapper<Task>>
@@ -473,7 +537,7 @@ PackageTaskQueue::getTask(const std::string &taskID) noexcept
     if (it == m_taskQueue.end()) {
         return LINGLONG_ERR(fmt::format("task {} not found", taskID));
     }
-    return *it->get();
+    return **it;
 }
 
 } // namespace linglong::service

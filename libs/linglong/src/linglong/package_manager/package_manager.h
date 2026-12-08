@@ -13,6 +13,7 @@
 #include "linglong/api/types/v1/UabLayer.hpp"
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/package/reference.h"
+#include "linglong/package_manager/download_queue.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/container_builder.h"
 #include "linglong/utils/filelock.h"
@@ -46,7 +47,7 @@ public:
                    std::unique_ptr<linglong::runtime::ContainerBuilder> containerBuilder,
                    QObject *parent);
 
-    ~PackageManager() override = default;
+    ~PackageManager() override;
     PackageManager(const PackageManager &) = delete;
     PackageManager(PackageManager &&) = delete;
     auto operator=(const PackageManager &) -> PackageManager & = delete;
@@ -70,10 +71,17 @@ public
                                               const std::string &containerID) noexcept;
     void initDaemonMode(bool peerMode = false) noexcept;
 
+    DownloadQueue::Session createDownloadSession(Task &task,
+                                                 std::vector<DownloadQueue::Request> requests);
+    // Missing content requires a request in the operation's download session.
     utils::error::Result<void> installRef(Task &task,
                                           const package::Reference &ref,
                                           const std::vector<std::string> &modules,
-                                          const repo::ModuleSources &sources) noexcept;
+                                          DownloadQueue::Session &downloads) noexcept;
+    void enqueueDownloadJob(Task &task,
+                            std::vector<DownloadQueue::Request> requests,
+                            std::string message,
+                            std::string partialFailure = {});
     // Select the newest app across channels, defaulting to the host architecture.
     utils::error::Result<std::optional<package::Reference>> findCurrentAppRef(
       const std::string &id, const std::optional<std::string> &architecture) const noexcept;
@@ -199,6 +207,8 @@ private:
     PackageTaskQueue tasks;
     PackageTaskQueue m_search_queue;
     PackageTaskQueue m_init_run_context_queue;
+    PackageTaskQueue downloadTasks;
+    std::shared_ptr<DownloadQueue> downloads;
 
     std::atomic_bool deferredUninstallScheduled{ false };
     bool daemonModeInitialized{ false };

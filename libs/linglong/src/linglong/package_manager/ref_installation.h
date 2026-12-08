@@ -26,7 +26,8 @@ public:
            repo::OSTreeRepo &repo,
            api::types::v1::CommonOptions options,
            std::optional<std::string> repoAlias,
-           std::vector<std::string> optionalModules = {});
+           std::vector<std::string> optionalModules = {},
+           bool downloadOnly = false);
 
     static void checkModules(const std::vector<std::string> &modules,
                              bool &hasBinary,
@@ -50,18 +51,12 @@ private:
         std::set<std::string> installedModules;
         bool modulesAvailableLocally{ true };
         std::vector<RefToInstall> refs;
-
-        // Download work is known after completeInstallPlan() has resolved the sources.
-        bool needsDownload() const noexcept
-        {
-            return std::any_of(refs.begin(), refs.end(), [](const auto &group) {
-                return group.needsDownload();
-            });
-        }
     };
 
     utils::error::Result<InstallPlan> preInstall(Task &task);
-    utils::error::Result<void> install(Task &task, const InstallPlan &plan);
+    utils::error::Result<void> install(Task &task,
+                                       const InstallPlan &plan,
+                                       DownloadQueue::Session &downloads);
     utils::error::Result<void> postInstall(Task &task, const InstallPlan &plan);
 
     utils::error::Result<InstallPlan> createInstallPlan(package::Reference targetRef, bool isApp);
@@ -74,7 +69,8 @@ private:
                           PackageManager &pm,
                           repo::OSTreeRepo &repo,
                           api::types::v1::CommonOptions options,
-                          std::optional<std::string> repoAlias);
+                          std::optional<std::string> repoAlias,
+                          bool downloadOnly);
 
     package::FuzzyReference fuzzyRef;
     // Modules that must be available in the selected remote group.
@@ -84,10 +80,8 @@ private:
     const bool installingExtraModulesOnly = extraModuleOnly(modules);
 
     std::optional<std::string> repoAlias;
+    const bool downloadOnly;
     PackageTask *mainTask;
-    uint64_t taskTotalSize;
-    uint64_t taskNeededSize;
-    uint64_t taskFetchedSize;
 };
 
 } // namespace linglong::service

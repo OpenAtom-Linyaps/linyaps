@@ -4,24 +4,50 @@
 
 #include "data_monitor.h"
 
-#include "linglong/utils/log/log.h"
+#include "linglong/package_manager/package_task.h"
 
 #include <fmt/format.h>
 
+#include <algorithm>
+#include <utility>
+
 namespace linglong::service {
 
-DataMonitor::DataMonitor(int range, int interval, std::function<void(DataMonitor &)> cb)
-    : range(range)
-    , interval(interval)
-    , total(0)
-    , statistics(range, 0)
-    , currentIndex(0)
-    , actualRange(0)
-    , cb(std::move(cb))
-    , running(false)
-    , paused(false)
-    , currentSpeed(0.0)
+DataMonitor::DataMonitor(PackageTask &task,
+                         std::function<std::string()> messageProvider,
+                         int range,
+                         int interval)
+    : DataMonitor(task, task, std::move(messageProvider), range, interval)
 {
+}
+
+DataMonitor::DataMonitor(PackageTask &dataTask,
+                         Task &progressTask,
+                         std::function<std::string()> messageProvider,
+                         int range,
+                         int interval)
+    : m_task(progressTask)
+    , m_messageProvider(std::move(messageProvider))
+    , m_range(std::max(1, range))
+    , m_interval(std::max(1, interval))
+{
+    m_arrivedConnection =
+      QObject::connect(&dataTask, &PackageTask::DataArrived, [this](qulonglong bytes) {
+          std::lock_guard lock(m_mutex);
+          if (m_stopping) {
+              return;
+          }
+
+          m_receivedBytes += bytes;
+          if (bytes > 0) {
+              startSampling();
+          }
+      });
+    m_progressConnection = QObject::connect(&dataTask,
+                                            &PackageTask::DataProgressChanged,
+                                            [this](qulonglong total, qulonglong completed) {
+                                                updateProgress(total, completed);
+                                            });
 }
 
 DataMonitor::~DataMonitor()
@@ -29,97 +55,74 @@ DataMonitor::~DataMonitor()
     stop();
 }
 
-void DataMonitor::dataArrived(uint64_t arrived)
+void DataMonitor::startSampling()
 {
-    std::lock_guard<std::mutex> lock(dataMutex);
-    total += arrived;
-}
-
-void DataMonitor::start()
-{
-    if (running.load()) {
-        return;
-    }
-
-    running.store(true);
-    monitorThread = std::thread(&DataMonitor::monitorLoop, this);
-}
-
-void DataMonitor::stop()
-{
-    if (!running.load()) {
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(waitMutex);
-        running.store(false);
-    }
-    stopRequested.notify_all();
-    if (monitorThread.joinable()) {
-        monitorThread.join();
+    // Called with m_mutex held.
+    if (!m_sampler.joinable()) {
+        m_samples.emplace_back(Clock::now(), 0);
+        m_sampler = std::thread(&DataMonitor::monitorLoop, this);
     }
 }
 
-void DataMonitor::pause(bool pause)
+void DataMonitor::updateProgress(uint64_t totalBytes, uint64_t completedBytes)
 {
-    paused.store(pause);
+    if (totalBytes > 0) {
+        m_task.updateProgress(std::min(99.0, 99.0 * completedBytes / totalBytes));
+    }
 }
 
 void DataMonitor::monitorLoop()
 {
-    while (running.load()) {
-        {
-            std::lock_guard<std::mutex> lock(dataMutex);
-
-            statistics[currentIndex] = total;
-            currentIndex = (currentIndex + 1) % range;
-
-            uint64_t totalDataInRange = 0;
-            for (const auto &data : statistics) {
-                totalDataInRange += data;
-            }
-
-            actualRange = std::min(range, actualRange + 1);
-            if (actualRange > 0) {
-                currentSpeed.store(static_cast<double>(totalDataInRange) / actualRange);
-            }
-
-            total = 0;
+    std::unique_lock lock(m_mutex);
+    while (!m_changed.wait_for(lock, m_interval, [this] {
+        return m_stopping;
+    })) {
+        const auto now = Clock::now();
+        m_samples.emplace_back(now, m_receivedBytes);
+        if (m_samples.size() > m_range + 1) {
+            m_samples.pop_front();
         }
-
-        if (!paused.load() && cb) {
-            cb(*this);
-        }
-
-        std::unique_lock<std::mutex> lock(waitMutex);
-        stopRequested.wait_for(lock, std::chrono::seconds(interval), [this] {
-            return !running.load();
-        });
+        const auto seconds = std::chrono::duration<double>(now - m_samples.front().first).count();
+        m_speed.store((m_receivedBytes - m_samples.front().second) / seconds);
+        lock.unlock();
+        m_task.updateStateMessage(fmt::format("{} [{}]", m_messageProvider(), getHumanSpeed()));
+        lock.lock();
     }
 }
 
-double DataMonitor::getCurrentSpeed()
+void DataMonitor::stop()
 {
-    return currentSpeed.load();
+    QObject::disconnect(m_arrivedConnection);
+    QObject::disconnect(m_progressConnection);
+    {
+        std::lock_guard lock(m_mutex);
+        m_stopping = true;
+    }
+    m_changed.notify_all();
+    if (m_sampler.joinable()) {
+        m_sampler.join();
+    }
+    m_speed.store(0);
 }
 
-std::string DataMonitor::getHumanSpeed()
+double DataMonitor::getCurrentSpeed() const noexcept
+{
+    return m_speed.load();
+}
+
+std::string DataMonitor::getHumanSpeed() const
 {
     const char *units[] = { "B/s", "KB/s", "MB/s", "GB/s", "TB/s" };
     double speed = getCurrentSpeed();
     int unitIndex = 0;
-
     while (speed >= 1024.0 && unitIndex < 4) {
         speed /= 1024.0;
-        unitIndex++;
+        ++unitIndex;
     }
-
     if (unitIndex == 0) {
         return fmt::format("{:.0f}{}", speed, units[unitIndex]);
-    } else {
-        return fmt::format("{:.2f}{}", speed, units[unitIndex]);
     }
+    return fmt::format("{:.2f}{}", speed, units[unitIndex]);
 }
 
 } // namespace linglong::service

@@ -39,6 +39,10 @@ struct PackageManager1UpdateParameters {
 */
 bool depsOnly;
 /**
+* download upgrade resources without changing installed packages
+*/
+std::optional<bool> downloadOnly;
+/**
 * do not automatically remove unused dependencies
 */
 std::optional<bool> noAutoPrune;

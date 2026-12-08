@@ -15,6 +15,42 @@
 
 namespace linglong::service {
 
+utils::error::Result<std::vector<DownloadQueue::Request>>
+Action::downloadRequests(const std::vector<RefToInstall> &refs, bool statistics)
+{
+    LINGLONG_TRACE("resolve download requests");
+
+    std::vector<DownloadQueue::Request> requests;
+    for (const auto &group : refs) {
+        for (const auto &module : group.modulesToDownload) {
+            uint64_t bytes = 0;
+            if (statistics) {
+                auto stat = repo.getRefStatistics(module.meta);
+                if (stat) {
+                    bytes = stat->needed_archived;
+                } else {
+                    LogW("failed to get download statistics: {}", stat.error());
+                }
+            }
+            requests.push_back({ repo.getRepoDir(),
+                                 package::ReferenceWithRepo{ module.repo, group.ref },
+                                 module.module,
+                                 module.meta.getRev(),
+                                 bytes });
+        }
+    }
+    return requests;
+}
+
+utils::error::Result<void> Action::installGroup(Task &task,
+                                                const RefToInstall &group,
+                                                DownloadQueue::Session &downloads)
+{
+    LINGLONG_TRACE("install reference with known download revisions");
+
+    return pm.installRef(task, group.ref, group.modules, downloads);
+}
+
 std::string Action::getTaskName() const
 {
     std::lock_guard lock(taskTextMutex);

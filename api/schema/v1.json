@@ -1112,6 +1112,10 @@
         "options"
       ],
       "properties": {
+        "downloadOnly": {
+          "type": "boolean",
+          "description": "download resources without installing or activating packages"
+        },
         "package": {
           "title": "PackageManager1InstallParametersPacakge",
           "type": "object",
@@ -1191,6 +1195,10 @@
         "depsOnly"
       ],
       "properties": {
+        "downloadOnly": {
+          "type": "boolean",
+          "description": "download upgrade resources without changing installed packages"
+        },
         "packages": {
           "type": "array",
           "description": "packages of package manager update",

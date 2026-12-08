@@ -16,8 +16,10 @@
 #include "linglong/package_manager/package_update.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/container_builder.h"
+#include "linglong/utils/finally/finally.h"
 #include "ocppi/cli/crun/Crun.hpp"
 
+#include <QCoreApplication>
 #include <QMetaMethod>
 
 #include <future>
@@ -231,13 +233,14 @@ class MockPackageTask : public service::PackageTask
 {
 public:
     MockPackageTask()
-        : service::PackageTask({})
+        : service::PackageTask()
     {
     }
 
     bool monitorsDownloads() const
     {
-        return isSignalConnected(QMetaMethod::fromSignal(&service::PackageTask::DataArrived));
+        return isSignalConnected(
+          QMetaMethod::fromSignal(&service::PackageTask::DataProgressChanged));
     }
 
     MOCK_METHOD(void, sendMessage, (const std::string &message), (override, noexcept));
@@ -344,7 +347,7 @@ TEST_F(PackageUpdateActionTest, PrepareDoesNotReadRepositoryAndExecutionUsesCurr
             std::vector<api::types::v1::PackageInfoV2>{}
         };
     });
-    service::PackageTask task({});
+    service::PackageTask task;
     auto executed = std::async(std::launch::async, [&] {
         return action->doAction(task);
     });
@@ -378,7 +381,7 @@ TEST_F(PackageUpdateActionTest, UpgradeDefaultsToHostArchitectureAndSkipsInvalid
       .WillOnce(Return(std::nullopt));
     EXPECT_CALL(*pm, needToUpgrade(_, _, true)).WillOnce(Return(std::nullopt));
     ASSERT_TRUE(action->prepare());
-    service::PackageTask task({});
+    service::PackageTask task;
     EXPECT_TRUE(action->doAction(task));
 }
 
@@ -405,7 +408,7 @@ TEST_F(PackageUpdateActionTest, UpgradeSelectsRequestedInstalledArchitecture)
       .WillOnce(Return(std::nullopt));
     EXPECT_CALL(*pm, needToUpgrade(_, _, true)).WillOnce(Return(std::nullopt));
     ASSERT_TRUE(action->prepare());
-    service::PackageTask task({});
+    service::PackageTask task;
     EXPECT_TRUE(action->doAction(task));
 }
 
@@ -444,7 +447,7 @@ TEST_F(PackageUpdateActionTest, UpgradeDeduplicatesResolvedReferencesInRequestOr
         EXPECT_CALL(*pm, needToUpgrade(_, _, true)).WillOnce(Return(std::nullopt));
     }
     ASSERT_TRUE(action->prepare());
-    service::PackageTask task({});
+    service::PackageTask task;
     EXPECT_TRUE(action->doAction(task));
 }
 
@@ -465,7 +468,7 @@ TEST_F(PackageUpdateActionTest, UpgradeRejectsConflictingChannelsBeforeInstallin
       .WillOnce(Return(repo::LayerView{ { .info = app } }));
     EXPECT_CALL(*pm, needToUpgrade(_, _, _)).Times(0);
     ASSERT_TRUE(action->prepare());
-    service::PackageTask task({});
+    service::PackageTask task;
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code(),
@@ -489,7 +492,7 @@ TEST_F(PackageUpdateActionTest, UpgradeRejectsBatchIfAnApplicationWasRemovedWhil
     EXPECT_CALL(*repo, getDefaultView(package::Reference::fromPackageInfo(app).value()))
       .WillOnce(Return(repo::LayerView{ { .info = app } }));
     EXPECT_CALL(*pm, needToUpgrade(_, _, _)).Times(0);
-    service::PackageTask task({});
+    service::PackageTask task;
     const auto result = action->doAction(task);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code(),
@@ -513,7 +516,7 @@ TEST_F(PackageUpdateActionTest, UpgradeRejectsVersionChangedWhileQueued)
     expectCurrentAppQuery(old.id, old.arch.front(), { current, old });
     EXPECT_CALL(*repo, getDefaultView(_)).Times(0);
     EXPECT_CALL(*pm, needToUpgrade(_, _, _)).Times(0);
-    service::PackageTask task({});
+    service::PackageTask task;
     const auto result = action->doAction(task);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code(),
@@ -555,7 +558,7 @@ TEST_F(PackageUpdateActionTest, UpgradeUsesInstalledAppChannelAndIndependentDepe
       .WillOnce(Return(std::nullopt));
     EXPECT_CALL(*pm, needToUpgrade(matches("extension", std::nullopt, "arm64"), _, false))
       .WillOnce(Return(std::nullopt));
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->doAction(task));
 }
 
@@ -601,7 +604,7 @@ TEST_F(PackageUpdateActionTest, UpgradeUsesBaselineFromLocalAppList)
                 pruneUnusedDependencies(testing::UnorderedElementsAre(
                   package::Reference::fromPackageInfo(testdata::baseV100).value())))
       .WillOnce(Return(utils::error::Result<void>{}));
-    service::PackageTask task({});
+    service::PackageTask task;
     EXPECT_TRUE(action->doAction(task));
 }
 
@@ -636,6 +639,7 @@ TEST_F(PackageUpdateActionTest, Update)
         { .info = testdata::baseV100, .state = repo::LayerState::Ready },
         { .info = testdata::runtimeV100, .state = repo::LayerState::Ready },
       }));
+    bool baseActivated = false;
     EXPECT_CALL(*pm, needToUpgrade(_, _, false))
       // id1: app has no updates
       .WillOnce(Return(std::nullopt))
@@ -660,7 +664,11 @@ TEST_F(PackageUpdateActionTest, Update)
       // id1: runtime has no updates
       .WillOnce(DoAll(SetArgReferee<1>(*runtimeRef), Return(std::nullopt)))
       // id2's dependencies: base has no updates
-      .WillOnce(DoAll(SetArgReferee<1>(*baseRef), Return(std::nullopt)))
+      .WillOnce(DoAll(testing::InvokeWithoutArgs([&] {
+                          EXPECT_TRUE(baseActivated);
+                      }),
+                      SetArgReferee<1>(*baseRef),
+                      Return(std::nullopt)))
       // id2's dependencies: runtime has no updates
       .WillOnce(DoAll(SetArgReferee<1>(*runtimeRef), Return(std::nullopt)));
 
@@ -693,7 +701,10 @@ TEST_F(PackageUpdateActionTest, Update)
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, publishRef(*baseRef, testing::_))
       .InSequence(installation)
-      .WillOnce(Return(utils::error::Result<void>{}));
+      .WillOnce([&](auto &&...) {
+          baseActivated = true;
+          return utils::error::Result<void>{};
+      });
     EXPECT_CALL(*repo,
                 prepareModules(_,
                                package::Reference::fromPackageInfo(testdata::id2V110).value(),
@@ -717,7 +728,8 @@ TEST_F(PackageUpdateActionTest, Update)
       publishRef(package::Reference::fromPackageInfo(testdata::id2V110).value(), testing::_))
       .WillOnce(Return(utils::error::Result<void>{}));
 
-    service::PackageTask task({});
+    service::PackageTask task;
+
     res = action->doAction(task);
     ASSERT_TRUE(res.has_value());
 }
@@ -756,7 +768,7 @@ TEST_F(PackageUpdateActionTest, BatchKeepsTheFirstSnapshotEvenWhenNoDependencies
     }
 
     auto action = service::PackageUpdateAction::create({}, true, false, *pm, *repo);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -802,7 +814,8 @@ TEST_F(PackageUpdateActionTest, SkipPruneWhenNothingChanged)
     EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     EXPECT_CALL(*repo, prune()).Times(0);
 
-    service::PackageTask task({});
+    service::PackageTask task;
+
     res = action->doAction(task);
     ASSERT_TRUE(res.has_value());
 }
@@ -820,7 +833,8 @@ TEST_F(PackageUpdateActionTest, DoesNotCleanOtherVersionsWithoutAnApplicationUpd
         SCOPED_TRACE(depsOnly);
         auto action = planUpToDateApp(depsOnly);
 
-        service::PackageTask task({});
+        service::PackageTask task;
+
         ASSERT_TRUE(action->prepare());
         auto result = action->doAction(task);
         ASSERT_TRUE(result) << result.error().message();
@@ -877,7 +891,8 @@ TEST_F(PackageUpdateActionTest, SkipDependencyAndObjectPruningWhenAutoPruneDisab
     EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     EXPECT_CALL(*repo, prune()).Times(0);
 
-    service::PackageTask task({});
+    service::PackageTask task;
+
     res = action->doAction(task);
     ASSERT_TRUE(res.has_value());
 }
@@ -982,7 +997,8 @@ TEST_F(PackageUpdateActionTest, InstallChangedDependencyAndPruneUnusedWhenAppUpd
         }
         EXPECT_CALL(*repo, prune()).Times(0);
 
-        service::PackageTask task({});
+        service::PackageTask task;
+
         res = action->doAction(task);
         EXPECT_EQ(res.has_value(), activationSucceeds);
     }
@@ -1012,7 +1028,7 @@ TEST_F(PackageUpdateActionTest, SendMessageWhenAppUpdateFails)
       .WillOnce([&](const auto &, auto &, bool)
                   -> utils::error::Result<std::optional<service::PackageManager::UpgradePlan>> {
           LINGLONG_TRACE("check monitor during update");
-          EXPECT_TRUE(task.monitorsDownloads());
+          EXPECT_FALSE(task.monitorsDownloads());
           return LINGLONG_ERR("update error");
       });
     EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
@@ -1024,10 +1040,161 @@ TEST_F(PackageUpdateActionTest, SendMessageWhenAppUpdateFails)
     EXPECT_FALSE(task.monitorsDownloads());
 }
 
+TEST_F(PackageUpdateActionTest, BothModesReportPartialFailureWhenOtherAppIsUpToDate)
+{
+    int argc = 0;
+    QCoreApplication application(argc, nullptr);
+    using UpgradeResult = utils::error::Result<std::optional<service::PackageManager::UpgradePlan>>;
+    for (const bool downloadOnly : { false, true }) {
+        SCOPED_TRACE(downloadOnly);
+        auto app = testdata::id2V110;
+        app.runtime.reset();
+        const auto baseRef = package::Reference::fromPackageInfo(testdata::baseV101).value();
+        EXPECT_CALL(*repo, listLocalApps())
+          .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ testdata::idV100, app }));
+        EXPECT_CALL(*pm, needToUpgrade(_, _, false))
+          .WillOnce([](auto &&...) -> UpgradeResult {
+              LINGLONG_TRACE("cannot prepare the first application");
+              return LINGLONG_ERR("update unavailable");
+          })
+          .WillOnce(Return(std::nullopt));
+        EXPECT_CALL(*pm, needToUpgrade(_, _, true))
+          .WillOnce(DoAll(SetArgReferee<1>(baseRef), Return(std::nullopt)));
+        EXPECT_CALL(*repo, getDefaultView(baseRef))
+          .WillOnce(Return(repo::LayerView{ { .info = testdata::baseV101 } }));
+        EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
+        EXPECT_CALL(*pm, publishRef(_, _)).Times(0);
+        EXPECT_CALL(*pm, cleanupOtherAppVersions(_)).Times(0);
+        EXPECT_CALL(*pm, executePostInstallHooks(_, _)).Times(0);
+        EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
+
+        auto action =
+          service::PackageUpdateAction::create({}, false, false, *pm, *repo, downloadOnly);
+        ASSERT_TRUE(action->prepare());
+        QStringList messages;
+        QVariantMap result;
+        service::PackageTaskQueue queue(nullptr);
+        auto cleanup = utils::finally::finally([&] {
+            queue.wait();
+        });
+        auto created = queue.addPackageTask([&](service::Task &task) {
+            auto executed = action->doAction(dynamic_cast<service::PackageTask &>(task));
+            // Only the download job can report the final result in download-only mode.
+            EXPECT_EQ(executed.has_value(), downloadOnly);
+            return executed;
+        });
+        ASSERT_TRUE(created);
+        QObject::connect(&created->get(),
+                         &service::PackageTask::TaskEvent,
+                         &application,
+                         [&](const QString &event, const QVariantMap &data) {
+                             if (event == "message") {
+                                 messages.push_back(data.value("message").toString());
+                             }
+                         });
+        QObject::connect(&created->get(),
+                         &service::PackageTask::TaskFinished,
+                         &application,
+                         [&](const QVariantMap &value) {
+                             EXPECT_EQ(created->get().state(), api::types::v1::State::Failed);
+                             result = value;
+                         });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (result.empty() && std::chrono::steady_clock::now() < deadline) {
+            QCoreApplication::processEvents();
+            std::this_thread::yield();
+        }
+        ASSERT_FALSE(result.empty());
+        EXPECT_EQ(result.value("code").toInt(),
+                  static_cast<int>(utils::error::ErrorCode::AppUpgradePartialFailed));
+        EXPECT_EQ(result.value("message").toString().toStdString(),
+                  downloadOnly ? "Failed to prepare update downloads (1/2): id1"
+                               : "Failed to update applications (1/2): id1");
+        EXPECT_THAT(messages,
+                    testing::ElementsAre(downloadOnly
+                                           ? "failed to prepare update for id1: update unavailable"
+                                           : "failed to update app id1: update unavailable"));
+    }
+}
+
+TEST_F(PackageUpdateActionTest, PartialDependencyUpgradePrunesAfterSuccessfulActivation)
+{
+    auto second = testdata::id2V100;
+    second.runtime.reset();
+    const auto oldBase = package::Reference::fromPackageInfo(testdata::baseV100).value();
+    const auto newBase = package::Reference::fromPackageInfo(testdata::baseV101).value();
+    EXPECT_CALL(*repo, listLocalApps())
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ testdata::idV100, second }));
+    EXPECT_CALL(*pm, needToUpgrade(_, _, true))
+      .WillOnce([](auto &&...)
+                  -> utils::error::Result<std::optional<service::PackageManager::UpgradePlan>> {
+          LINGLONG_TRACE("first dependency unavailable");
+          return LINGLONG_ERR("update unavailable");
+      })
+      .WillOnce(Return(makeUpgradePlan({ .reference = newBase }, { "binary" })));
+    EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
+      .WillOnce(Return(repo::RefMetaData{ "rev", nlohmann::json(testdata::baseV101).dump() }));
+    EXPECT_CALL(*repo, getRefStatistics(_)).WillOnce(Return(repo::RefStatistics{}));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+      .WillOnce(Return(repo::LayerView{
+        { .info = second, .state = repo::LayerState::Ready },
+        { .info = testdata::baseV100, .state = repo::LayerState::Ready },
+      }));
+    testing::InSequence sequence;
+    EXPECT_CALL(*repo, prepareModules(_, newBase, _, _, _, _))
+      .WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, publishRef(newBase, _)).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, pruneUnusedDependencies(testing::ElementsAre(oldBase)))
+      .WillOnce(Return(utils::error::Result<void>{}));
+
+    auto action = service::PackageUpdateAction::create({}, true, false, *pm, *repo);
+    service::PackageTask task;
+    ASSERT_TRUE(action->prepare());
+    auto result = action->doAction(task);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code(),
+              static_cast<int>(utils::error::ErrorCode::AppUpgradePartialFailed));
+}
+
+TEST_F(PackageUpdateActionTest, BothModesFailWhenEveryApplicationFails)
+{
+    using UpgradeResult = utils::error::Result<std::optional<service::PackageManager::UpgradePlan>>;
+    for (const bool downloadOnly : { false, true }) {
+        SCOPED_TRACE(downloadOnly);
+        EXPECT_CALL(*repo, listLocalApps())
+          .WillOnce(Return(
+            std::vector<api::types::v1::PackageInfoV2>{ testdata::idV100, testdata::id2V100 }));
+        EXPECT_CALL(*pm, needToUpgrade(_, _, false))
+          .Times(2)
+          .WillRepeatedly([](auto &&...) -> UpgradeResult {
+              LINGLONG_TRACE("cannot prepare application updates");
+              return LINGLONG_ERR("update unavailable");
+          });
+        EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
+        EXPECT_CALL(*pm, publishRef(_, _)).Times(0);
+        EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
+
+        MockPackageTask task;
+        EXPECT_CALL(task, sendMessage(HasSubstr("id1: update unavailable")));
+        EXPECT_CALL(task, sendMessage(HasSubstr("id2: update unavailable")));
+        auto action =
+          service::PackageUpdateAction::create({}, false, false, *pm, *repo, downloadOnly);
+        ASSERT_TRUE(action->prepare());
+        auto result = action->doAction(task);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().code(),
+                  static_cast<int>(utils::error::ErrorCode::AppUpgradeFailed));
+        EXPECT_NE(result.error().message().find(downloadOnly ? "all apps failed to prepare"
+                                                             : "all apps failed to upgrade"),
+                  std::string::npos);
+    }
+}
+
 class PackageUpdateFlowTest : public PackageUpdateActionTest
 {
 protected:
-    std::shared_ptr<service::PackageUpdateAction> planUpdate(bool updateBase)
+    std::shared_ptr<service::PackageUpdateAction> planUpdate(bool updateBase,
+                                                             bool downloadOnly = false)
     {
         auto previous = testdata::id2V100;
         previous.runtime.reset();
@@ -1070,9 +1237,42 @@ protected:
         ON_CALL(*pm, publishRef(_, _)).WillByDefault([](auto &&...) {
             return utils::error::Result<void>{};
         });
-        return service::PackageUpdateAction::create({}, false, false, *pm, *repo);
+        return service::PackageUpdateAction::create({}, false, false, *pm, *repo, downloadOnly);
     }
 };
+
+TEST_F(PackageUpdateFlowTest, DownloadProgressIncludesDependenciesAndWaitsForSuccessfulCompletion)
+{
+    service::PackageTask task;
+    auto action = planUpdate(true);
+    EXPECT_CALL(*repo, getRefStatistics(_)).Times(2).WillRepeatedly([](auto &&...) {
+        return utils::error::Result<repo::RefStatistics>{ repo::RefStatistics{ .needed_archived =
+                                                                                 100 } };
+    });
+    const auto appRef = package::Reference::fromPackageInfo(testdata::id2V110).value();
+    const auto baseRef = package::Reference::fromPackageInfo(testdata::baseV101).value();
+    EXPECT_CALL(*repo, prepareModules(_, baseRef, _, _, _, _))
+      .WillOnce([&task](service::Task &progress, auto &&...) {
+          progress.reportDataProgress(200, 100);
+          EXPECT_DOUBLE_EQ(task.percentage(), 49.5);
+          return utils::error::Result<void>{};
+      });
+    EXPECT_CALL(*repo, prepareModules(_, appRef, _, _, _, _))
+      .WillOnce([&task](service::Task &progress, auto &&...) {
+          progress.reportDataProgress(200, 200);
+          EXPECT_DOUBLE_EQ(task.percentage(), 99);
+          EXPECT_FALSE(task.isTaskDone());
+          return utils::error::Result<void>{};
+      });
+    EXPECT_CALL(*pm, cleanupOtherAppVersions(appRef)).WillOnce([](auto &&...) {
+        return utils::error::Result<bool>{ false };
+    });
+
+    ASSERT_TRUE(action->prepare());
+    ASSERT_TRUE(action->doAction(task));
+    EXPECT_DOUBLE_EQ(task.percentage(), 100);
+    EXPECT_FALSE(task.isTaskDone());
+}
 
 TEST_F(PackageUpdateFlowTest, CleanupFailureDoesNotFailAnAlreadyActivatedUpgrade)
 {
@@ -1089,7 +1289,7 @@ TEST_F(PackageUpdateFlowTest, CleanupFailureDoesNotFailAnAlreadyActivatedUpgrade
       .WillOnce(Return(LINGLONG_ERR("old cleanup failed")));
     EXPECT_CALL(*pm, executePostInstallHooks(targetRef, "binary"))
       .WillOnce(Return(utils::error::Result<void>{}));
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     auto result = action->doAction(task);
     EXPECT_TRUE(activated);
@@ -1115,7 +1315,7 @@ TEST_F(PackageUpdateFlowTest, SuccessfulDependencyRunsHooksBeforeApplicationFail
     EXPECT_CALL(*pm, executePostInstallHooks(appRef, _)).Times(0);
     EXPECT_CALL(*pm, executePostInstallHooks(baseRef, "binary"))
       .WillOnce(Return(utils::error::Result<void>{}));
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     auto result = action->doAction(task);
     EXPECT_FALSE(result);
@@ -1141,9 +1341,57 @@ TEST_F(PackageUpdateFlowTest, HooksRunImmediatelyAfterEachActivationAndBeforeCle
       .WillOnce(Return(LINGLONG_ERR("application hook failed")));
     EXPECT_CALL(*pm, cleanupOtherAppVersions(appRef))
       .WillOnce(Return(utils::error::Result<bool>{ true }));
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     EXPECT_TRUE(action->doAction(task));
+}
+
+TEST_F(PackageUpdateFlowTest, DownloadOnlyDoActionCanBeCancelledAfterPlanningWithoutDeploying)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    auto action = planUpdate(true, true);
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
+    EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
+    EXPECT_CALL(*pm, publishRef(_, _)).Times(0);
+    EXPECT_CALL(*pm, cleanupOtherAppVersions(_)).Times(0);
+    EXPECT_CALL(*pm, executePostInstallHooks(_, _)).Times(0);
+    ASSERT_TRUE(action->prepare());
+
+    service::PackageTaskQueue queue(nullptr);
+    QVariantMap result;
+    auto cleanup = utils::finally::finally([&] {
+        queue.wait();
+    });
+    auto created =
+      queue.addPackageTask([action](service::Task &task) -> linglong::utils::error::Result<void> {
+          auto &package = dynamic_cast<service::PackageTask &>(task);
+          auto planned = action->doAction(package);
+          EXPECT_TRUE(planned);
+          if (!planned) {
+              task.reportError(std::move(planned).error());
+              return LINGLONG_OK;
+          }
+
+          EXPECT_FALSE(task.isTaskDone());
+          package.Cancel();
+          return LINGLONG_OK;
+      });
+    ASSERT_TRUE(created);
+    QObject::connect(&created->get(),
+                     &service::PackageTask::TaskFinished,
+                     [&](const QVariantMap &value) {
+                         result = value;
+                     });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (result.empty() && std::chrono::steady_clock::now() < deadline) {
+        QCoreApplication::processEvents();
+        std::this_thread::yield();
+    }
+    ASSERT_FALSE(result.empty());
+    EXPECT_EQ(result.value("code").toInt(), static_cast<int>(utils::error::ErrorCode::Canceled));
 }
 
 } // namespace

@@ -4,9 +4,13 @@
 
 #include "task.h"
 
+#include "linglong/package_manager/package_task.h"
+
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <uuid.h>
+
+#include <cassert>
 
 namespace linglong::service {
 
@@ -16,8 +20,7 @@ bool Task::isDoneState(api::types::v1::State state) noexcept
       || state == api::types::v1::State::Succeed;
 }
 
-Task::Task(std::function<void(Task &)> job)
-    : m_job(std::move(job))
+Task::Task()
 {
     uuid_t uuid;
     uuid_generate_random(uuid);
@@ -28,12 +31,14 @@ Task::Task(Task &&other) noexcept
 {
     std::lock_guard lock(other.m_stateMutex);
     m_taskID = std::move(other.m_taskID);
-    m_job = std::move(other.m_job);
     m_percentage = other.m_percentage;
     m_reporter = other.m_reporter;
     m_state = other.m_state;
     m_message = std::move(other.m_message);
     m_code = other.m_code;
+    m_run = std::move(other.m_run);
+    m_jobs = std::move(other.m_jobs);
+    m_jobResult = std::move(other.m_jobResult);
 }
 
 Task &Task::operator=(Task &&other) noexcept
@@ -44,13 +49,81 @@ Task &Task::operator=(Task &&other) noexcept
 
     std::scoped_lock lock(m_stateMutex, other.m_stateMutex);
     m_taskID = std::move(other.m_taskID);
-    m_job = std::move(other.m_job);
     m_percentage = other.m_percentage;
     m_reporter = other.m_reporter;
     m_state = other.m_state;
     m_message = std::move(other.m_message);
     m_code = other.m_code;
+    m_run = std::move(other.m_run);
+    m_jobs = std::move(other.m_jobs);
+    m_jobResult = std::move(other.m_jobResult);
     return *this;
+}
+
+void Task::enqueueJob(PackageTaskQueue &queue, JobFunction run)
+{
+    assert(dynamic_cast<TaskPart *>(this) == nullptr);
+    assert(run);
+    m_jobs.push_back({ queue.weakHandle(), std::move(run) });
+}
+
+void Task::setJob(JobFunction run)
+{
+    assert(dynamic_cast<TaskPart *>(this) == nullptr);
+    assert(run);
+    m_run = std::move(run);
+    m_jobResult = utils::error::Result<void>{};
+}
+
+void Task::runJob()
+{
+    LINGLONG_TRACE("run task job");
+
+    if (isTaskDone()) {
+        return;
+    }
+
+    if (!m_run) {
+        m_jobResult = LINGLONG_ERR("job has no execution function");
+        return;
+    }
+
+    m_jobResult = m_run(*this);
+}
+
+std::optional<QueueHandle> Task::advance()
+{
+    if (!m_jobResult) {
+        reportError(std::move(m_jobResult).error());
+    }
+
+    if (isTaskDone()) {
+        m_jobs.clear();
+        return std::nullopt;
+    }
+
+    if (!m_jobs.empty()) {
+        auto next = std::move(m_jobs.front());
+        m_jobs.pop_front();
+        setJob(std::move(next.run));
+
+        // Cancellation can finish the task while the previous job is being released.
+        {
+            std::lock_guard lock(m_stateMutex);
+            if (!isDoneState(m_state)) {
+                m_state = api::types::v1::State::Queued;
+                return std::move(next.queue);
+            }
+        }
+        m_run = {};
+        m_jobs.clear();
+        return std::nullopt;
+    }
+
+    updateProgress(100);
+    const auto text = message();
+    updateState(api::types::v1::State::Succeed, text.empty() ? "Task complete" : text);
+    return std::nullopt;
 }
 
 void Task::resetProgress(std::optional<std::string> message)
@@ -141,10 +214,17 @@ void Task::reportError(linglong::utils::error::Error &&err) noexcept
     }
 }
 
-void Task::reportDataArrived(uint arrived) noexcept
+void Task::reportDataArrived(uint64_t arrived) noexcept
 {
     if (m_reporter != nullptr) {
         m_reporter->onDataArrived(arrived);
+    }
+}
+
+void Task::reportDataProgress(uint64_t total, uint64_t completed) noexcept
+{
+    if (m_reporter != nullptr) {
+        m_reporter->onDataProgress(total, completed);
     }
 }
 

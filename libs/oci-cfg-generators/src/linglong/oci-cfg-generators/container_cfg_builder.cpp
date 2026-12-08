@@ -494,6 +494,15 @@ ContainerCfgBuilder &ContainerCfgBuilder::forwardDefaultEnv() noexcept
       "LANG",
       "LANGUAGE",
       "TERM",
+      // 本地化类别：部分自研应用直接读取 LC_* 变量而非 setlocale
+      "LC_ADDRESS",
+      "LC_NAME",
+      "LC_MONETARY",
+      "LC_PAPER",
+      "LC_TELEPHONE",
+      "LC_MEASUREMENT",
+      "LC_TIME",
+      "LC_NUMERIC",
 
       // 桌面会话
       "XDG_SESSION_DESKTOP",

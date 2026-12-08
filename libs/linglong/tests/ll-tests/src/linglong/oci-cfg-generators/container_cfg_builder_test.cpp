@@ -1422,6 +1422,14 @@ TEST_F(ContainerCfgBuilderTest, ForwardDefaultEnvForwardsKnownVariables)
     ScopedEnvVar langGuard{ "LANG", "zh_CN.UTF-8" };
     ScopedEnvVar termGuard{ "TERM", "xterm-256color" };
     ScopedEnvVar actGuard{ "XDG_ACTIVATION_TOKEN", "test-activation-token" };
+    ScopedEnvVar lcAddressGuard{ "LC_ADDRESS", "zh_CN.UTF-8" };
+    ScopedEnvVar lcNameGuard{ "LC_NAME", "zh_CN.UTF-8" };
+    ScopedEnvVar lcMonetaryGuard{ "LC_MONETARY", "zh_CN.UTF-8" };
+    ScopedEnvVar lcPaperGuard{ "LC_PAPER", "zh_CN.UTF-8" };
+    ScopedEnvVar lcTelephoneGuard{ "LC_TELEPHONE", "zh_CN.UTF-8" };
+    ScopedEnvVar lcMeasurementGuard{ "LC_MEASUREMENT", "zh_CN.UTF-8" };
+    ScopedEnvVar lcTimeGuard{ "LC_TIME", "zh_CN.UTF-8" };
+    ScopedEnvVar lcNumericGuard{ "LC_NUMERIC", "zh_CN.UTF-8" };
 
     ContainerCfgBuilder builder;
     builder.setAppId("org.deepin.demo")
@@ -1436,6 +1444,15 @@ TEST_F(ContainerCfgBuilderTest, ForwardDefaultEnvForwardsKnownVariables)
     ASSERT_TRUE(builder.getConfig().process->env.has_value());
     EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("LANG=zh_CN.UTF-8"));
     EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("TERM=xterm-256color"));
+    EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("LC_ADDRESS=zh_CN.UTF-8"));
+    EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("LC_NAME=zh_CN.UTF-8"));
+    EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("LC_MONETARY=zh_CN.UTF-8"));
+    EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("LC_PAPER=zh_CN.UTF-8"));
+    EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("LC_TELEPHONE=zh_CN.UTF-8"));
+    EXPECT_THAT(*builder.getConfig().process->env,
+                ::testing::Contains("LC_MEASUREMENT=zh_CN.UTF-8"));
+    EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("LC_TIME=zh_CN.UTF-8"));
+    EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("LC_NUMERIC=zh_CN.UTF-8"));
 
     const std::string expectedActivationEnv =
       std::string("XDG_ACTIVATION_TOKEN") + "=" + "test-activation-token";

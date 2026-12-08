@@ -20,6 +20,7 @@
 #include "linglong/common/strings.h"
 #include "linglong/package/architecture.h"
 #include "linglong/package/reference.h"
+#include "linglong/package_manager/data_monitor.h"
 #include "linglong/package_manager/dependency_snapshot.h"
 #include "linglong/package_manager/layer_installation.h"
 #include "linglong/package_manager/package_task.h"
@@ -53,6 +54,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -163,7 +165,23 @@ PackageManager::PackageManager(
     , tasks(this)
     , m_search_queue(this)
     , m_init_run_context_queue(this)
+    , downloadTasks(this, 8)
+    , downloads(std::make_shared<DownloadQueue>())
 {
+}
+
+PackageManager::~PackageManager()
+{
+    const std::array queues{ &downloadTasks, &tasks, &m_search_queue, &m_init_run_context_queue };
+    for (auto *queue : queues) {
+        queue->cancelAll();
+    }
+
+    // Jobs can still register continuations while stopping. Keep all queues alive until
+    // their workers have returned.
+    for (auto *queue : queues) {
+        queue->wait();
+    }
 }
 
 utils::error::Result<std::filesystem::path> PackageManager::copyToStaging(int sourceFD) noexcept
@@ -405,12 +423,47 @@ PackageManager::importLayers(const package::Reference &ref,
     return LINGLONG_OK;
 }
 
+DownloadQueue::Session
+PackageManager::createDownloadSession(Task &task, std::vector<DownloadQueue::Request> requests)
+{
+    return downloads->createSession(task, std::move(requests));
+}
+
 utils::error::Result<void> PackageManager::installRef(Task &task,
                                                       const package::Reference &ref,
                                                       const std::vector<std::string> &modules,
-                                                      const repo::ModuleSources &sources) noexcept
+                                                      DownloadQueue::Session &downloads) noexcept
 {
     LINGLONG_TRACE("install and publish reference");
+
+    repo::ModuleSources sources;
+    const auto &requests = downloads.requests();
+    for (const auto &request : requests) {
+        if (request.source.reference == ref) {
+            sources.emplace(request.module, request.source.repo);
+        }
+    }
+
+    // Preparation stays synchronous. Only object acquisition is delegated to the pool.
+    repo->setLayerDownloader(
+      [&downloads, &requests](Task &,
+                              const package::ReferenceWithRepo &source,
+                              const std::string &module) -> utils::error::Result<repo::LayerItem> {
+          LINGLONG_TRACE("acquire installation content from download pool");
+          auto selected = std::find_if(requests.begin(), requests.end(), [&](const auto &request) {
+              return request.source.reference == source.reference && request.module == module;
+          });
+          if (selected == requests.end()) {
+              return LINGLONG_ERR(fmt::format("missing prepared download request for {}/{}",
+                                              source.reference.toString(),
+                                              module));
+          }
+
+          return downloads.download(*selected);
+      });
+    auto restore = utils::finally::finally([this] {
+        repo->setLayerDownloader({});
+    });
 
     repo::LayerView view;
     auto prepared = repo->prepareModules(task,
@@ -421,6 +474,14 @@ utils::error::Result<void> PackageManager::installRef(Task &task,
                                          repo::AppVersionPolicy::ReplaceOthers);
     if (!prepared) {
         return LINGLONG_ERR(prepared);
+    }
+
+    // The installed module refs now own the objects.
+    for (const auto &layer : view) {
+        auto removed = repo->releaseDownloadRef(layer.commit);
+        if (!removed) {
+            LogW("cannot release download ref: {}", removed.error());
+        }
     }
 
     if (task.isTaskDone()) {
@@ -520,22 +581,25 @@ void PackageManager::scheduleDeferredUninstall() noexcept
     if (deferredUninstallScheduled.exchange(true)) {
         return;
     }
-    auto task = tasks.addTask([this](Task &task) {
+    auto task = tasks.addTask([this](Task &task) -> linglong::utils::error::Result<void> {
+        LINGLONG_TRACE("package manager job");
         auto loaded = repo->reloadCache();
         if (!loaded) {
             deferredUninstallScheduled = false;
-            task.reportError(std::move(loaded).error());
-            return;
+            return LINGLONG_ERR(loaded);
         }
         deferredUninstall();
         // Orphans have no owner to check against running containers. Release the container
         // lock before walking the repository, even when no deferred removals were pending.
+        // Wait for each in-flight pull to publish its download ref before collecting objects.
+        auto paused = downloads->pause();
         auto cleaned = repo->cleanOrphans();
         if (!cleaned) {
             LogW("failed to clean untracked repository content: {}", cleaned.error());
         }
         deferredUninstallScheduled = false;
-        task.updateState(api::types::v1::State::Succeed, "deferred uninstall");
+        task.updateStateMessage("deferred uninstall");
+        return LINGLONG_OK;
     });
     if (!task) {
         deferredUninstallScheduled = false;
@@ -584,30 +648,33 @@ void PackageManager::SetConfiguration(const QVariantMap &parameters) noexcept
 void PackageManager::queueConfigurationUpdate(const QVariantMap &parameters,
                                               const CallerContext &ctx) noexcept
 {
-    auto queued = tasks.addTask([this, parameters, ctx](Task &task) {
-        auto updated = repo->reloadCache();
-        if (updated) {
-            updated = setConfigurationImpl(parameters);
-        }
-        const auto error = updated ? QString{} : QString::fromStdString(updated.error().message());
-        const auto config = repo->getConfig();
-        QMetaObject::invokeMethod(
-          this,
-          [this, ctx, config, error] {
-              if (!error.isEmpty()) {
-                  ctx.connection.send(ctx.message.createErrorReply(QDBusError::Failed, error));
-                  return;
-              }
-              configuration = config;
-              ctx.connection.send(ctx.message.createReply());
-          },
-          Qt::QueuedConnection);
-        if (!updated) {
-            task.reportError(std::move(updated).error());
-            return;
-        }
-        task.updateState(api::types::v1::State::Succeed, "configuration updated");
-    });
+    auto queued =
+      tasks.addTask([this, parameters, ctx](Task &task) -> linglong::utils::error::Result<void> {
+          LINGLONG_TRACE("package manager job");
+          auto updated = repo->reloadCache();
+          if (updated) {
+              updated = setConfigurationImpl(parameters);
+          }
+          const auto error =
+            updated ? QString{} : QString::fromStdString(updated.error().message());
+          const auto config = repo->getConfig();
+          QMetaObject::invokeMethod(
+            this,
+            [this, ctx, config, error] {
+                if (!error.isEmpty()) {
+                    ctx.connection.send(ctx.message.createErrorReply(QDBusError::Failed, error));
+                    return;
+                }
+                configuration = config;
+                ctx.connection.send(ctx.message.createReply());
+            },
+            Qt::QueuedConnection);
+          if (!updated) {
+              return LINGLONG_ERR(updated);
+          }
+          task.updateStateMessage("configuration updated");
+          return LINGLONG_OK;
+      });
     if (!queued) {
         ctx.connection.send(
           ctx.message.createErrorReply(QDBusError::Failed,
@@ -794,7 +861,8 @@ QVariantMap PackageManager::installImpl(const QVariantMap &parameters,
                                                 *repo,
                                                 paras->options,
                                                 paras->repo,
-                                                std::move(optionalModules));
+                                                std::move(optionalModules),
+                                                paras->downloadOnly.value_or(false));
     if (!action) {
         return toDBusReply(utils::error::ErrorCode::AppInstallFailed, "");
     }
@@ -847,16 +915,17 @@ QVariantMap PackageManager::uninstallImpl(const QVariantMap &parameters,
 
     const auto request = paras->package.id;
     auto taskRet = tasks.addPackageTask(
-      [this, params = std::move(*paras)](Task &taskRef) {
+      [this, params = std::move(*paras)](Task &taskRef) -> linglong::utils::error::Result<void> {
+          LINGLONG_TRACE("package manager job");
           auto loaded = repo->reloadCache();
           if (!loaded) {
-              taskRef.reportError(std::move(loaded).error());
-              return;
+              return LINGLONG_ERR(loaded);
           }
           auto removed = uninstallRequested(dynamic_cast<PackageTask &>(taskRef), params);
           if (!removed) {
-              taskRef.reportError(std::move(removed).error());
+              return LINGLONG_ERR(removed);
           }
+          return LINGLONG_OK;
       },
       ctx);
     if (!taskRet) {
@@ -968,8 +1037,7 @@ utils::error::Result<void> PackageManager::Uninstall(PackageTask &taskContext,
         }
     }
 
-    taskContext.updateState(linglong::api::types::v1::State::Succeed,
-                            fmt::format("Uninstall {} {} success", ref.toString(), module));
+    taskContext.updateStateMessage(fmt::format("Uninstall {} {} success", ref.toString(), module));
 
     return LINGLONG_OK;
 }
@@ -1021,7 +1089,8 @@ QVariantMap PackageManager::updateImpl(const QVariantMap &parameters,
                                               paras->depsOnly,
                                               paras->noAutoPrune.value_or(false),
                                               *this,
-                                              *repo);
+                                              *repo,
+                                              paras->downloadOnly.value_or(false));
     if (!action) {
         return toDBusReply(utils::error::ErrorCode::AppUpgradeFailed,
                            "failed to create update action");
@@ -1185,7 +1254,9 @@ auto PackageManager::Search(const QVariantMap &parameters) noexcept -> QVariantM
       [this,
        params = std::move(*paras),
        repositories = std::move(repositories),
-       missingRepositories = std::move(missingRepositories)](Task &task) {
+       missingRepositories =
+         std::move(missingRepositories)](Task &task) -> linglong::utils::error::Result<void> {
+          LINGLONG_TRACE("package manager job");
           auto &packageTask = dynamic_cast<PackageTask &>(task);
           task.updateState(api::types::v1::State::Processing,
                            fmt::format("searching {}", params.id));
@@ -1220,7 +1291,8 @@ auto PackageManager::Search(const QVariantMap &parameters) noexcept -> QVariantM
               .message = "",
               .type = "PackageManager1SearchResult",
             }));
-          task.updateState(api::types::v1::State::Succeed, "search completed");
+          task.updateStateMessage("search completed");
+          return LINGLONG_OK;
       },
       CallerContext{ connection(), message() });
     if (!task) {
@@ -1419,19 +1491,18 @@ auto PackageManager::Prune() noexcept -> QVariantMap
 QVariantMap PackageManager::pruneImpl(const CallerContext &ctx) noexcept
 {
     auto task = tasks.addPackageTask(
-      [this](Task &task) {
+      [this](Task &task) -> linglong::utils::error::Result<void> {
+          LINGLONG_TRACE("package manager job");
           auto loaded = repo->reloadCache();
           if (!loaded) {
-              task.reportError(std::move(loaded).error());
-              return;
+              return LINGLONG_ERR(loaded);
           }
           task.updateState(linglong::api::types::v1::State::Processing, "pruning");
 
           std::vector<api::types::v1::PackageInfoV2> pkgs;
           auto ret = Prune(pkgs);
           if (!ret.has_value()) {
-              task.reportError(std::move(ret).error());
-              return;
+              return LINGLONG_ERR(ret);
           }
 
           auto &packageTask = dynamic_cast<PackageTask &>(task);
@@ -1442,7 +1513,8 @@ QVariantMap PackageManager::pruneImpl(const CallerContext &ctx) noexcept
               .message = "",
               .type = "PackageManager1PruneResult",
             }));
-          task.updateState(linglong::api::types::v1::State::Succeed, "prune");
+          task.updateStateMessage("prune");
+          return LINGLONG_OK;
       },
       ctx);
     if (!task) {
@@ -1462,6 +1534,7 @@ utils::error::Result<void>
 PackageManager::Prune(std::vector<api::types::v1::PackageInfoV2> &removed) noexcept
 {
     LINGLONG_TRACE("prune");
+    auto paused = downloads->pause();
     auto running = lockRunningContainers();
     if (!running) {
         return LINGLONG_ERR(running);
@@ -1581,19 +1654,17 @@ auto PackageManager::InitRunContext(const QString &runContextCfg,
 
     auto task = m_init_run_context_queue.addPackageTask(
       [this, runContextCfg = runContextCfg.toStdString(), containerID = containerID.toStdString()](
-        Task &task) {
+        Task &task) -> linglong::utils::error::Result<void> {
           LINGLONG_TRACE("init run context");
 
           auto namespaceRet = utils::needRunInNamespace();
           if (!namespaceRet) {
-              task.reportError(std::move(namespaceRet).error());
-              return;
+              return LINGLONG_ERR(namespaceRet);
           }
 
           auto selfExe = utils::getSelfExe();
           if (!selfExe) {
-              task.reportError(std::move(selfExe).error());
-              return;
+              return LINGLONG_ERR(selfExe);
           }
 
           std::optional<utils::error::Error> err;
@@ -1625,11 +1696,11 @@ auto PackageManager::InitRunContext(const QString &runContextCfg,
           }
 
           if (err) {
-              task.reportError(std::move(*err));
-              return;
+              return LINGLONG_ERR(std::move(*err));
           }
 
-          task.updateState(linglong::api::types::v1::State::Succeed, "InitRunContext succeed");
+          task.updateStateMessage("InitRunContext succeed");
+          return LINGLONG_OK;
       },
       CallerContext{ connection(), message() });
     if (!task) {
@@ -1794,30 +1865,69 @@ PackageManager::executePostUninstallHooks(const package::Reference &ref) noexcep
     return LINGLONG_OK;
 }
 
+void PackageManager::enqueueDownloadJob(Task &task,
+                                        std::vector<DownloadQueue::Request> requests,
+                                        std::string message,
+                                        std::string partialFailure)
+{
+    task.enqueueJob(downloadTasks,
+                    [downloads = downloads,
+                     requests = std::move(requests),
+                     message = std::move(message),
+                     partialFailure = std::move(partialFailure)](
+                      Task &task) mutable -> utils::error::Result<void> {
+                        LINGLONG_TRACE("download package resources");
+                        task.updateState(api::types::v1::State::Processing, message);
+
+                        DataMonitor monitor(dynamic_cast<PackageTask &>(task), [&message] {
+                            return message;
+                        });
+                        auto session = downloads->createSession(task, std::move(requests));
+                        auto acquired = session.download();
+                        monitor.stop();
+                        if (!acquired) {
+                            using utils::error::ErrorCode;
+                            const auto &error = acquired.error();
+                            const auto code = static_cast<ErrorCode>(error.code());
+                            if (partialFailure.empty() || code == ErrorCode::Canceled) {
+                                return LINGLONG_ERR(acquired);
+                            }
+                            return LINGLONG_ERR(partialFailure + "\n" + error.message(), code);
+                        }
+
+                        if (!partialFailure.empty()) {
+                            return LINGLONG_ERR(partialFailure,
+                                                utils::error::ErrorCode::AppUpgradePartialFailed);
+                        }
+
+                        task.updateProgress(100, "Download complete");
+                        return LINGLONG_OK;
+                    });
+}
+
 QVariantMap PackageManager::runActionOnTaskQueue(std::shared_ptr<Action> action,
                                                  const CallerContext &ctx)
 {
-    // prepare runs on the main thread and must not access local repository data.
-    // Repository checks and changes belong to doAction on the serial task queue.
+    // prepare runs on the main thread before the task is queued.
     auto prepared = action->prepare();
     if (!prepared) {
         return toDBusReply(prepared);
     }
 
     auto taskRet = tasks.addPackageTask(
-      [this, action](Task &task) {
+      [this, action](Task &task) -> utils::error::Result<void> {
+          LINGLONG_TRACE("execute package action");
           auto loaded = repo->reloadCache();
           if (!loaded) {
-              task.reportError(std::move(loaded).error());
-              return;
+              return LINGLONG_ERR(loaded);
           }
-          auto res = action->doAction(dynamic_cast<PackageTask &>(task));
-          if (!res) {
-              LogE("action {} failed: {}", action->getTaskName(), res.error());
-              task.reportError(std::move(res).error());
-          } else {
-              LogI("action {} succeed: {}", action->getTaskName(), task.Task::message());
+          auto result = action->doAction(dynamic_cast<PackageTask &>(task));
+          if (!result) {
+              LogE("action {} failed: {}", action->getTaskName(), result.error());
+              return LINGLONG_ERR(result);
           }
+          LogI("action {} step completed: {}", action->getTaskName(), task.message());
+          return LINGLONG_OK;
       },
       ctx);
     if (!taskRet) {

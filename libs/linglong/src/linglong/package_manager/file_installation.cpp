@@ -4,6 +4,7 @@
 
 #include "file_installation.h"
 
+#include "linglong/package_manager/data_monitor.h"
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/repo/layer_utils.h"
@@ -187,49 +188,77 @@ utils::error::Result<void> FileInstallationAction::prepareInstall(
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> FileInstallationAction::installDependencies(PackageTask &task)
+TaskContainer FileInstallationAction::beginUnpack(PackageTask &task) const
+{
+    task.updateStateMessage(fmt::format("Unpacking {}", targetRef->toString()));
+    // Preparation ends at 10%. Reserve the last 5% for postInstall().
+    return TaskContainer(task, { 15, 40, 25, 5, 5 });
+}
+
+utils::error::Result<void> FileInstallationAction::installDependencies(PackageTask &task,
+                                                                       Task &progress)
 {
     LINGLONG_TRACE("install package dependencies");
-    task.updateProgress(15);
+    auto requests = downloadRequests(dependencies);
+    if (!requests) {
+        return LINGLONG_ERR(requests);
+    }
+    DataMonitor monitor(task, progress, [this] {
+        return getTaskMessage();
+    });
+    auto downloads = pm.createDownloadSession(progress, std::move(*requests));
     for (const auto &group : dependencies) {
         if (task.isTaskDone()) {
             return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
         }
-        auto installed = pm.installRef(task, group.ref, group.modules, group.sources());
+        const auto message = fmt::format("Installing {}", group.ref.toString());
+        setTaskMessage(message);
+        progress.updateStateMessage(message);
+        auto installed = installGroup(progress, group, downloads);
         if (!installed) {
             return LINGLONG_ERR(installed);
         }
         runPostInstallHooks(group.ref, group.modules);
     }
-    task.updateProgress(25);
-    if (task.isTaskDone()) {
-        return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
-    }
+    monitor.stop();
+    progress.updateProgress(100);
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> FileInstallationAction::importAndPublish(
-  PackageTask &task, const std::vector<repo::OSTreeRepo::LayerImport> &sources)
+utils::error::Result<void>
+FileInstallationAction::installLayers(PackageTask &task,
+                                      TaskContainer &stages,
+                                      const std::vector<repo::OSTreeRepo::LayerImport> &sources)
 {
-    LINGLONG_TRACE("import and publish local package");
+    LINGLONG_TRACE("install local package layers");
+    auto installed = installDependencies(task, stages.next());
+    if (!installed) {
+        return installed;
+    }
     if (task.isTaskDone()) {
         return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
     }
 
+    auto &importing = stages.next();
+    importing.updateStateMessage(fmt::format("Installing {}", targetRef->toString()));
     repo::LayerView view;
     auto imported = pm.importLayers(*targetRef, sources, &view);
     if (!imported) {
         return LINGLONG_ERR(imported);
     }
-    task.updateProgress(80);
+    importing.updateProgress(100);
     if (task.isTaskDone()) {
         return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
     }
+
+    auto &activation = stages.next();
+    activation.updateStateMessage(fmt::format("Activating {}", targetRef->toString()));
     auto published = pm.publishRef(*targetRef, view);
     if (!published) {
         return LINGLONG_ERR(published);
     }
     runPostInstallHooks(*targetRef, targetModules);
+    activation.updateProgress(100);
     return LINGLONG_OK;
 }
 
@@ -238,6 +267,7 @@ utils::error::Result<void> FileInstallationAction::postInstall(PackageTask &task
     LINGLONG_TRACE("finish local package installation");
 
     const auto &newRef = *targetRef;
+    task.updateStateMessage(fmt::format("Finishing {}", newRef.toString()));
 
     if (isApp) {
         auto cleaned = pm.cleanupOtherAppVersions(newRef);
@@ -247,8 +277,8 @@ utils::error::Result<void> FileInstallationAction::postInstall(PackageTask &task
     }
     pruneUnusedDependencies();
 
-    task.updateState(linglong::api::types::v1::State::Succeed,
-                     "install " + format + " successfully");
+    task.updateProgress(100);
+    task.updateStateMessage("install " + format + " successfully");
 
     return LINGLONG_OK;
 }

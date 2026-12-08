@@ -53,6 +53,7 @@ enum class ErrorCode : int {
     AppUpgradeFailed = 2201,         // 升级失败
     AppUpgradeLocalNotFound = 2202,  // 本地不存在对应应用
     AppUpgradeTargetMismatch = 2203, // 请求的渠道或版本与当前应用不一致
+    AppUpgradePartialFailed = 2204,  // 部分应用升级或下载准备失败
     /* 网络 */
     NetworkError = 3001, // 网络错误
 

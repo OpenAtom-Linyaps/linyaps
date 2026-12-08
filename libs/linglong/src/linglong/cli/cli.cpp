@@ -2319,6 +2319,7 @@ int Cli::install(const InstallOptions &options)
     params.options.skipInteraction = options.confirmOpt;
     params.options.noAutoPrune = options.noAutoPrune;
     params.repo = options.repo;
+    params.downloadOnly = options.downloadOnly;
 
     const std::filesystem::path localPath{ options.appid };
     std::error_code ec;
@@ -2340,6 +2341,13 @@ int Cli::install(const InstallOptions &options)
               fmt::format(_("Unsupported file format {}; expected a .layer or .uab file."),
                           options.appid),
               utils::error::ErrorCode::AppInstallUnsupportedFileFormat));
+            return -1;
+        }
+
+        if (options.downloadOnly) {
+            this->printer.printErr(
+              LINGLONG_ERRV(fmt::format(_("Cannot use --download-only with local package file {}."),
+                                        options.appid)));
             return -1;
         }
 
@@ -2407,7 +2415,9 @@ int Cli::install(const InstallOptions &options)
         return -1;
     }
 
-    updateAM();
+    if (!options.downloadOnly) {
+        updateAM();
+    }
     return 0;
 }
 
@@ -2459,6 +2469,7 @@ int Cli::upgrade(const UpgradeOptions &options)
 
     api::types::v1::PackageManager1UpdateParameters params;
     params.depsOnly = options.depsOnly;
+    params.downloadOnly = options.downloadOnly;
     params.noAutoPrune = options.noAutoPrune;
     for (const auto &ref : toUpgrade) {
         api::types::v1::PackageManager1Package package;
@@ -2479,6 +2490,11 @@ int Cli::upgrade(const UpgradeOptions &options)
     auto res = runTaskSync(pendingReply, TaskType::Upgrade);
     if (!res) {
         handleUpgradeError(res.error());
+        if (!options.downloadOnly
+            && res.error().code()
+              == static_cast<int>(utils::error::ErrorCode::AppUpgradePartialFailed)) {
+            updateAM();
+        }
         return -1;
     }
 
@@ -2486,7 +2502,9 @@ int Cli::upgrade(const UpgradeOptions &options)
         return -1;
     }
 
-    updateAM();
+    if (!options.downloadOnly) {
+        updateAM();
+    }
 
     return 0;
 }
@@ -3348,8 +3366,7 @@ utils::error::Result<std::filesystem::path> Cli::ensureCache(runtime::RunContext
 void Cli::updateAM() noexcept
 {
     // NOTE: make sure AM refresh the cache of desktop
-    if ((QSysInfo::productType() == "Deepin" || QSysInfo::productType() == "deepin")
-        && this->taskState.state == linglong::api::types::v1::State::Succeed) {
+    if (QSysInfo::productType() == "Deepin" || QSysInfo::productType() == "deepin") {
         QDBusConnection conn = QDBusConnection::systemBus();
         if (!conn.isConnected()) {
             LogW("Failed to connect to the system bus");
@@ -3746,6 +3763,9 @@ void Cli::handleUpgradeError(const utils::error::Error &error)
           _("The requested channel or version does not match the current application ({}). "
             "Use ll-cli install to switch channels."),
           error.message()));
+        break;
+    case utils::error::ErrorCode::AppUpgradePartialFailed:
+        this->printer.printMessage(error.message());
         break;
     case utils::error::ErrorCode::AppUpgradeFailed:
     case utils::error::ErrorCode::Unknown:

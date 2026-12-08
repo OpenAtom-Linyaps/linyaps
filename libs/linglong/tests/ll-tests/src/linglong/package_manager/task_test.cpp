@@ -30,7 +30,9 @@ public:
 
     void onProgress() noexcept override { m_progress.emplace_back(m_task.percentage()); }
 
-    MOCK_METHOD(void, onDataArrived, (uint arrived), (override, noexcept));
+    MOCK_METHOD(void, onDataArrived, (uint64_t arrived), (override, noexcept));
+
+    MOCK_METHOD(void, onDataProgress, (uint64_t total, uint64_t completed), (override, noexcept));
 
     MOCK_METHOD(void, onHandled, (uint handled, uint total), (override, noexcept));
 
@@ -43,6 +45,43 @@ public:
     Task &m_task;
     std::vector<double> m_progress;
 };
+
+TEST(Task, AdvanceAppliesJobFailure)
+{
+    Task task;
+    task.setJob([](Task &) -> linglong::utils::error::Result<void> {
+        LINGLONG_TRACE("fail the current job");
+        return LINGLONG_ERR("job failed", linglong::utils::error::ErrorCode::Failed);
+    });
+
+    task.runJob();
+    EXPECT_FALSE(task.isTaskDone());
+
+    EXPECT_FALSE(task.advance());
+    EXPECT_EQ(task.state(), linglong::api::types::v1::State::Failed);
+    EXPECT_THAT(task.message(), ::testing::HasSubstr("job failed"));
+    EXPECT_EQ(task.code(), linglong::utils::error::ErrorCode::Failed);
+    EXPECT_DOUBLE_EQ(task.percentage(), 0);
+}
+
+TEST(Task, AdvanceFinishesTaskAfterLastSuccessfulJob)
+{
+    Task task;
+    task.setJob([](Task &task) -> linglong::utils::error::Result<void> {
+        task.updateState(linglong::api::types::v1::State::Processing, "working");
+        task.updateProgress(35);
+        task.updateStateMessage("work complete");
+        return LINGLONG_OK;
+    });
+
+    task.runJob();
+    EXPECT_FALSE(task.isTaskDone());
+
+    EXPECT_FALSE(task.advance());
+    EXPECT_EQ(task.state(), linglong::api::types::v1::State::Succeed);
+    EXPECT_DOUBLE_EQ(task.percentage(), 100);
+    EXPECT_EQ(task.message(), "work complete");
+}
 
 TEST(Task, divideParts)
 {
@@ -200,9 +239,24 @@ TEST(Task, reportDataArrived)
     TaskTester tester(task);
     task.setReporter(&tester);
 
-    EXPECT_CALL(tester, onDataArrived(10)).Times(1);
+    const uint64_t bytes = uint64_t{ 1 } << 34;
+    EXPECT_CALL(tester, onDataArrived(bytes)).Times(1);
 
-    task.reportDataArrived(10);
+    task.reportDataArrived(bytes);
+}
+
+TEST(Task, reportDataProgress)
+{
+    Task task;
+    TaskTester tester(task);
+    task.setReporter(&tester);
+
+    const uint64_t total = uint64_t{ 1 } << 34;
+    const uint64_t completed = total / 2;
+    EXPECT_CALL(tester, onDataProgress(total, completed)).Times(1);
+
+    TaskPart part(task);
+    part.reportDataProgress(total, completed);
 }
 
 TEST(Task, reportDataHandled)

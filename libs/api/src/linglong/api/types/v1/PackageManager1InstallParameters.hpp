@@ -35,6 +35,10 @@ using nlohmann::json;
 * package manager install parameters
 */
 struct PackageManager1InstallParameters {
+/**
+* download resources without installing or activating packages
+*/
+std::optional<bool> downloadOnly;
 CommonOptions options;
 PackageManager1InstallParametersPacakge package;
 /**

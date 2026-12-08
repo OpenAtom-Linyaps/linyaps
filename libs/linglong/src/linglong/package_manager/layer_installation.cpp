@@ -42,11 +42,13 @@ utils::error::Result<void> LayerInstallationAction::installFile(PackageTask &tas
         return prepared;
     }
 
+    auto stages = beginUnpack(task);
     package::LayerPackager packager;
     auto directory = packager.unpack(**file);
     if (!directory) {
         return LINGLONG_ERR(directory);
     }
+    stages.next().updateProgress(100);
     auto unpacked = directory->info();
     if (!unpacked) {
         return LINGLONG_ERR(unpacked);
@@ -58,11 +60,7 @@ utils::error::Result<void> LayerInstallationAction::installFile(PackageTask &tas
         return LINGLONG_ERR("unpacked layer metadata does not match the layer header");
     }
 
-    auto installed = installDependencies(task);
-    if (!installed) {
-        return installed;
-    }
-    return importAndPublish(task, { { std::move(*directory), {} } });
+    return installLayers(task, stages, { { std::move(*directory), {} } });
 }
 
 } // namespace linglong::service

@@ -275,6 +275,9 @@ ll-cli install stable:org.deepin.demo/0.0.0.1/x86_64
     cliInstall->add_option("--repo", installOptions.repo, _("Install from a specific repo"))
       ->type_name("REPO")
       ->check(validatorString);
+    cliInstall->add_flag("--download-only",
+                         installOptions.downloadOnly,
+                         _("Download resources without installing"));
     cliInstall->add_flag("--force", installOptions.forceOpt, _("Force install the application"));
     cliInstall->add_flag("-y",
                          installOptions.confirmOpt,
@@ -335,6 +338,9 @@ void addUpgradeCommand(CLI::App &commandParser,
     cliUpgrade->add_flag("--deps-only",
                          upgradeOptions.depsOnly,
                          _("Only upgrade dependencies of application"));
+    cliUpgrade->add_flag("--download-only",
+                         upgradeOptions.downloadOnly,
+                         _("Download upgrade resources without installing"));
     cliUpgrade->add_flag("--no-auto-prune",
                          upgradeOptions.noAutoPrune,
                          _("Do not automatically remove unused dependencies"));

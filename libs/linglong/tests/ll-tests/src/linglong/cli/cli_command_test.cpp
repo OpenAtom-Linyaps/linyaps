@@ -166,6 +166,7 @@ public:
     }
 
     QVariantMap finishedResult;
+    v1::State finalState{ v1::State::Succeed };
     bool interactionEnabled{ false };
     bool interactionReplied{ false };
     QString interactionId{ "interaction-1" };
@@ -228,7 +229,7 @@ private:
                          common::serialize::toQVariantMap(v1::TaskState{
                            .message = "done",
                            .progress = 100.0,
-                           .state = v1::State::Succeed,
+                           .state = finalState,
                          }));
         Q_EMIT TaskFinished(finishedResult);
     }
@@ -843,6 +844,40 @@ TEST_F(CliCommandTest, UpgradeMapsErrorCodes)
     useError(static_cast<int>(utils::error::ErrorCode::Unknown));
     EXPECT_CALL(*printer, printMessage("Upgrade failed"));
     EXPECT_EQ(cli->upgrade(cli::UpgradeOptions{}), -1);
+}
+
+TEST_F(CliCommandTest, PartialUpgradePrintsFailedAppsAndReturnsNonzero)
+{
+    for (const bool downloadOnly : { false, true }) {
+        SCOPED_TRACE(downloadOnly);
+        const std::string message = downloadOnly
+          ? "Failed to prepare update downloads (1/2): org.example.App"
+          : "Failed to update applications (1/2): org.example.App";
+        publishTask(common::serialize::toQVariantMap(v1::CommonResult{
+          .code = static_cast<int>(utils::error::ErrorCode::AppUpgradePartialFailed),
+          .message = message,
+        }));
+        taskOwner->finalState = v1::State::Failed;
+        EXPECT_CALL(*printer, printMessage(message));
+        EXPECT_NE(cli->upgrade(cli::UpgradeOptions{ .downloadOnly = downloadOnly }), 0);
+        testing::Mock::VerifyAndClearExpectations(printer.get());
+    }
+}
+
+TEST_F(CliCommandTest, UpgradeDownloadFailurePrintsPreparationAndModuleErrors)
+{
+    const std::string message =
+      "Failed to prepare update downloads (1/2): org.example.App\n"
+      "Failed to download main:org.example.Runtime/1.0.0/x86_64/binary: connection reset";
+    publishTask(common::serialize::toQVariantMap(v1::CommonResult{
+      .code = static_cast<int>(utils::error::ErrorCode::Failed),
+      .message = message,
+    }));
+    taskOwner->finalState = v1::State::Failed;
+    EXPECT_CALL(*printer, printErr(testing::_)).WillOnce([&](const utils::error::Error &error) {
+        EXPECT_EQ(error.message(), message);
+    });
+    EXPECT_NE(cli->upgrade(cli::UpgradeOptions{ .downloadOnly = true }), 0);
 }
 
 TEST_F(CliCommandTest, UpgradeRunsTaskAndPrintsSuccess)

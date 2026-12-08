@@ -83,6 +83,8 @@ pfl_add_library(
   src/linglong/package_manager/data_monitor.h
   src/linglong/package_manager/dependency_snapshot.cpp
   src/linglong/package_manager/dependency_snapshot.h
+  src/linglong/package_manager/download_queue.cpp
+  src/linglong/package_manager/download_queue.h
   src/linglong/package_manager/file_installation.cpp
   src/linglong/package_manager/file_installation.h
   src/linglong/package_manager/layer_installation.cpp

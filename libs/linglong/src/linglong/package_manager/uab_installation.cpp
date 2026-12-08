@@ -152,14 +152,17 @@ utils::error::Result<void> UabInstallationAction::installFile(PackageTask &task,
     uabMountPoint = path;
     uabMountPoint += ".unpack";
     uabMountPoint /= "unpack";
+    auto stages = beginUnpack(task);
     auto unpacked = uabFile->unpack(uabMountPoint);
     if (!unpacked) {
         return unpacked;
     }
-    return installDistributionModeUAB(task);
+    stages.next().updateProgress(100);
+    return installDistributionModeUAB(task, stages);
 }
 
-utils::error::Result<void> UabInstallationAction::installDistributionModeUAB(PackageTask &task)
+utils::error::Result<void>
+UabInstallationAction::installDistributionModeUAB(PackageTask &task, TaskContainer &progress)
 {
     LINGLONG_TRACE("install distribution mode uab");
     std::vector<repo::OSTreeRepo::LayerImport> sources;
@@ -212,12 +215,7 @@ utils::error::Result<void> UabInstallationAction::installDistributionModeUAB(Pac
         sources.push_back({ std::move(layerDir), overlays });
     }
 
-    // Validate every unpacked layer before installing dependencies from the header metadata.
-    auto installed = installDependencies(task);
-    if (!installed) {
-        return installed;
-    }
-    return importAndPublish(task, sources);
+    return installLayers(task, progress, sources);
 }
 
 } // namespace linglong::service

@@ -103,8 +103,20 @@ class TaskResultReceiver : public QObject
 public:
     QVariantMap result;
     bool finished{ false };
+    std::vector<double> progress;
 
 public Q_SLOTS:
+
+    void onTaskEvent(const QString &event, const QVariantMap &payload)
+    {
+        if (event != "state") {
+            return;
+        }
+        const auto value = payload.value("progress").toDouble();
+        if (value > 0 && (progress.empty() || progress.back() != value)) {
+            progress.push_back(value);
+        }
+    }
 
     void onTaskFinished(const QVariantMap &payload)
     {
@@ -1131,8 +1143,20 @@ TEST_F(PackageManagerCommandTest, InstallFromFileRunsQueuedRuntimeLayerTask)
         break;
     }
 
-    auto result = runLayerTask(layer->file);
-    ASSERT_EQ(replyCode(result), 0LL) << replyMessage(result).toStdString();
+    const auto queued = queueLayer(layer->file);
+    const auto taskPath = queued.value("taskObjectPath").toString();
+    TaskResultReceiver receiver;
+    ASSERT_TRUE(connection.connect(serviceName,
+                                   taskPath,
+                                   "org.deepin.linglong.Task1",
+                                   "TaskEvent",
+                                   &receiver,
+                                   SLOT(onTaskEvent(QString, QVariantMap))));
+    ASSERT_TRUE(startTaskAndWait(taskPath, receiver));
+    ASSERT_EQ(replyCode(receiver.result), 0LL) << replyMessage(receiver.result).toStdString();
+    EXPECT_FALSE(std::filesystem::exists(repoDir / "staging"));
+    const std::vector<double> expected{ 5, 10, 25, 65, 90, 95, 100 };
+    EXPECT_THAT(receiver.progress, testing::Pointwise(testing::DoubleNear(0.001), expected));
 
     const auto installed = repo->queryLayers(repo::LayerQuery::all().id("org.example.RuntimeTask"));
     ASSERT_EQ(installed.size(), 1);

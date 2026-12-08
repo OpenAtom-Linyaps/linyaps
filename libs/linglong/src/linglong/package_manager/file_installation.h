@@ -25,22 +25,26 @@ protected:
 
     utils::error::Result<void>
     prepareInstall(PackageTask &task, const std::vector<api::types::v1::PackageInfoV2> &modules);
-    utils::error::Result<void> installDependencies(PackageTask &task);
+    TaskContainer beginUnpack(PackageTask &task) const;
     utils::error::Result<void>
-    importAndPublish(PackageTask &task, const std::vector<repo::OSTreeRepo::LayerImport> &sources);
+    installLayers(PackageTask &task,
+                  TaskContainer &stages,
+                  const std::vector<repo::OSTreeRepo::LayerImport> &sources);
     utils::error::Result<void> postInstall(PackageTask &task);
 
     std::vector<RefToInstall> dependencies;
+    std::optional<package::Reference> targetRef;
+    std::vector<std::string> targetModules;
+    bool isApp{ false };
 
 private:
     virtual utils::error::Result<void> installFile(PackageTask &task,
                                                    const std::filesystem::path &path) = 0;
 
+    utils::error::Result<void> installDependencies(PackageTask &task, Task &progress);
+
     utils::fd::UniqueFd fd;
     std::string format;
-    std::optional<package::Reference> targetRef;
-    std::vector<std::string> targetModules;
-    bool isApp{ false };
 };
 
 } // namespace linglong::service

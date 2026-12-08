@@ -25,8 +25,10 @@
 #include <QPointer>
 #include <QVariantMap>
 
+#include <array>
 #include <atomic>
 #include <future>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -54,13 +56,14 @@ TEST(PackageTask, emitsTypedEventsAndFinishesOnce)
     PackageTaskQueue queue(nullptr);
     std::vector<std::pair<QString, QVariantMap>> events;
     std::vector<QVariantMap> results;
-    auto ret = queue.addPackageTask([](Task &task) {
+    auto ret = queue.addPackageTask([](Task &task) -> linglong::utils::error::Result<void> {
         task.updateProgress(25, "downloading");
         task.updateStateMessage("verifying");
         task.sendMessage("a standalone message");
         task.updateState(linglong::api::types::v1::State::Processing, "processing");
         task.updateState(linglong::api::types::v1::State::Succeed, "succeeded");
         task.updateState(linglong::api::types::v1::State::Succeed, "still succeeded");
+        return LINGLONG_OK;
     });
     ASSERT_TRUE(ret);
     auto &task = ret->get();
@@ -116,7 +119,7 @@ TEST(PackageTask, emitsTypedEventsAndFinishesOnce)
 
 TEST(PackageTask, acceptsOnlyTheActiveInteractionReply)
 {
-    PackageTask task({});
+    PackageTask task;
     task.setState(linglong::api::types::v1::State::Processing);
     QString requestId;
     QObject::connect(
@@ -141,7 +144,7 @@ TEST(PackageTask, acceptsOnlyTheActiveInteractionReply)
 
 TEST(PackageTask, rejectsInteractionWithoutChangingTaskState)
 {
-    PackageTask task({});
+    PackageTask task;
     task.setState(linglong::api::types::v1::State::Processing);
     QObject::connect(&task,
                      &PackageTask::RequestInteraction,
@@ -160,7 +163,7 @@ TEST(PackageTask, rejectsInteractionWithoutChangingTaskState)
 
 TEST(PackageTask, cancelReleasesPendingInteraction)
 {
-    PackageTask task({});
+    PackageTask task;
     task.setState(linglong::api::types::v1::State::Processing);
     std::promise<void> requested;
     QObject::connect(&task,
@@ -185,7 +188,7 @@ TEST(PackageTask, cancelReleasesPendingInteraction)
 
 TEST(PackageTask, callerDisconnectReleasesPendingInteraction)
 {
-    PackageTask task({});
+    PackageTask task;
     task.setState(linglong::api::types::v1::State::Processing);
     std::promise<void> requested;
     QObject::connect(&task,
@@ -210,7 +213,7 @@ TEST(PackageTask, callerDisconnectReleasesPendingInteraction)
 
 TEST(PackageTask, startIsIdempotent)
 {
-    PackageTask task({});
+    PackageTask task;
     task.setState(linglong::api::types::v1::State::Pending);
     int starts = 0;
     QObject::connect(&task, &PackageTask::startRequested, [&starts]() {
@@ -230,11 +233,12 @@ TEST(PackageTask, emitsConcreteResultSelectedByType)
     QCoreApplication app(argc, nullptr);
     PackageTaskQueue queue(nullptr);
     QVariantMap result;
-    auto ret = queue.addPackageTask([](Task &task) {
+    auto ret = queue.addPackageTask([](Task &task) -> linglong::utils::error::Result<void> {
         auto &packageTask = dynamic_cast<PackageTask &>(task);
         packageTask.setResult({ { QStringLiteral("type"), QStringLiteral("ExampleResult") },
                                 { QStringLiteral("value"), 42 } });
         task.updateState(linglong::api::types::v1::State::Succeed, "succeeded");
+        return LINGLONG_OK;
     });
     ASSERT_TRUE(ret);
     auto &task = ret->get();
@@ -257,7 +261,9 @@ TEST(PackageTask, canceledTaskIgnoresConcreteResult)
     QCoreApplication app(argc, nullptr);
     PackageTaskQueue queue(nullptr);
     QVariantMap result;
-    auto ret = queue.addPackageTask([](Task &) { });
+    auto ret = queue.addPackageTask([](Task &) -> linglong::utils::error::Result<void> {
+        return LINGLONG_OK;
+    });
     ASSERT_TRUE(ret);
     auto &task = ret->get();
     task.setState(linglong::api::types::v1::State::Pending);
@@ -277,13 +283,15 @@ TEST(PackageTask, canceledTaskIgnoresConcreteResult)
     EXPECT_FALSE(result.contains(QStringLiteral("value")));
 }
 
-TEST(PackageTask, jobWithoutTerminalStateFails)
+TEST(PackageTask, successfulJobCompletesTask)
 {
     int argc = 0;
     QCoreApplication app(argc, nullptr);
     PackageTaskQueue queue(nullptr);
     QVariantMap result;
-    auto ret = queue.addPackageTask([](Task &) { });
+    auto ret = queue.addPackageTask([](Task &) -> linglong::utils::error::Result<void> {
+        return LINGLONG_OK;
+    });
     ASSERT_TRUE(ret);
     auto &task = ret->get();
     QObject::connect(&task, &PackageTask::TaskFinished, [&result](const QVariantMap &value) {
@@ -294,10 +302,8 @@ TEST(PackageTask, jobWithoutTerminalStateFails)
         return !result.empty();
     }));
 
-    EXPECT_EQ(result.value(QStringLiteral("code")).toInt(),
-              static_cast<int>(linglong::utils::error::ErrorCode::Failed));
-    EXPECT_EQ(result.value(QStringLiteral("message")).toString(),
-              QStringLiteral("task returned without a terminal state"));
+    EXPECT_EQ(result.value(QStringLiteral("code")).toInt(), 0);
+    EXPECT_EQ(result.value(QStringLiteral("message")).toString(), QStringLiteral("Task complete"));
 }
 
 TEST(PackageTask, cancelBeforeStartFinishes)
@@ -305,7 +311,9 @@ TEST(PackageTask, cancelBeforeStartFinishes)
     int argc = 0;
     QCoreApplication app(argc, nullptr);
     PackageTaskQueue queue(nullptr);
-    auto ret = queue.addPackageTask([](Task &) { });
+    auto ret = queue.addPackageTask([](Task &) -> linglong::utils::error::Result<void> {
+        return LINGLONG_OK;
+    });
     ASSERT_TRUE(ret);
     auto &task = ret->get();
     task.setState(linglong::api::types::v1::State::Pending);
@@ -336,10 +344,11 @@ TEST(PackageTask, cancelWhileRunningFinishesAfterJobReturns)
     std::promise<void> release;
     auto releaseFuture = release.get_future();
     std::atomic_bool jobReturned{ false };
-    auto ret = queue.addPackageTask([&](Task &) {
+    auto ret = queue.addPackageTask([&](Task &) -> linglong::utils::error::Result<void> {
         started.set_value();
         releaseFuture.wait();
         jobReturned = true;
+        return LINGLONG_OK;
     });
     ASSERT_TRUE(ret);
     auto &task = ret->get();
@@ -370,7 +379,9 @@ TEST(TaskQueue, defersDiscardUntilCancelReturns)
     QCoreApplication app(argc, nullptr);
 
     PackageTaskQueue queue(nullptr);
-    auto ret = queue.addPackageTask([](Task &) { });
+    auto ret = queue.addPackageTask([](Task &) -> linglong::utils::error::Result<void> {
+        return LINGLONG_OK;
+    });
     ASSERT_TRUE(ret);
 
     auto &task = ret->get();
@@ -399,10 +410,11 @@ TEST(TaskQueue, addTask)
     auto jobBlockedFuture = jobBlocked.get_future();
     std::promise<void> release;
     auto releaseFuture = release.get_future();
-    auto ret = queue.addTask([&](Task &task) {
+    auto ret = queue.addTask([&](Task &task) -> linglong::utils::error::Result<void> {
         task.updateState(linglong::api::types::v1::State::Succeed, "succeeded");
         jobBlocked.set_value();
         releaseFuture.wait();
+        return LINGLONG_OK;
     });
     ASSERT_TRUE(ret);
     const auto taskID = ret->get().taskID();
@@ -430,20 +442,23 @@ TEST(TaskQueue, joinTask)
     int called = 0;
     {
         PackageTaskQueue queue(nullptr);
-        auto ret = queue.addTask([&app, &called](Task &task) {
-            called++;
-            // quit application, so next task will not be run
-            app.quit();
+        auto ret =
+          queue.addTask([&app, &called](Task &task) -> linglong::utils::error::Result<void> {
+              called++;
+              // quit application, so next task will not be run
+              app.quit();
 
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+              std::this_thread::sleep_for(std::chrono::seconds(1));
 
-            task.updateState(linglong::api::types::v1::State::Succeed, "succeeded");
-        });
+              task.updateState(linglong::api::types::v1::State::Succeed, "succeeded");
+              return LINGLONG_OK;
+          });
         EXPECT_TRUE(ret);
 
-        ret = queue.addTask([&called](Task &task) {
+        ret = queue.addTask([&called](Task &task) -> linglong::utils::error::Result<void> {
             called++;
             task.updateState(linglong::api::types::v1::State::Succeed, "succeeded");
+            return LINGLONG_OK;
         });
         EXPECT_TRUE(ret);
         app.exec();
@@ -612,6 +627,761 @@ TEST(PackageManagerQueue, ConfigurationWaitsForRepositoryTaskAndSearchUsesCopied
     EXPECT_NE(setConfig.reply().type(), QDBusMessage::ErrorMessage)
       << setConfig.reply().errorMessage().toStdString();
     EXPECT_EQ(manager.getConfiguration(), linglong::common::serialize::toQVariantMap(changed));
+}
+
+TEST(TaskQueue, ConfigurableConcurrencyRunsIndependentJobsWithoutChangingDefaultQueue)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue queue(nullptr, 2);
+    std::atomic<int> started{ 0 };
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(queue.addTask([&](Task &task) -> linglong::utils::error::Result<void> {
+            ++started;
+            gate.wait_for(std::chrono::seconds(3));
+            task.updateState(linglong::api::types::v1::State::Succeed, "done");
+            return LINGLONG_OK;
+        }));
+    }
+    EXPECT_TRUE(processEventsUntil([&] {
+        return started == 2;
+    }));
+    release.set_value();
+    queue.wait();
+    QCoreApplication::processEvents();
+}
+
+TEST(TaskQueue, StoppingQueueFinishesQueuedTasksWithoutRunningJobs)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue queue(nullptr);
+    std::atomic<int> executed{ 0 };
+    int finished = 0;
+    QVariantMap result;
+    auto created = queue.addPackageTask([&](Task &) -> linglong::utils::error::Result<void> {
+        ++executed;
+        return LINGLONG_OK;
+    });
+    ASSERT_TRUE(created);
+    const auto id = created->get().taskID();
+    QObject::connect(&created->get(), &PackageTask::TaskFinished, [&](const QVariantMap &value) {
+        ++finished;
+        result = value;
+    });
+
+    queue.cancelAll();
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return finished == 1;
+    }));
+    EXPECT_EQ(executed, 0);
+    EXPECT_EQ(result.value("code").toInt(),
+              static_cast<int>(linglong::utils::error::ErrorCode::Canceled));
+    EXPECT_FALSE(queue.getTask(id));
+    QCoreApplication::processEvents();
+    EXPECT_EQ(finished, 1);
+}
+
+TEST(TaskQueue, StoppedQueueRejectsNewTasks)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue queue(nullptr);
+    queue.cancelAll();
+    std::atomic<int> executed{ 0 };
+    auto run = [&](Task &) -> linglong::utils::error::Result<void> {
+        ++executed;
+        return LINGLONG_OK;
+    };
+
+    auto plain = queue.addTask(run);
+    ASSERT_FALSE(plain);
+    EXPECT_EQ(plain.error().code(), static_cast<int>(linglong::utils::error::ErrorCode::Canceled));
+    EXPECT_THAT(plain.error().message(), ::testing::HasSubstr("task queue is stopping"));
+
+    auto package = queue.addPackageTask(run);
+    ASSERT_FALSE(package);
+    EXPECT_EQ(package.error().code(),
+              static_cast<int>(linglong::utils::error::ErrorCode::Canceled));
+    EXPECT_THAT(package.error().message(), ::testing::HasSubstr("task queue is stopping"));
+    QCoreApplication::processEvents();
+    EXPECT_EQ(executed, 0);
+}
+
+TEST(TaskQueue, StoppingQueueFinishesRunningTaskAfterItsJobReturns)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue queue(nullptr);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic_bool started{ false };
+    std::atomic_bool returned{ false };
+    std::atomic<int> following{ 0 };
+    int finished = 0;
+    QVariantMap result;
+    auto cleanup = linglong::utils::finally::finally([&] {
+        if (gate.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            release.set_value();
+        }
+        queue.wait();
+    });
+    auto created = queue.addPackageTask([&](Task &task) -> linglong::utils::error::Result<void> {
+        task.enqueueJob(queue, [&](Task &) -> linglong::utils::error::Result<void> {
+            ++following;
+            return LINGLONG_OK;
+        });
+        started = true;
+        gate.wait_for(std::chrono::seconds(3));
+        returned = true;
+        return LINGLONG_OK;
+    });
+    ASSERT_TRUE(created);
+    const auto id = created->get().taskID();
+    QObject::connect(&created->get(), &PackageTask::TaskFinished, [&](const QVariantMap &value) {
+        EXPECT_TRUE(returned);
+        ++finished;
+        result = value;
+    });
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return started.load();
+    }));
+    queue.cancelAll();
+    QCoreApplication::processEvents();
+    EXPECT_EQ(finished, 0);
+
+    release.set_value();
+    ASSERT_TRUE(processEventsUntil([&] {
+        return finished == 1;
+    }));
+    EXPECT_EQ(following, 0);
+    EXPECT_EQ(result.value("code").toInt(),
+              static_cast<int>(linglong::utils::error::ErrorCode::Canceled));
+    EXPECT_FALSE(queue.getTask(id));
+    QCoreApplication::processEvents();
+    EXPECT_EQ(finished, 1);
+}
+
+TEST(Task, AdvancePreparesNextJobAndReturnsItsQueue)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue target(nullptr);
+    Task task;
+    int firstRuns = 0;
+    int secondRuns = 0;
+    task.setJob([&](Task &task) -> linglong::utils::error::Result<void> {
+        ++firstRuns;
+        task.updateState(linglong::api::types::v1::State::Processing, "first job");
+        task.enqueueJob(target, [&](Task &task) -> linglong::utils::error::Result<void> {
+            ++secondRuns;
+            task.updateState(linglong::api::types::v1::State::Processing, "second job");
+            return LINGLONG_OK;
+        });
+        return LINGLONG_OK;
+    });
+
+    task.runJob();
+    auto next = task.advance();
+    ASSERT_TRUE(next);
+    const auto handle = next->lock();
+    ASSERT_TRUE(handle);
+    EXPECT_EQ(*handle, &target);
+    EXPECT_EQ(task.state(), linglong::api::types::v1::State::Queued);
+    EXPECT_FALSE(task.isTaskDone());
+    EXPECT_EQ(secondRuns, 0);
+
+    task.runJob();
+    EXPECT_EQ(firstRuns, 1);
+    EXPECT_EQ(secondRuns, 1);
+    EXPECT_FALSE(task.advance());
+    EXPECT_EQ(task.state(), linglong::api::types::v1::State::Succeed);
+}
+
+TEST(Task, AdvancePreservesCancellationDuringJobReplacement)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue target(nullptr);
+    PackageTask task;
+
+    // Replacing the first job releases its last capture, after advance's initial state check.
+    auto cancelOnRelease = std::shared_ptr<void>(nullptr, [&](void *) {
+        std::thread cancel(&PackageTask::Cancel, &task);
+        cancel.join();
+    });
+    task.setJob([&target, guard = std::move(cancelOnRelease)](
+                  Task &task) -> linglong::utils::error::Result<void> {
+        task.updateState(linglong::api::types::v1::State::Processing, "planning");
+        task.enqueueJob(target, [](Task &) -> linglong::utils::error::Result<void> {
+            ADD_FAILURE() << "canceled task ran the next job";
+            return LINGLONG_OK;
+        });
+        return LINGLONG_OK;
+    });
+
+    task.runJob();
+    ASSERT_FALSE(task.isTaskDone());
+    EXPECT_FALSE(task.advance());
+    EXPECT_EQ(task.state(), linglong::api::types::v1::State::Canceled);
+    EXPECT_TRUE(g_cancellable_is_cancelled(task.cancellable()));
+}
+
+TEST(TaskQueue, SameQueueContinuationYieldsToWaitingTasks)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue queue(nullptr);
+    std::vector<std::string> order;
+    auto cleanup = linglong::utils::finally::finally([&] {
+        queue.wait();
+    });
+    auto first = queue.addTask([&](Task &task) -> linglong::utils::error::Result<void> {
+        order.push_back("first:1");
+        task.enqueueJob(queue, [&](Task &) -> linglong::utils::error::Result<void> {
+            order.push_back("first:2");
+            return LINGLONG_OK;
+        });
+        return LINGLONG_OK;
+    });
+    ASSERT_TRUE(first);
+    const auto firstID = first->get().taskID();
+    auto waiting = queue.addTask([&](Task &) -> linglong::utils::error::Result<void> {
+        order.push_back("waiting");
+        return LINGLONG_OK;
+    });
+    ASSERT_TRUE(waiting);
+    const auto waitingID = waiting->get().taskID();
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return !queue.getTask(firstID) && !queue.getTask(waitingID);
+    }));
+    EXPECT_THAT(order, ::testing::ElementsAre("first:1", "waiting", "first:2"));
+}
+
+TEST(TaskQueue, HandoffKeepsOneTaskAndReleasesTheRepositoryQueue)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue repository(nullptr);
+    PackageTaskQueue downloading(nullptr);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic_bool planReturned{ false };
+    std::atomic_bool downloadStarted{ false };
+    std::atomic_bool repositoryAvailable{ false };
+    Task *identity = nullptr;
+    std::string path;
+    int finished = 0;
+    QVariantMap result;
+
+    auto cleanup = linglong::utils::finally::finally([&] {
+        if (gate.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            release.set_value();
+        }
+        repository.wait();
+        downloading.wait();
+    });
+    auto created =
+      repository.addPackageTask([&](Task &task) -> linglong::utils::error::Result<void> {
+          task.updateState(linglong::api::types::v1::State::Processing, "planning");
+          task.enqueueJob(downloading, [&](Task &task) -> linglong::utils::error::Result<void> {
+              EXPECT_TRUE(planReturned);
+              EXPECT_EQ(&task, identity);
+              EXPECT_EQ(dynamic_cast<PackageTask &>(task).taskObjectPath(), path);
+              downloadStarted = true;
+              gate.wait_for(std::chrono::seconds(3));
+              task.updateState(linglong::api::types::v1::State::Succeed, "downloaded");
+              return LINGLONG_OK;
+          });
+          planReturned = true;
+          return LINGLONG_OK;
+      });
+    ASSERT_TRUE(created);
+    auto &task = created->get();
+    identity = &task;
+    path = task.taskObjectPath();
+    QPointer<PackageTask> alive(&task);
+    QObject::connect(&task, &PackageTask::TaskFinished, [&](const QVariantMap &value) {
+        ++finished;
+        result = value;
+    });
+    ASSERT_TRUE(repository.addTask([&](Task &task) -> linglong::utils::error::Result<void> {
+        repositoryAvailable = true;
+        task.updateState(linglong::api::types::v1::State::Succeed, "repository available");
+        return LINGLONG_OK;
+    }));
+
+    EXPECT_TRUE(processEventsUntil([&] {
+        return downloadStarted && repositoryAvailable;
+    }));
+    EXPECT_TRUE(alive);
+    EXPECT_EQ(finished, 0);
+    release.set_value();
+    ASSERT_TRUE(processEventsUntil([&] {
+        return finished == 1;
+    }));
+    EXPECT_EQ(result.value("code").toInt(), 0);
+    EXPECT_FALSE(alive);
+}
+
+TEST(TaskQueue, PlainTaskCanContinueOnAnotherQueueAndReturnToItsOriginalQueue)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue source(nullptr);
+    PackageTaskQueue target(nullptr);
+    Task *identity = nullptr;
+    std::atomic<int> stage{ 0 };
+    auto cleanup = linglong::utils::finally::finally([&] {
+        source.wait();
+        target.wait();
+    });
+    auto created = source.addTask([&](Task &task) -> linglong::utils::error::Result<void> {
+        EXPECT_EQ(&task, identity);
+        stage = 1;
+        task.enqueueJob(target, [&](Task &task) -> linglong::utils::error::Result<void> {
+            EXPECT_EQ(&task, identity);
+            EXPECT_EQ(stage.load(), 1);
+            stage = 2;
+            task.enqueueJob(source, [&](Task &task) -> linglong::utils::error::Result<void> {
+                EXPECT_EQ(&task, identity);
+                EXPECT_EQ(stage.load(), 2);
+                stage = 3;
+                task.updateState(linglong::api::types::v1::State::Succeed, "completed");
+                return LINGLONG_OK;
+            });
+            return LINGLONG_OK;
+        });
+        return LINGLONG_OK;
+    });
+    ASSERT_TRUE(created);
+    identity = &created->get();
+    const auto id = identity->taskID();
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return stage == 3 && !source.getTask(id) && !target.getTask(id);
+    }));
+}
+
+TEST(TaskQueue, StoppingNextQueueCancelsTheTaskWithoutRunningItsFollowingJob)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue source(nullptr);
+    PackageTaskQueue target(nullptr);
+    target.cancelAll();
+    std::atomic<int> executed{ 0 };
+    int finished = 0;
+    QVariantMap result;
+    auto cleanup = linglong::utils::finally::finally([&] {
+        source.wait();
+        target.wait();
+    });
+    auto created = source.addPackageTask([&](Task &task) -> linglong::utils::error::Result<void> {
+        task.enqueueJob(target, [&](Task &) -> linglong::utils::error::Result<void> {
+            ++executed;
+            return LINGLONG_OK;
+        });
+        return LINGLONG_OK;
+    });
+    ASSERT_TRUE(created);
+    const auto id = created->get().taskID();
+    QObject::connect(&created->get(), &PackageTask::TaskFinished, [&](const QVariantMap &value) {
+        ++finished;
+        result = value;
+    });
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return !result.empty();
+    }));
+    EXPECT_EQ(finished, 1);
+    EXPECT_EQ(executed, 0);
+    EXPECT_EQ(result.value("code").toInt(),
+              static_cast<int>(linglong::utils::error::ErrorCode::Canceled));
+    EXPECT_THAT(result.value("message").toString().toStdString(),
+                ::testing::HasSubstr("task queue is stopping"));
+    EXPECT_FALSE(source.getTask(id));
+    EXPECT_FALSE(target.getTask(id));
+}
+
+TEST(TaskQueue, ConcurrentJobsKeepTheirTasksAndFollowingStepsSeparate)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic<int> started{ 0 };
+    std::atomic<int> downloaded{ 0 };
+    std::array<Task *, 2> identities{};
+    int finished = 0;
+    PackageTaskQueue source(nullptr, 2);
+    PackageTaskQueue target(nullptr, 2);
+    auto cleanup = linglong::utils::finally::finally([&] {
+        if (gate.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            release.set_value();
+        }
+        source.wait();
+        target.wait();
+    });
+
+    for (size_t index = 0; index < identities.size(); ++index) {
+        auto created = source.addPackageTask([&, index](
+                                               Task &task) -> linglong::utils::error::Result<void> {
+            task.updateProgress(10 * (index + 1));
+            ++started;
+            gate.wait_for(std::chrono::seconds(3));
+            task.enqueueJob(target, [&, index](Task &task) -> linglong::utils::error::Result<void> {
+                EXPECT_EQ(&task, identities[index]);
+                EXPECT_DOUBLE_EQ(task.percentage(), 10 * (index + 1));
+                ++downloaded;
+                task.updateState(linglong::api::types::v1::State::Succeed, "completed");
+                return LINGLONG_OK;
+            });
+            return LINGLONG_OK;
+        });
+        ASSERT_TRUE(created);
+        identities[index] = &created->get();
+        QObject::connect(&created->get(),
+                         &PackageTask::TaskFinished,
+                         [&](const QVariantMap &result) {
+                             EXPECT_EQ(result.value("code").toInt(), 0);
+                             ++finished;
+                         });
+    }
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return started == 2;
+    }));
+    release.set_value();
+    ASSERT_TRUE(processEventsUntil([&] {
+        return finished == 2;
+    }));
+    EXPECT_EQ(downloaded, 2);
+}
+
+TEST(TaskQueue, CancelDuringPlanningDiscardsTheFollowingJob)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue repository(nullptr);
+    PackageTaskQueue downloading(nullptr);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic_bool planned{ false };
+    std::atomic<int> downloaded{ 0 };
+    int finished = 0;
+    QVariantMap result;
+    auto cleanup = linglong::utils::finally::finally([&] {
+        if (gate.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            release.set_value();
+        }
+        repository.wait();
+        downloading.wait();
+    });
+    auto created =
+      repository.addPackageTask([&](Task &task) -> linglong::utils::error::Result<void> {
+          task.enqueueJob(downloading, [&](Task &) -> linglong::utils::error::Result<void> {
+              ++downloaded;
+              return LINGLONG_OK;
+          });
+          planned = true;
+          gate.wait_for(std::chrono::seconds(3));
+          return LINGLONG_OK;
+      });
+    ASSERT_TRUE(created);
+    auto &task = created->get();
+    QObject::connect(&task, &PackageTask::TaskFinished, [&](const QVariantMap &value) {
+        ++finished;
+        result = value;
+    });
+
+    EXPECT_TRUE(processEventsUntil([&] {
+        return planned.load();
+    }));
+    task.Cancel();
+    EXPECT_EQ(finished, 0);
+    release.set_value();
+    ASSERT_TRUE(processEventsUntil([&] {
+        return finished == 1;
+    }));
+    EXPECT_EQ(downloaded, 0);
+    EXPECT_EQ(result.value("code").toInt(),
+              static_cast<int>(linglong::utils::error::ErrorCode::Canceled));
+}
+
+TEST(TaskQueue, CancelAfterHandoffFinishesWithoutRunningTheQueuedJob)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue repository(nullptr);
+    PackageTaskQueue downloading(nullptr);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic_bool blocked{ false };
+    std::atomic<int> downloaded{ 0 };
+    int finished = 0;
+    auto cleanup = linglong::utils::finally::finally([&] {
+        if (gate.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            release.set_value();
+        }
+        repository.wait();
+        downloading.wait();
+    });
+    auto blocker = downloading.addTask([&](Task &task) -> linglong::utils::error::Result<void> {
+        blocked = true;
+        gate.wait_for(std::chrono::seconds(3));
+        task.updateState(linglong::api::types::v1::State::Succeed, "released");
+        return LINGLONG_OK;
+    });
+    ASSERT_TRUE(blocker);
+    const auto blockerId = blocker->get().taskID();
+    ASSERT_TRUE(processEventsUntil([&] {
+        return blocked.load();
+    }));
+
+    auto created =
+      repository.addPackageTask([&](Task &task) -> linglong::utils::error::Result<void> {
+          task.enqueueJob(downloading, [&](Task &) -> linglong::utils::error::Result<void> {
+              ++downloaded;
+              return LINGLONG_OK;
+          });
+          return LINGLONG_OK;
+      });
+    ASSERT_TRUE(created);
+    auto &task = created->get();
+    const auto id = task.taskID();
+    QObject::connect(&task, &PackageTask::TaskFinished, [&](const QVariantMap &) {
+        ++finished;
+    });
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return downloading.getTask(id).has_value();
+    }));
+    EXPECT_FALSE(repository.getTask(id));
+    task.Cancel();
+    ASSERT_TRUE(processEventsUntil([&] {
+        return finished == 1;
+    }));
+    EXPECT_EQ(downloaded, 0);
+    release.set_value();
+    ASSERT_TRUE(processEventsUntil([&] {
+        return !downloading.getTask(blockerId);
+    }));
+    EXPECT_EQ(finished, 1);
+}
+
+TEST(TaskQueue, FollowingJobsRunInRegistrationOrderAcrossQueues)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue source(nullptr);
+    PackageTaskQueue target(nullptr);
+    std::vector<char> order;
+    Task *identity = nullptr;
+    std::string path;
+    int finished = 0;
+    QVariantMap result;
+    auto cleanup = linglong::utils::finally::finally([&] {
+        source.wait();
+        target.wait();
+    });
+    auto record = [&](Task &task, char step) {
+        EXPECT_EQ(&task, identity);
+        EXPECT_EQ(dynamic_cast<PackageTask &>(task).taskObjectPath(), path);
+        EXPECT_FALSE(task.isTaskDone());
+        order.push_back(step);
+    };
+    auto created = source.addPackageTask([&](Task &task) -> linglong::utils::error::Result<void> {
+        record(task, 'A');
+        task.enqueueJob(target, [&](Task &task) -> linglong::utils::error::Result<void> {
+            record(task, 'B');
+            task.enqueueJob(source, [&](Task &task) -> linglong::utils::error::Result<void> {
+                record(task, 'D');
+                task.updateStateMessage("all steps complete");
+                return LINGLONG_OK;
+            });
+            return LINGLONG_OK;
+        });
+        task.enqueueJob(source, [&](Task &task) -> linglong::utils::error::Result<void> {
+            record(task, 'C');
+            return LINGLONG_OK;
+        });
+        return LINGLONG_OK;
+    });
+    ASSERT_TRUE(created);
+    identity = &created->get();
+    path = created->get().taskObjectPath();
+    QPointer<PackageTask> alive(&created->get());
+    QObject::connect(&created->get(), &PackageTask::TaskFinished, [&](const QVariantMap &value) {
+        ++finished;
+        result = value;
+    });
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return finished == 1;
+    }));
+    EXPECT_EQ(order, (std::vector<char>{ 'A', 'B', 'C', 'D' }));
+    EXPECT_EQ(result.value("code").toInt(), 0);
+    EXPECT_EQ(result.value("message").toString(), QStringLiteral("all steps complete"));
+    EXPECT_FALSE(alive);
+    QCoreApplication::processEvents();
+    EXPECT_EQ(finished, 1);
+}
+
+TEST(TaskQueue, FailedJobDiscardsAllRemainingJobs)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue source(nullptr);
+    PackageTaskQueue target(nullptr);
+    std::atomic<int> executed{ 0 };
+    QVariantMap result;
+    auto created = source.addPackageTask([&](Task &task) -> linglong::utils::error::Result<void> {
+        task.enqueueJob(target, [&](Task &task) -> linglong::utils::error::Result<void> {
+            LINGLONG_TRACE("fail an intermediate step");
+            task.enqueueJob(source, [&](Task &) -> linglong::utils::error::Result<void> {
+                ++executed;
+                return LINGLONG_OK;
+            });
+            return LINGLONG_ERR("intermediate step failed");
+        });
+        task.enqueueJob(source, [&](Task &) -> linglong::utils::error::Result<void> {
+            ++executed;
+            return LINGLONG_OK;
+        });
+        return LINGLONG_OK;
+    });
+    ASSERT_TRUE(created);
+    QObject::connect(&created->get(), &PackageTask::TaskFinished, [&](const QVariantMap &value) {
+        result = value;
+    });
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return !result.empty();
+    }));
+    EXPECT_NE(result.value("code").toInt(), 0);
+    EXPECT_EQ(executed, 0);
+    EXPECT_THAT(result.value("message").toString().toStdString(),
+                ::testing::HasSubstr("intermediate step failed"));
+}
+
+TEST(TaskQueue, CanceledJobDiscardsAllRemainingJobs)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue source(nullptr);
+    PackageTaskQueue target(nullptr);
+    std::atomic<int> executed{ 0 };
+    QVariantMap result;
+    auto created = source.addPackageTask([&](Task &task) -> linglong::utils::error::Result<void> {
+        auto following = [&](Task &) -> linglong::utils::error::Result<void> {
+            ++executed;
+            return LINGLONG_OK;
+        };
+        task.enqueueJob(target, following);
+        task.enqueueJob(source, following);
+        task.updateState(linglong::api::types::v1::State::Canceled, "canceled during planning");
+        return LINGLONG_OK;
+    });
+    ASSERT_TRUE(created);
+    QObject::connect(&created->get(), &PackageTask::TaskFinished, [&](const QVariantMap &value) {
+        result = value;
+    });
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return !result.empty();
+    }));
+    EXPECT_EQ(result.value("code").toInt(),
+              static_cast<int>(linglong::utils::error::ErrorCode::Canceled));
+    EXPECT_EQ(executed, 0);
+}
+
+TEST(TaskQueue, PlanningFailureDiscardsTheFollowingJob)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue repository(nullptr);
+    PackageTaskQueue downloading(nullptr);
+    std::atomic<int> downloaded{ 0 };
+    QVariantMap result;
+    auto cleanup = linglong::utils::finally::finally([&] {
+        repository.wait();
+        downloading.wait();
+    });
+    auto created =
+      repository.addPackageTask([&](Task &task) -> linglong::utils::error::Result<void> {
+          LINGLONG_TRACE("fail planning before handing off");
+          task.enqueueJob(downloading, [&](Task &) -> linglong::utils::error::Result<void> {
+              ++downloaded;
+              return LINGLONG_OK;
+          });
+          task.reportError(LINGLONG_ERRV("planning failed"));
+          return LINGLONG_OK;
+      });
+    ASSERT_TRUE(created);
+    QObject::connect(&created->get(), &PackageTask::TaskFinished, [&](const QVariantMap &value) {
+        result = value;
+    });
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return !result.empty();
+    }));
+    EXPECT_NE(result.value("code").toInt(), 0);
+    EXPECT_EQ(downloaded, 0);
+    EXPECT_THAT(result.value("message").toString().toStdString(),
+                ::testing::HasSubstr("planning failed"));
+}
+
+TEST(TaskQueue, DestroyedNextQueueFailsTheTaskWithoutAccessingIt)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    PackageTaskQueue repository(nullptr);
+    auto downloading = std::make_unique<PackageTaskQueue>(nullptr);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic_bool planned{ false };
+    QVariantMap result;
+    auto cleanup = linglong::utils::finally::finally([&] {
+        if (gate.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            release.set_value();
+        }
+        repository.wait();
+        if (downloading) {
+            downloading->wait();
+        }
+    });
+    auto created =
+      repository.addPackageTask([&](Task &task) -> linglong::utils::error::Result<void> {
+          task.enqueueJob(*downloading, [](Task &) -> linglong::utils::error::Result<void> {
+              ADD_FAILURE() << "queue was destroyed";
+              return LINGLONG_OK;
+          });
+          planned = true;
+          gate.wait_for(std::chrono::seconds(3));
+          return LINGLONG_OK;
+      });
+    ASSERT_TRUE(created);
+    QObject::connect(&created->get(), &PackageTask::TaskFinished, [&](const QVariantMap &value) {
+        result = value;
+    });
+
+    ASSERT_TRUE(processEventsUntil([&] {
+        return planned.load();
+    }));
+    downloading.reset();
+    release.set_value();
+    ASSERT_TRUE(processEventsUntil([&] {
+        return !result.empty();
+    }));
+    EXPECT_NE(result.value("code").toInt(), 0);
+    EXPECT_THAT(result.value("message").toString().toStdString(),
+                ::testing::HasSubstr("next job queue no longer exists"));
 }
 
 } // namespace

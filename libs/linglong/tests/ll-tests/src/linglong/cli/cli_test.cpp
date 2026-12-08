@@ -464,6 +464,22 @@ TEST_F(CliTest, installRejectsUnsupportedLocalFileBeforeContactingPackageManager
     EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = packagePath.string() }), -1);
 }
 
+TEST_F(CliTest, installRejectsDownloadOnlyForLocalPackagesBeforeContactingPackageManager)
+{
+    EXPECT_CALL(*cli, getPkgMan()).Times(0);
+    for (const auto *name : { "app.uab", "app.layer" }) {
+        SCOPED_TRACE(name);
+        const auto file = tempDir->path() / name;
+        ASSERT_TRUE(std::ofstream(file) << "package placeholder");
+        EXPECT_CALL(*printer, printErr(_)).WillOnce(Invoke([&](const utils::error::Error &error) {
+            EXPECT_THAT(error.message(), HasSubstr("--download-only"));
+            EXPECT_THAT(error.message(), HasSubstr(file.string()));
+        }));
+        EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = file.string(), .downloadOnly = true }),
+                  -1);
+    }
+}
+
 TEST_F(CliTest, installRejectsForeignArchitectureBeforeContactingPackageManager)
 {
     const auto host = package::Architecture::currentCPUArchitecture().toString();
@@ -515,14 +531,16 @@ TEST_F(CliTest, installKeepsRemoteVersionReference)
 TEST_F(CliTest, installKeepsRemoteReferencesEndingWithPackageFileSuffix)
 {
     EXPECT_CALL(*cli, getPkgMan())
-      .Times(2)
+      .Times(3)
       .WillRepeatedly(Invoke([]() -> utils::error::Result<api::dbus::v1::PackageManager *> {
           return makePackageManagerError("package manager unavailable");
       }));
-    EXPECT_CALL(*printer, printErr(_)).Times(2);
+    EXPECT_CALL(*printer, printErr(_)).Times(3);
 
     EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = "org.example.layer" }), -1);
     EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = "org.example.uab/1.0.0" }), -1);
+    EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = "org.example.uab", .downloadOnly = true }),
+              -1);
 }
 
 TEST_F(CliTest, installRecognizesExistingLayerFile)

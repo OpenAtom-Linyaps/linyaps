@@ -56,7 +56,9 @@ pfl_add_executable(
   src/linglong/package_manager/action_test.cpp
   src/linglong/package_manager/data_monitor_test.cpp
   src/linglong/package_manager/dependency_snapshot_test.cpp
+  src/linglong/package_manager/download_session_test.cpp
   src/linglong/package_manager/task_test.cpp
+  src/linglong/package_manager/download_queue_test.cpp
   src/linglong/package_manager/task_queue_test.cpp
   src/linglong/package_manager/package_update_test.cpp
   src/linglong/package_manager/ref_installation_test.cpp

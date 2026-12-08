@@ -113,6 +113,7 @@ struct InstallOptions
     bool forceOpt{ false };
     bool confirmOpt{ false };
     bool noAutoPrune{ false };
+    bool downloadOnly{ false };
 };
 
 struct UpgradeOptions
@@ -120,6 +121,7 @@ struct UpgradeOptions
     std::string appid; // 可选，为空时升级所有应用
     bool depsOnly{ false };
     bool noAutoPrune{ false };
+    bool downloadOnly{ false };
 };
 
 struct SearchOptions

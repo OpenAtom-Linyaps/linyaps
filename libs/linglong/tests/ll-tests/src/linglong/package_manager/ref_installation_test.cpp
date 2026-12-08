@@ -16,14 +16,18 @@
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/repo/remote_packages.h"
 #include "linglong/runtime/container_builder.h"
+#include "linglong/utils/finally/finally.h"
 #include "ocppi/cli/crun/Crun.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <QCoreApplication>
 #include <QMetaMethod>
 
+#include <chrono>
 #include <initializer_list>
 #include <set>
+#include <thread>
 
 namespace {
 
@@ -223,17 +227,18 @@ class DownloadTrackingTask : public service::PackageTask
 {
 public:
     DownloadTrackingTask()
-        : PackageTask({})
+        : PackageTask()
     {
     }
 
     bool monitorsDownloads() const
     {
-        return isSignalConnected(QMetaMethod::fromSignal(&service::PackageTask::DataArrived));
+        return isSignalConnected(
+          QMetaMethod::fromSignal(&service::PackageTask::DataProgressChanged));
     }
 };
 
-TEST_F(RefInstallationTest, DisconnectsDownloadMonitorWhenPreparationFails)
+TEST_F(RefInstallationTest, DoesNotAttachDownloadMonitorWhenPreparationFails)
 {
     LINGLONG_TRACE("release download monitor on preparation failure");
     auto fuzzy = package::FuzzyReference::parse("main:id/1.0.0/x86_64").value();
@@ -244,7 +249,7 @@ TEST_F(RefInstallationTest, DisconnectsDownloadMonitorWhenPreparationFails)
     EXPECT_CALL(*repo, resolveLocal(mainChannel, LocalResolvePolicy::Requirement))
       .WillOnce([&](const auto &, LocalResolvePolicy) -> utils::error::Result<package::Reference> {
           LINGLONG_TRACE("check monitor during preparation");
-          EXPECT_TRUE(task.monitorsDownloads());
+          EXPECT_FALSE(task.monitorsDownloads());
           return LINGLONG_ERR("not installed");
       });
     EXPECT_CALL(*repo, matchRemoteByPriority(mainChannel, _))
@@ -280,8 +285,9 @@ TEST(PackageManagerPublicationTest, InstallRefPublishesThePreparedView)
       .WillOnce(Return(LINGLONG_ERR("publication failed")));
     EXPECT_CALL(manager, uninstallRef(_)).Times(0);
 
-    service::PackageTask task({});
-    auto switched = manager.installRef(task, newRef, { "binary" }, {});
+    service::PackageTask task;
+    auto downloads = manager.createDownloadSession(task, {});
+    auto switched = manager.installRef(task, newRef, { "binary" }, downloads);
     ASSERT_FALSE(switched);
     EXPECT_THAT(switched.error().message(), testing::HasSubstr("publication failed"));
 }
@@ -299,8 +305,9 @@ TEST(PackageManagerPublicationTest, InstallRefDoesNotPublishWhenPreparationFails
     EXPECT_CALL(manager, publishRef(_, _)).Times(0);
     EXPECT_CALL(manager, uninstallRef(_)).Times(0);
 
-    service::PackageTask task({});
-    auto installed = manager.installRef(task, ref, { "binary" }, {});
+    service::PackageTask task;
+    auto downloads = manager.createDownloadSession(task, {});
+    auto installed = manager.installRef(task, ref, { "binary" }, downloads);
     ASSERT_FALSE(installed);
     EXPECT_THAT(installed.error().message(), testing::HasSubstr("preparation failed"));
 }
@@ -312,7 +319,7 @@ TEST(PackageManagerPublicationTest, InstallRefDoesNotPublishAfterCancellationDur
     auto *repository = owner.get();
     MockPackageManager manager(std::move(owner), nullptr, nullptr);
     const auto ref = package::Reference::parse("main:app/1.0.0/x86_64").value();
-    service::PackageTask task({});
+    service::PackageTask task;
     task.setState(api::types::v1::State::Processing);
 
     EXPECT_CALL(*repository, prepareModules(_, ref, testing::ElementsAre("binary"), _, _, _))
@@ -328,7 +335,8 @@ TEST(PackageManagerPublicationTest, InstallRefDoesNotPublishAfterCancellationDur
       });
     EXPECT_CALL(manager, publishRef(_, _)).Times(0);
 
-    const auto installed = manager.installRef(task, ref, { "binary" }, {});
+    auto downloads = manager.createDownloadSession(task, {});
+    const auto installed = manager.installRef(task, ref, { "binary" }, downloads);
     ASSERT_FALSE(installed);
     EXPECT_EQ(installed.error().code(), static_cast<int>(utils::error::ErrorCode::Canceled));
 }
@@ -446,7 +454,7 @@ TEST_F(RefInstallationTest, InstallApp)
     EXPECT_CALL(*pm, executePostInstallHooks(_, "binary"))
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -467,7 +475,8 @@ TEST_F(RefInstallationTest, InstallNoAppFound)
     repo::RemotePackages remote; // Empty remote packages
     EXPECT_CALL(*repo, matchRemoteByPriority(mainChannel, _)).WillOnce(Return(std::move(remote)));
 
-    service::PackageTask task({});
+    service::PackageTask task;
+
     ASSERT_TRUE(action->prepare());
     auto res = action->doAction(task);
     ASSERT_FALSE(res);
@@ -499,7 +508,7 @@ TEST_F(RefInstallationTest, ExactLocalReferenceWithoutMainModuleFailsBeforeRemot
 
     auto action =
       service::RefInstallationAction::create(fuzzy, { "binary" }, *pm, *repo, {}, std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
@@ -524,7 +533,7 @@ TEST_F(RefInstallationTest, UnqualifiedRequestsPassOmittedFieldsToBothResolvers)
     for (const auto *module : { "binary", "develop" }) {
         auto action =
           service::RefInstallationAction::create(request, { module }, *pm, *repo, {}, std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         auto result = action->doAction(task);
         ASSERT_FALSE(result);
         const auto expected = std::string(module) == "binary"
@@ -560,7 +569,7 @@ TEST_F(RefInstallationTest, ExtraModulesRequireRequestedChannelBeforeRemoteLooku
                                                              *repo,
                                                              {},
                                                              std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         auto result = action->doAction(task);
         ASSERT_FALSE(result);
         EXPECT_EQ(result.error().code(),
@@ -585,7 +594,7 @@ TEST_F(RefInstallationTest, ExtraModulesRequireAReadyMainBeforeRemoteLookup)
     const auto fuzzy = package::FuzzyReference::parse(local.toString()).value();
     auto action =
       service::RefInstallationAction::create(fuzzy, { "develop" }, *pm, *repo, {}, std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code(),
@@ -675,7 +684,8 @@ TEST_F(RefInstallationTest, InstallExtraOnlyUsesMainChannelWhenUnspecified)
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
-    service::PackageTask task({});
+    service::PackageTask task;
+
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -754,7 +764,8 @@ TEST_F(RefInstallationTest, InstallMultipleModules)
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
-    service::PackageTask task({});
+    service::PackageTask task;
+
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -794,7 +805,7 @@ TEST_F(RefInstallationTest, PrimaryDeterminesTheInstalledVersionDespiteNewerExtr
                                              *repo,
                                              { .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto result = action->doAction(task);
     ASSERT_TRUE(result) << result.error().message();
 }
@@ -828,7 +839,7 @@ TEST_F(RefInstallationTest, RequiredExtrasCannotComeFromAnotherVersion)
                                              *repo,
                                              { .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
     EXPECT_THAT(result.error().message(),
@@ -878,7 +889,7 @@ TEST_F(RefInstallationTest, OptionalModulesMissingRemotelyAreIgnored)
                                              { .skipInteraction = true },
                                              std::nullopt,
                                              { "lang_zh" });
-    service::PackageTask task({});
+    service::PackageTask task;
     auto result = action->doAction(task);
     ASSERT_TRUE(result) << result.error().message();
 }
@@ -932,7 +943,7 @@ TEST_F(RefInstallationTest, OptionalModulesAvailableRemotelyAreInstalled)
                                              { .skipInteraction = true },
                                              std::nullopt,
                                              { "lang_zh" });
-    service::PackageTask task({});
+    service::PackageTask task;
     auto result = action->doAction(task);
     ASSERT_TRUE(result) << result.error().message();
 }
@@ -961,7 +972,7 @@ TEST_F(RefInstallationTest, ARemoteGroupWithoutPrimaryCannotInstallANewReference
                                              *repo,
                                              { .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
     EXPECT_THAT(result.error().message(), testing::HasSubstr("no primary module"));
@@ -1036,7 +1047,7 @@ TEST_F(RefInstallationTest, InstallationKeepsEachModulesSelectedRemoteThroughPre
                                              *repo,
                                              { .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->doAction(task));
 }
 
@@ -1200,7 +1211,7 @@ TEST_F(RefInstallationTest, GroupedDependenciesRunHooksAfterEachSuccessfulPublic
         }
         auto action =
           service::RefInstallationAction::create(fuzzy, { "binary" }, *pm, *repo, {}, std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         ASSERT_TRUE(action->prepare());
         auto installed = action->doAction(task);
         if (!publicationSucceeds) {
@@ -1270,10 +1281,10 @@ TEST_F(RefInstallationTest, OldVersionLookupFailureDoesNotFailInstallation)
       *repo,
       { .skipInteraction = true },
       std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
-    EXPECT_EQ(task.state(), api::types::v1::State::Succeed);
+    EXPECT_FALSE(task.isTaskDone());
 }
 
 TEST_F(RefInstallationTest, InstallDowngrade)
@@ -1340,7 +1351,8 @@ TEST_F(RefInstallationTest, InstallDowngrade)
     EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     EXPECT_CALL(*repo, prune()).Times(0);
 
-    service::PackageTask task({});
+    service::PackageTask task;
+
     ASSERT_TRUE(action->prepare());
     auto res = action->doAction(task);
     ASSERT_TRUE(res);
@@ -1384,7 +1396,7 @@ TEST_F(RefInstallationTest, ReadyLowerVersionRequiresForce)
                                                          *repo,
                                                          { .skipInteraction = true },
                                                          std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
@@ -1460,7 +1472,7 @@ TEST_F(RefInstallationTest, ForcedDowngradeToReadyModulesStillSwitchesVersion)
                                                          *repo,
                                                          { .force = true, .skipInteraction = true },
                                                          std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -1499,7 +1511,7 @@ TEST_F(RefInstallationTest, FailedLocalPublicationDoesNotUninstallTheOldVersion)
       *repo,
       { .skipInteraction = true },
       std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_FALSE(installed);
     EXPECT_THAT(installed.error().message(), testing::HasSubstr("publication failed"));
@@ -1607,7 +1619,7 @@ TEST_F(RefInstallationTest, LocalReadyTargetFetchesMissingInheritedModulesFromIt
                                                          *repo,
                                                          { .force = true, .skipInteraction = true },
                                                          std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -1702,7 +1714,7 @@ TEST_F(RefInstallationTest, InheritedModulesAreFilteredBeforeRemoteLookup)
                                                          *repo,
                                                          { .force = true, .skipInteraction = true },
                                                          std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -1781,7 +1793,8 @@ TEST_F(RefInstallationTest, InstallDowngradeKeepsInstalledModules)
       .WillOnce(Return(utils::error::Result<bool>{ true }));
     EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
-    service::PackageTask task({});
+    service::PackageTask task;
+
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -1846,7 +1859,8 @@ TEST_F(RefInstallationTest, InstallDowngradeDeduplicatesRuntimeFallback)
       .WillOnce(Return(utils::error::Result<bool>{ true }));
     EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
-    service::PackageTask task({});
+    service::PackageTask task;
+
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -1978,7 +1992,7 @@ TEST_F(RefInstallationTest, RetryCompletesModulesAndExportWithoutReplacingItself
                                                              *repo,
                                                              { .skipInteraction = true },
                                                              std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         ASSERT_TRUE(action->prepare());
         auto result = action->doAction(task);
         EXPECT_EQ(result.has_value(), attempt == 2);
@@ -2041,7 +2055,7 @@ TEST_F(RefInstallationTest, ReadyModuleIsAlreadyInstalledAfterPublicationFailure
           *repo,
           { .skipInteraction = true },
           std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         return action->doAction(task);
     };
     auto first = install();
@@ -2126,7 +2140,7 @@ TEST_F(RefInstallationTest, VersionSwitchFromReadyFallbackInheritsDefaultModules
                                                              *repo,
                                                              { .force = downgrade },
                                                              std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         int requests = 0;
         QObject::connect(
           &task,
@@ -2164,7 +2178,7 @@ TEST_F(RefInstallationTest, ReadyNonAppNeedsNoPublication)
 
     auto action =
       service::RefInstallationAction::create(fuzzy, { "binary" }, *pm, *repo, {}, std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     const auto result = action->doAction(task);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code(),
@@ -2221,7 +2235,7 @@ TEST_F(RefInstallationTest, RepeatReadyExtraModuleInstallationIsRejected)
 
     auto action =
       service::RefInstallationAction::create(fuzzy, { "develop" }, *pm, *repo, {}, std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
@@ -2263,7 +2277,7 @@ TEST_F(RefInstallationTest, InstalledModuleNameDoesNotHideADifferentReadyCommit)
 
     auto action =
       service::RefInstallationAction::create(fuzzy, { "binary" }, *pm, *repo, {}, std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto result = action->doAction(task);
     ASSERT_TRUE(result) << result.error().message();
 }
@@ -2342,7 +2356,7 @@ TEST_F(RefInstallationTest, ExtraModulePrecheckKeepsPendingAndMissingModules)
                                                          *repo,
                                                          {},
                                                          std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -2426,7 +2440,7 @@ TEST_F(RefInstallationTest, ExtraModuleOutsideTheInstalledViewIsPreparedWithTheM
                                                          *repo,
                                                          { .skipInteraction = true },
                                                          std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -2449,7 +2463,7 @@ TEST_F(RefInstallationTest, MissingExtraModuleTargetFailsBeforeDefaultSelection)
 
     auto action =
       service::RefInstallationAction::create(fuzzy, { "develop" }, *pm, *repo, {}, std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code(),
@@ -2471,7 +2485,7 @@ TEST_F(RefInstallationTest, ExtraModulesRequireADefaultApplicationAtPlanningTime
     const auto fuzzy = package::FuzzyReference::parse(target.toString()).value();
     auto action =
       service::RefInstallationAction::create(fuzzy, { "develop" }, *pm, *repo, {}, std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code(),
@@ -2517,7 +2531,7 @@ TEST_F(RefInstallationTest, ExtraModulesRejectVersionsOutsideTheDefaultSelection
                                                                  *repo,
                                                                  { .force = force },
                                                                  std::nullopt);
-            service::PackageTask task({});
+            service::PackageTask task;
             ASSERT_TRUE(action->prepare());
             auto result = action->doAction(task);
             ASSERT_FALSE(result);
@@ -2594,7 +2608,7 @@ TEST_F(RefInstallationTest, ExtraModulesOnAReadyFallbackArePreparedAndPublished)
                                              *repo,
                                              { .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->doAction(task));
 }
 
@@ -2662,7 +2676,7 @@ TEST_F(RefInstallationTest, ReadyRequestIsRejectedRegardlessOfTargetSource)
                                                                  {},
                                                                  std::nullopt,
                                                                  optional);
-            service::PackageTask task({});
+            service::PackageTask task;
             ASSERT_TRUE(action->prepare());
             const auto result = action->doAction(task);
             ASSERT_FALSE(result);
@@ -2749,7 +2763,7 @@ TEST_F(RefInstallationTest, MixedModuleRequestKeepsReadyModulesWithoutRemoteMeta
                                                              *repo,
                                                              {},
                                                              std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         ASSERT_TRUE(action->prepare());
         ASSERT_TRUE(action->doAction(task));
     }
@@ -2824,7 +2838,7 @@ TEST_F(RefInstallationTest, ReadyLocalVersionDoesNotFilterModulesOfAnotherTarget
                                                              *repo,
                                                              { .skipInteraction = true },
                                                              std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         ASSERT_TRUE(action->prepare());
         ASSERT_TRUE(action->doAction(task));
     }
@@ -2878,7 +2892,7 @@ TEST_F(RefInstallationTest, StandaloneRuntimeInstallTracksPreviouslySelectedVers
 
     auto action =
       service::RefInstallationAction::create(fuzzy, { "binary" }, *pm, *repo, {}, std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
 }
@@ -2921,7 +2935,7 @@ TEST_F(RefInstallationTest, DependencyMetadataFailureStopsBeforeInstallingModule
 
     auto action =
       service::RefInstallationAction::create(fuzzy, { "binary" }, *pm, *repo, {}, std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
@@ -2956,11 +2970,216 @@ TEST_F(RefInstallationTest, MissingRequestedModuleFailsBeforeInstallingAnyModule
                                                          *repo,
                                                          {},
                                                          std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     ASSERT_TRUE(action->prepare());
     auto result = action->doAction(task);
     ASSERT_FALSE(result);
     EXPECT_NE(result.error().message().find("develop"), std::string::npos);
+}
+
+TEST_F(RefInstallationTest, DownloadOnlyIgnoresDowngradePolicyAndDoesNotDeploy)
+{
+    LINGLONG_TRACE("predownload does not change application versions");
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    const auto target = package::Reference::parse("main:id/1.0.0/x86_64").value();
+    const auto current = package::Reference::parse("main:id/2.0.0/x86_64").value();
+    api::types::v1::PackageInfoV2 info{ .arch = { "x86_64" },
+                                        .channel = "main",
+                                        .id = "id",
+                                        .kind = "app",
+                                        .packageInfoV2Module = "binary",
+                                        .version = "1.0.0" };
+    auto previous = info;
+    previous.version = "2.0.0";
+    EXPECT_CALL(*repo, resolveLocal(mainChannel, LocalResolvePolicy::Requirement))
+      .WillOnce(Return(LINGLONG_ERR("not installed")));
+    EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
+      .WillOnce(Return(
+        std::vector<repo::LayerItem>{ { .info = previous, .state = repo::LayerState::Ready } }));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
+    EXPECT_CALL(*repo, getDefaultView(current)).WillOnce(Return(repo::LayerView{}));
+    EXPECT_CALL(*repo, getLayerItem(target, _))
+      .WillRepeatedly([](auto &&...) -> utils::error::Result<repo::LayerItem> {
+          LINGLONG_TRACE("missing local module");
+          return LINGLONG_ERR("not installed");
+      });
+    repo::RemotePackages remote;
+    remote.addPackages({ .name = "repo" }, { info });
+    EXPECT_CALL(*repo, matchRemoteByPriority(_, _)).WillOnce(Return(std::move(remote)));
+    EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
+      .WillOnce(Return(repo::RefMetaData{ "checksum", nlohmann::json(info).dump() }));
+    EXPECT_CALL(*repo, getRefStatistics(_)).WillOnce(Return(repo::RefStatistics{}));
+    EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
+    EXPECT_CALL(*pm, publishRef(_, _)).Times(0);
+    auto action = service::RefInstallationAction::create(
+      package::FuzzyReference::parse(target.toString()).value(),
+      { "binary" },
+      *pm,
+      *repo,
+      {},
+      {},
+      {},
+      true);
+    ASSERT_TRUE(action->prepare());
+    service::PackageTaskQueue queue(nullptr);
+    QVariantMap result;
+    auto cleanup = utils::finally::finally([&] {
+        queue.wait();
+    });
+    auto created =
+      queue.addPackageTask([action](service::Task &task) -> linglong::utils::error::Result<void> {
+          auto &package = dynamic_cast<service::PackageTask &>(task);
+          auto planned = action->doAction(package);
+          EXPECT_TRUE(planned);
+          if (!planned) {
+              task.reportError(std::move(planned).error());
+              return LINGLONG_OK;
+          }
+
+          EXPECT_FALSE(task.isTaskDone());
+          package.Cancel();
+          return LINGLONG_OK;
+      });
+    ASSERT_TRUE(created);
+    QObject::connect(&created->get(),
+                     &service::PackageTask::TaskFinished,
+                     [&](const QVariantMap &value) {
+                         result = value;
+                     });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (result.empty() && std::chrono::steady_clock::now() < deadline) {
+        QCoreApplication::processEvents();
+        std::this_thread::yield();
+    }
+    ASSERT_FALSE(result.empty());
+    EXPECT_EQ(result.value("code").toInt(), static_cast<int>(utils::error::ErrorCode::Canceled));
+}
+
+TEST_F(RefInstallationTest, DownloadOnlyExtraModuleRequiresLocalPrimary)
+{
+    LINGLONG_TRACE("predownload preserves the primary module constraint");
+    EXPECT_CALL(*repo, resolveLocal(mainChannel, LocalResolvePolicy::Requirement))
+      .WillOnce([](auto &&...) -> utils::error::Result<package::Reference> {
+          LINGLONG_TRACE("no installed primary");
+          return LINGLONG_ERR("not installed");
+      });
+    EXPECT_CALL(*repo, matchRemoteByPriority(_, _)).Times(0);
+    EXPECT_CALL(*repo, fetchRefMetaData(_, _, _)).Times(0);
+    auto action = service::RefInstallationAction::create(
+      package::FuzzyReference::parse("main:id/1.0.0/x86_64").value(),
+      { "develop" },
+      *pm,
+      *repo,
+      {},
+      {},
+      {},
+      true);
+    ASSERT_TRUE(action->prepare());
+    service::PackageTask task;
+    auto result = action->doAction(task);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code(),
+              static_cast<int>(utils::error::ErrorCode::AppInstallModuleRequireAppFirst));
+}
+
+TEST_F(RefInstallationTest, DownloadOnlyExtraAppModuleRequiresDefaultPrimary)
+{
+    LINGLONG_TRACE("predownload preserves the extra app module policy");
+    const auto target = package::Reference::parse("main:id/1.0.0/x86_64").value();
+    api::types::v1::PackageInfoV2 info{ .arch = { "x86_64" },
+                                        .channel = "main",
+                                        .id = "id",
+                                        .kind = "app",
+                                        .packageInfoV2Module = "binary",
+                                        .version = "1.0.0" };
+    auto previous = info;
+    previous.version = "2.0.0";
+    EXPECT_CALL(*repo, resolveLocal(mainChannel, LocalResolvePolicy::Requirement))
+      .WillOnce(Return(target));
+    EXPECT_CALL(*repo, getLayerItem(target, "binary"))
+      .WillOnce(Return(repo::LayerItem{ .info = info, .state = repo::LayerState::Ready }));
+    EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
+      .WillOnce(Return(
+        std::vector<repo::LayerItem>{ { .info = previous, .state = repo::LayerState::Ready } }));
+    EXPECT_CALL(*repo, matchRemoteByPriority(_, _)).Times(0);
+    auto action = service::RefInstallationAction::create(
+      package::FuzzyReference::parse(target.toString()).value(),
+      { "develop" },
+      *pm,
+      *repo,
+      {},
+      {},
+      {},
+      true);
+    ASSERT_TRUE(action->prepare());
+    service::PackageTask task;
+    auto result = action->doAction(task);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code(),
+              static_cast<int>(utils::error::ErrorCode::AppInstallModuleRequireAppFirst));
+}
+
+TEST_F(RefInstallationTest, LocalModulesSkipDownloadsButNormalInstallationStillActivates)
+{
+    for (const bool downloadOnly : { false, true }) {
+        SCOPED_TRACE(downloadOnly);
+        DownloadTrackingTask task;
+        const auto ref = package::Reference::parse("main:id/1.0.0/x86_64").value();
+        repo::LayerItem item{ .commit = "local-binary",
+                              .info = { .arch = { "x86_64" },
+                                        .channel = "main",
+                                        .id = "id",
+                                        .kind = "runtime",
+                                        .packageInfoV2Module = "binary",
+                                        .version = "1.0.0" },
+                              .state = repo::LayerState::Ready };
+        EXPECT_CALL(*repo, resolveLocal(mainChannel, LocalResolvePolicy::Requirement))
+          .WillOnce(Return(ref));
+        EXPECT_CALL(*repo, getLayerItem(ref, "binary"))
+          .WillRepeatedly([item](auto &&...) -> utils::error::Result<repo::LayerItem> {
+              return item;
+          });
+        EXPECT_CALL(*repo, getDefaultView(ref)).WillOnce(Return(repo::LayerView{}));
+        EXPECT_CALL(*repo, matchRemoteByPriority(_, _)).Times(0);
+        EXPECT_CALL(*repo, fetchRefMetaData(_, _, _)).Times(0);
+        EXPECT_CALL(*repo, getRefStatistics(_)).Times(0);
+        EXPECT_CALL(*repo, prepareModules(_, ref, _, _, _, _))
+          .Times(downloadOnly ? 0 : 1)
+          .WillRepeatedly([&task](service::Task &, auto &&...) {
+              EXPECT_TRUE(task.monitorsDownloads());
+              EXPECT_LT(task.percentage(), 100);
+              return utils::error::Result<void>{};
+          });
+        EXPECT_CALL(*pm, publishRef(ref, _))
+          .Times(downloadOnly ? 0 : 1)
+          .WillRepeatedly([](auto &&...) {
+              return utils::error::Result<void>{};
+          });
+        EXPECT_CALL(*pm, executePostInstallHooks(ref, "binary"))
+          .Times(downloadOnly ? 0 : 1)
+          .WillRepeatedly([](auto &&...) {
+              return utils::error::Result<void>{};
+          });
+
+        auto action = service::RefInstallationAction::create(
+          package::FuzzyReference::parse(ref.toString()).value(),
+          { "binary" },
+          *pm,
+          *repo,
+          {},
+          {},
+          {},
+          downloadOnly);
+        ASSERT_TRUE(action->prepare());
+        auto installed = action->doAction(task);
+        ASSERT_TRUE(installed) << installed.error().message();
+        EXPECT_FALSE(task.isTaskDone());
+        EXPECT_DOUBLE_EQ(task.percentage(), 100);
+        EXPECT_FALSE(task.monitorsDownloads());
+    }
 }
 
 } // namespace

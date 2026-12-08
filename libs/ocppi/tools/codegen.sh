@@ -10,6 +10,26 @@ cd "$repoRoot/tools/codegen"
 
 git submodule update --init --depth 1
 
+# Check every input up front, so that a missing one never leaves
+# half-generated headers behind.
+
+for input in \
+	"$repoRoot/runtime-spec/schema/config-schema.json" \
+	"$repoRoot/runtime-spec/schema/state-schema.json" \
+	"$repoRoot/runtime-spec/schema/features-schema.json" \
+	"$repoRoot/api/schema/ocppi-types-schema.json"; do
+	if [[ ! -f "$input" ]]; then
+		echo "$input not found" >&2
+		exit 255
+	fi
+done
+
+PATCH_FILE=${PATCH_FILE:="$repoRoot"/tools/codegen/fix.patch}
+if [[ ! -f "$PATCH_FILE" ]]; then
+	echo "No patch file found at $PATCH_FILE" >&2
+	exit 255
+fi
+
 QUICKTYPE=${QUICKTYPE:=""}
 
 if [ -z "$QUICKTYPE" ]; then
@@ -133,12 +153,6 @@ generate \
 	"ocppi::types" \
 	"include" \
 	"ocppi/types"
-
-PATCH_FILE=${PATCH_FILE:="$repoRoot"/tools/codegen/fix.patch}
-if [[ ! -f "$PATCH_FILE" ]]; then
-	echo "No patch file found at $PATCH_FILE" >&2
-	exit 255
-fi
 
 pushd "$repoRoot"
 cp -r "$repoRoot/$include" "$repoRoot/$include.orig"

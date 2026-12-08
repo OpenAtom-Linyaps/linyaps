@@ -17,6 +17,7 @@
 #include "linglong/repo/config.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/utils/error/error.h"
+#include "linglong/utils/serialize/packageinfo_handler.h"
 
 #include <nlohmann/json.hpp>
 
@@ -888,6 +889,32 @@ auto create_response_from_data(const std::vector<AppData> &app_data_list)
     return fuzzy_search_app_200_response_create(200, list, nullptr, nullptr);
 }
 
+auto create_response_from_raw_data(const std::vector<AppData> &app_data_list)
+{
+    list_t *list = list_createList();
+    for (const auto &data : app_data_list) {
+        auto dup = [](const char *s) {
+            return s == nullptr ? nullptr : strdup(s);
+        };
+        auto *item = request_register_struct_create(dup(data.app_id),
+                                                    dup(data.arch),
+                                                    dup(data.base),
+                                                    dup(data.channel),
+                                                    dup(data.description),
+                                                    dup(data.id),
+                                                    dup(data.kind),
+                                                    dup(data.module),
+                                                    dup(data.name),
+                                                    dup(data.repo_name),
+                                                    dup(data.runtime),
+                                                    data.size,
+                                                    dup(data.uab_url),
+                                                    dup(data.version));
+        list_addElement(list, item);
+    }
+    return fuzzy_search_app_200_response_create(200, list, nullptr, nullptr);
+}
+
 class OSTreeRepoMock : public repo::OSTreeRepo
 {
 public:
@@ -977,6 +1004,124 @@ TEST(OSTreeRepoTest, searchRemote_Search)
     EXPECT_EQ(result->size(), 1);
     EXPECT_EQ((*result)[0].id, "com.example.cpp");
     EXPECT_EQ((*result)[0].version, "1.0.0");
+    EXPECT_EQ((*result)[0].schemaVersion, PACKAGE_INFO_VERSION);
+    EXPECT_EQ((*result)[0].arch, std::vector<std::string>{ "x86_64" });
+    EXPECT_EQ((*result)[0].size, 0);
+}
+
+TEST(OSTreeRepoTest, searchRemote_SkipMissingRequired)
+{
+    TempDir tempDir;
+    OSTreeRepoMock mockRepo(tempDir.path());
+    repo::OSTreeRepo &repo = mockRepo;
+
+    auto fuzzyRef = package::FuzzyReference::parse("com.example.app");
+    auto repoConfig = api::types::v1::Repo{ .name = "test", .url = "http://localhost:8080" };
+    auto client = apiClient_create_with_base_path(repoConfig.url.c_str(), nullptr, nullptr);
+    auto clientAPI = new MockClientAPIWrapper(client);
+
+    std::vector<AppData> test_data = {
+        { .app_id = "com.example.ok",
+          .arch = "x86_64",
+          .base = "base",
+          .channel = "main",
+          .kind = "app",
+          .module = "binary",
+          .name = "name",
+          .version = "1.0.0" },
+        { .app_id = "com.example.bad",
+          .arch = "x86_64",
+          .base = nullptr,
+          .channel = "main",
+          .kind = "app",
+          .module = "binary",
+          .name = "name",
+          .version = "1.0.0" },
+    };
+    auto resp = create_response_from_raw_data(test_data);
+
+    EXPECT_CALL(*clientAPI, fuzzySearch(_))
+      .WillOnce(Return(std::unique_ptr<fuzzy_search_app_200_response_t,
+                                       decltype(&fuzzy_search_app_200_response_free)>(
+        resp,
+        &fuzzy_search_app_200_response_free)));
+    EXPECT_CALL(mockRepo, createClientV2(repoConfig.url))
+      .WillOnce(Return(std::unique_ptr<ClientAPIWrapper>(clientAPI)));
+
+    auto result = repo.searchRemote(*fuzzyRef, repoConfig);
+
+    EXPECT_TRUE(result.has_value());
+    EXPECT_EQ(result->size(), 1);
+    EXPECT_EQ((*result)[0].id, "com.example.ok");
+}
+
+TEST(OSTreeRepoTest, searchRemote_SkipNullEntry)
+{
+    TempDir tempDir;
+    OSTreeRepoMock mockRepo(tempDir.path());
+    repo::OSTreeRepo &repo = mockRepo;
+
+    auto fuzzyRef = package::FuzzyReference::parse("com.example.app");
+    auto repoConfig = api::types::v1::Repo{ .name = "test", .url = "http://localhost:8080" };
+    auto client = apiClient_create_with_base_path(repoConfig.url.c_str(), nullptr, nullptr);
+    auto clientAPI = new MockClientAPIWrapper(client);
+
+    list_t *list = list_createList();
+    list_addElement(list, nullptr);
+    auto resp = fuzzy_search_app_200_response_create(200, list, nullptr, nullptr);
+
+    EXPECT_CALL(*clientAPI, fuzzySearch(_))
+      .WillOnce(Return(std::unique_ptr<fuzzy_search_app_200_response_t,
+                                       decltype(&fuzzy_search_app_200_response_free)>(
+        resp,
+        &fuzzy_search_app_200_response_free)));
+    EXPECT_CALL(mockRepo, createClientV2(repoConfig.url))
+      .WillOnce(Return(std::unique_ptr<ClientAPIWrapper>(clientAPI)));
+
+    auto result = repo.searchRemote(*fuzzyRef, repoConfig);
+
+    EXPECT_TRUE(result.has_value());
+    EXPECT_TRUE(result->empty());
+}
+
+TEST(OSTreeRepoTest, searchRemote_MissingOptionalFields)
+{
+    TempDir tempDir;
+    OSTreeRepoMock mockRepo(tempDir.path());
+    repo::OSTreeRepo &repo = mockRepo;
+
+    auto fuzzyRef = package::FuzzyReference::parse("com.example.app");
+    auto repoConfig = api::types::v1::Repo{ .name = "test", .url = "http://localhost:8080" };
+    auto client = apiClient_create_with_base_path(repoConfig.url.c_str(), nullptr, nullptr);
+    auto clientAPI = new MockClientAPIWrapper(client);
+
+    std::vector<AppData> test_data = { { .app_id = "com.example.cpp",
+                                         .arch = "x86_64",
+                                         .base = "base",
+                                         .channel = "main",
+                                         .description = nullptr,
+                                         .kind = "app",
+                                         .module = "binary",
+                                         .name = "name",
+                                         .runtime = nullptr,
+                                         .version = "1.0.0" } };
+    auto resp = create_response_from_raw_data(test_data);
+
+    EXPECT_CALL(*clientAPI, fuzzySearch(_))
+      .WillOnce(Return(std::unique_ptr<fuzzy_search_app_200_response_t,
+                                       decltype(&fuzzy_search_app_200_response_free)>(
+        resp,
+        &fuzzy_search_app_200_response_free)));
+    EXPECT_CALL(mockRepo, createClientV2(repoConfig.url))
+      .WillOnce(Return(std::unique_ptr<ClientAPIWrapper>(clientAPI)));
+
+    auto result = repo.searchRemote(*fuzzyRef, repoConfig);
+
+    EXPECT_TRUE(result.has_value());
+    EXPECT_EQ(result->size(), 1);
+    EXPECT_FALSE((*result)[0].description.has_value());
+    EXPECT_FALSE((*result)[0].runtime.has_value());
+    EXPECT_EQ((*result)[0].schemaVersion, PACKAGE_INFO_VERSION);
 }
 
 TEST(OSTreeRepoTest, BuildPullRefCandidatesFallbackToRuntimeForBinary)

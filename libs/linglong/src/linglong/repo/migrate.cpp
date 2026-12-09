@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2024-2026 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2024 - 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
@@ -91,7 +91,7 @@ int migrateRef(OstreeRepo *repo, const MigrateRefData &data)
     }
 
     for (auto it = needMigrate.begin(); it != needMigrate.end();) {
-        auto tmpRef = refPrefix.append(it->first);
+        auto tmpRef = refPrefix + std::string{ it->first };
         if (allRefs.find(tmpRef) != allRefs.end()) {
             it = needMigrate.erase(it);
         } else {

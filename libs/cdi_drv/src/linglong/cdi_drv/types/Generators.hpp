@@ -92,6 +92,7 @@ inline void from_json(const json & j, DrmSelector& x) {
 x.kernelDriver = get_stack_optional<std::string>(j, "kernelDriver");
 x.nodes = get_stack_optional<std::vector<Node>>(j, "nodes");
 x.pciIDS = get_stack_optional<std::vector<std::string>>(j, "pciIds");
+x.required = get_stack_optional<bool>(j, "required");
 }
 
 inline void to_json(json & j, const DrmSelector & x) {
@@ -104,6 +105,9 @@ j["nodes"] = x.nodes;
 }
 if (x.pciIDS) {
 j["pciIds"] = x.pciIDS;
+}
+if (x.required) {
+j["required"] = x.required;
 }
 }
 

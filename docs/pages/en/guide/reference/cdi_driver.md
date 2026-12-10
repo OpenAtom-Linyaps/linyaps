@@ -324,8 +324,9 @@ The builtin generator requires `kind` and either `profile` or a nonempty `device
 | `kernelDriver` | Optional; filters by kernel driver name when present |
 | `pciIds` | Optional or empty for unrestricted IDs. Supports `1234:5678` and `1234:*`; entries are alternative matches |
 | `nodes` | An array containing `render` and/or `primary`. Omission selects both; an empty array skips DRM node selection |
+| `required` | Optional, defaults to `false`. When true, a profile that matches no DRM node is skipped |
 
-When both driver and PCI filters are provided, both must match. Multiple matching nodes can belong to one CDI device.
+When both driver and PCI filters are provided, both must match. Multiple matching nodes can belong to one CDI device. With `required: true`, a profile that matches no DRM node is skipped while the other profiles continue; if every profile is skipped, no artifacts are emitted. A selector in the top-level `profile` is inherited by device profiles. Node enumeration failures skip the corresponding device.
 
 Device and mount paths follow these rules:
 

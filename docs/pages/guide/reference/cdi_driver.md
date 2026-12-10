@@ -324,8 +324,9 @@ journalctl -u ll-cdi-drv-request@nvidia.service
 | `kernelDriver` | 可省略；提供时按内核驱动名过滤 |
 | `pciIds` | 可省略或为空，表示不限制；支持 `1234:5678` 和 `1234:*`，多个条目为候选匹配项 |
 | `nodes` | `render`、`primary` 的数组；省略时选择两类，空数组表示跳过 DRM 结点选择 |
+| `required` | 可省略，默认 `false`；为 `true` 时，未匹配到 DRM 结点的 profile 会被跳过 |
 
-驱动名与 PCI 条件同时提供时，两者都需要满足。多个匹配结点可以属于同一个 CDI device。
+驱动名与 PCI 条件同时提供时，两者都需要满足。多个匹配结点可以属于同一个 CDI device。`required` 为 `true` 时，未匹配到 DRM 结点的 profile 被跳过，同配置的其它 profile 继续生成；全部被跳过时不产生任何产物。顶层 `profile` 中的选择器由设备配置继承。结点枚举失败时跳过对应设备。
 
 设备路径和挂载路径规则：
 

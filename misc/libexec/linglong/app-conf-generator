@@ -15,14 +15,15 @@ set -e
 ExecReplace() {
         filePath=$1
         fileType=$2
-        for path in $(ls ${filePath}/${fileType}); do
-                if [ "$fileType" == "*.desktop" ]; then
-                        sed -i "/\[Desktop Entry\]/a X-linglong=${appId}" ${path}
-                        sed -i "/TryExec=*/c TryExec=ll-cli" ${path}
+        for path in "${filePath}/"${fileType}; do
+                [ -e "$path" ] || continue
+                if [ "$fileType" = "*.desktop" ]; then
+                        sed -i "/\[Desktop Entry\]/a X-linglong=${appId}" "$path"
+                        sed -i "/TryExec=*/c TryExec=ll-cli" "$path"
                 fi
                 startByLinglong="/usr/bin/ll-cli run ${appId} -- "
-                sed -i "s#^\(Exec[[:space:]]*=\)\(.*\)#\1${startByLinglong}\2#" $path
-                sed -i "s#^\(ExecStart[[:space:]]*=\)\(.*\)#\1${startByLinglong}\2#" $path
+                sed -i "s#^\(Exec[[:space:]]*=\)\(.*\)#\1${startByLinglong}\2#" "$path"
+                sed -i "s#^\(ExecStart[[:space:]]*=\)\(.*\)#\1${startByLinglong}\2#" "$path"
         done
 }
 
@@ -32,20 +33,20 @@ IconsReplace() {
 }
 
 DesktopGenerator() {
-        ExecReplace $1 "*.desktop"
+        ExecReplace "$1" "*.desktop"
         IconsReplace
 }
 
 DBusServiceGenerator() {
-        ExecReplace $1 "*.service"
+        ExecReplace "$1" "*.service"
 }
 
 SystemdServiceGenerator() {
-        ExecReplace $1 "*.service"
+        ExecReplace "$1" "*.service"
 }
 
 ContextMenuGenerator() {
-        ExecReplace $1 "*.conf"
+        ExecReplace "$1" "*.conf"
 }
 
 main() {
@@ -57,10 +58,10 @@ main() {
         contextMenuPath="${appFilesPath}/share/applications/context-menus"
 
         if [ -d "${desktopPath}" ]; then
-                DesktopGenerator ${desktopPath}
+                DesktopGenerator "${desktopPath}"
         fi
         if [ -d "${dbusServicePath}" ]; then
-                DBusServiceGenerator ${dbusServicePath}
+                DBusServiceGenerator "${dbusServicePath}"
         fi
         if [ -d "${appFilesPath}/lib/systemd/user" ]; then
                 SystemdServiceGenerator "${appFilesPath}/lib/systemd/user"
@@ -69,10 +70,10 @@ main() {
                 SystemdServiceGenerator "${appFilesPath}/share/systemd/user"
         fi
         if [ -d "${contextMenuPath}" ]; then
-                ContextMenuGenerator ${contextMenuPath}
+                ContextMenuGenerator "${contextMenuPath}"
         fi
 }
 
 # $1 appid
 # $2 workdir
-main $1 $2
+main "$1" "$2"

@@ -55,6 +55,10 @@ std::optional<std::vector<Node>> nodes;
 * or empty, do not restrict PCI IDs.
 */
 std::optional<std::vector<std::string>> pciIDS;
+/**
+* Whether to skip the profile when no DRM node matches. Defaults to false.
+*/
+std::optional<bool> required;
 };
 }
 }

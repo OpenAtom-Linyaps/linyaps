@@ -156,6 +156,11 @@
                         "type": "string",
                         "enum": ["render", "primary"]
                     }
+                },
+                "required": {
+                    "description": "Whether to skip the profile when no DRM node matches. Defaults to false.",
+                    "type": "boolean",
+                    "default": false
                 }
             }
         },

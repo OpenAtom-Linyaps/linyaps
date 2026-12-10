@@ -118,6 +118,9 @@ Result<std::optional<cdiTypes::Device>> makeDevice(const std::string &name, Merg
         if (!nodes) {
             return LINGLONG_ERR(nodes);
         }
+        if (nodes->empty() && profile.drm->required.value_or(false)) {
+            return LINGLONG_ERR("required DRM nodes are missing");
+        }
         for (const auto &node : *nodes) {
             profile.deviceNodes.push_back({ std::nullopt, node, true });
         }

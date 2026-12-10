@@ -1401,6 +1401,169 @@ TEST_F(CdiDrvRefreshTest, BuiltinRejectsMalformedDrmNodes)
     }
 }
 
+TEST_F(CdiDrvRefreshTest, BuiltinSkipsProfileWhenRequiredDrmNodesMissing)
+{
+    ASSERT_TRUE(writeBuiltin());
+    ASSERT_TRUE(writeCommand());
+    ASSERT_TRUE(succeeded(refresh()));
+    ASSERT_TRUE(entryExists(specDir / "builtin.json"));
+    ASSERT_TRUE(entryExists(cfgDir / "builtin.json"));
+
+    const auto source = configDir / "builtin.json";
+    const auto content = readFile(source);
+    ASSERT_TRUE(content);
+    auto config = json::parse(*content);
+    config["deviceProfile"][0]["profile"]["drm"] = { { "kernelDriver",
+                                                       "ll-cdi-drv-nonexistent-test-driver" },
+                                                     { "required", true } };
+    ASSERT_TRUE(succeeded(writeFile(source, config.dump())));
+    const auto refreshed = refresh({ "builtin" });
+    ASSERT_TRUE(succeeded(refreshed));
+    EXPECT_THAT(refreshed.error,
+                HasSubstr("Skipping CDI device render: required DRM nodes are missing"));
+    EXPECT_THAT(refreshed.error, Not(HasSubstr("Skipping CDI source builtin: required")));
+    EXPECT_FALSE(entryExists(specDir / "builtin.json"));
+    EXPECT_FALSE(entryExists(cfgDir / "builtin.json"));
+    EXPECT_TRUE(entryExists(specDir / "command.yaml"));
+    EXPECT_TRUE(entryExists(cfgDir / "command.json"));
+}
+
+TEST_F(CdiDrvRefreshTest, BuiltinKeepsSourceWhenRequiredDrmIsNotTriggered)
+{
+    ASSERT_TRUE(writeBuiltin());
+    const auto source = configDir / "builtin.json";
+    const auto content = readFile(source);
+    ASSERT_TRUE(content);
+    auto config = json::parse(*content);
+    config["profile"]["drm"] = { { "kernelDriver", "ll-cdi-drv-nonexistent-test-driver" } };
+    ASSERT_TRUE(succeeded(writeFile(source, config.dump())));
+    const auto omitted = refresh();
+    ASSERT_TRUE(succeeded(omitted));
+    EXPECT_THAT(omitted.error, Not(HasSubstr("required DRM nodes are missing")));
+    EXPECT_TRUE(entryExists(specDir / "builtin.json"));
+
+    config["profile"]["drm"]["required"] = false;
+    ASSERT_TRUE(succeeded(writeFile(source, config.dump())));
+    ASSERT_TRUE(succeeded(refresh()));
+    EXPECT_TRUE(entryExists(specDir / "builtin.json"));
+}
+
+TEST_F(CdiDrvRefreshTest, BuiltinRequiredSkipsProfileRegardlessOfEmptyNodes)
+{
+    ASSERT_TRUE(writeBuiltin());
+    const auto source = configDir / "builtin.json";
+    const auto content = readFile(source);
+    ASSERT_TRUE(content);
+    auto config = json::parse(*content);
+    config["profile"]["drm"] = { { "kernelDriver", "ll-cdi-drv-nonexistent-test-driver" },
+                                 { "required", true },
+                                 { "nodes", json::array() } };
+    ASSERT_TRUE(succeeded(writeFile(source, config.dump())));
+    const auto refreshed = refresh();
+    ASSERT_TRUE(succeeded(refreshed));
+    EXPECT_THAT(refreshed.error, HasSubstr("required DRM nodes are missing"));
+    EXPECT_FALSE(entryExists(specDir / "builtin.json"));
+}
+
+TEST_F(CdiDrvRefreshTest, BuiltinSkipsOnlyProfilesInheritingMissingRequiredDrm)
+{
+    const auto source = configDir / "builtin.json";
+    const auto config = json::parse(R"json({
+        "version": "1",
+        "generator": "linglong",
+        "kind": "example.com/test",
+        "profile": {
+            "drm": {"kernelDriver": "ll-cdi-drv-nonexistent-test-driver", "required": true}
+        },
+        "deviceProfile": [
+            {"device": "render", "profile": {"env": ["MODE=render"]}},
+            {"device": "compute", "profile": {"drm": {"nodes": []}, "env": ["MODE=compute"]}}
+        ]
+    })json");
+    ASSERT_TRUE(succeeded(writeFile(source, config.dump())));
+    const auto refreshed = refresh();
+    ASSERT_TRUE(succeeded(refreshed));
+    EXPECT_THAT(refreshed.error,
+                HasSubstr("Skipping CDI device render: required DRM nodes are missing"));
+    EXPECT_THAT(refreshed.error, Not(HasSubstr("Skipping CDI device compute")));
+    const auto specContent = readFile(specDir / "builtin.json");
+    ASSERT_TRUE(specContent);
+    const auto spec = json::parse(*specContent);
+    ASSERT_EQ(spec.at("devices").size(), 1);
+    EXPECT_EQ(spec.at("devices").at(0).at("name"), "compute");
+    EXPECT_EQ(spec.at("devices").at(0).at("containerEdits").at("env"),
+              json::array({ "MODE=compute" }));
+    EXPECT_TRUE(entryExists(cfgDir / "builtin.json"));
+}
+
+TEST_F(CdiDrvRefreshTest, BuiltinSkipsConfigurationWhenAllProfilesInheritMissingRequiredDrm)
+{
+    ASSERT_TRUE(writeCommand());
+    const auto source = configDir / "builtin.json";
+    const auto config = json::parse(R"json({
+        "version": "1",
+        "generator": "linglong",
+        "kind": "example.com/test",
+        "profile": {
+            "drm": {"kernelDriver": "ll-cdi-drv-nonexistent-test-driver", "required": true}
+        },
+        "deviceProfile": [
+            {"device": "render", "profile": {"env": ["MODE=render"]}},
+            {"device": "compute", "profile": {"env": ["MODE=compute"]}}
+        ]
+    })json");
+    ASSERT_TRUE(succeeded(writeFile(source, config.dump())));
+    const auto refreshed = refresh();
+    ASSERT_TRUE(succeeded(refreshed));
+    EXPECT_THAT(refreshed.error,
+                HasSubstr("Skipping CDI device render: required DRM nodes are missing"));
+    EXPECT_THAT(refreshed.error,
+                HasSubstr("Skipping CDI device compute: required DRM nodes are missing"));
+    EXPECT_THAT(refreshed.error, Not(HasSubstr("Skipping CDI source")));
+    EXPECT_FALSE(entryExists(specDir / "builtin.json"));
+    EXPECT_FALSE(entryExists(cfgDir / "builtin.json"));
+    EXPECT_TRUE(entryExists(specDir / "command.yaml"));
+    EXPECT_TRUE(entryExists(cfgDir / "command.json"));
+}
+
+TEST_F(CdiDrvRefreshTest, BuiltinSkipsSynthesizedGlobalProfileWhenRequiredDrmNodesMissing)
+{
+    const auto source = configDir / "builtin.json";
+    const auto config = json::parse(R"json({
+        "version": "1",
+        "generator": "linglong",
+        "kind": "example.com/test",
+        "defaultDevice": "render",
+        "profile": {
+            "drm": {"kernelDriver": "ll-cdi-drv-nonexistent-test-driver", "required": true},
+            "env": ["GLOBAL=present"]
+        }
+    })json");
+    ASSERT_TRUE(succeeded(writeFile(source, config.dump())));
+    const auto refreshed = refresh();
+    ASSERT_TRUE(succeeded(refreshed));
+    EXPECT_THAT(refreshed.error,
+                HasSubstr("Skipping CDI device render: required DRM nodes are missing"));
+    EXPECT_FALSE(entryExists(specDir / "builtin.json"));
+    EXPECT_FALSE(entryExists(cfgDir / "builtin.json"));
+}
+
+TEST_F(CdiDrvRefreshTest, BuiltinKeepsDrmErrorLevelWhenRequiredIsSet)
+{
+    ASSERT_TRUE(writeBuiltin());
+    const auto source = configDir / "builtin.json";
+    const auto content = readFile(source);
+    ASSERT_TRUE(content);
+    auto config = json::parse(*content);
+    config["profile"]["drm"] = { { "kernelDriver", "" }, { "required", true } };
+    ASSERT_TRUE(succeeded(writeFile(source, config.dump())));
+    const auto refreshed = refresh();
+    ASSERT_TRUE(succeeded(refreshed));
+    EXPECT_THAT(refreshed.error, HasSubstr("Skipping CDI device render: empty DRM kernelDriver"));
+    EXPECT_THAT(refreshed.error, Not(HasSubstr("required DRM nodes are missing")));
+    EXPECT_FALSE(entryExists(specDir / "builtin.json"));
+}
+
 TEST_F(CdiDrvRefreshTest, BuiltinRejectsMissingProfileWithAbsentOrEmptyDeviceProfiles)
 {
     auto config = json::parse(R"json({

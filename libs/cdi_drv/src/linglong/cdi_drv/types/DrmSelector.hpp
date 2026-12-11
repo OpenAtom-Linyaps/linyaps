@@ -46,6 +46,11 @@ struct DrmSelector {
 */
 std::optional<std::string> kernelDriver;
 /**
+* Kernel module name to match. If the driver module link is unavailable, the kernel driver
+* name is compared instead. If omitted, do not restrict the kernel module.
+*/
+std::optional<std::string> kernelModule;
+/**
 * DRM node types to include. If omitted, include both types when present. If empty, skip
 * DRM node selection.
 */

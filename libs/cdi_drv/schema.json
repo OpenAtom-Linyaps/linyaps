@@ -139,6 +139,11 @@
                     "type": "string",
                     "minLength": 1
                 },
+                "kernelModule": {
+                    "description": "Kernel module name to match. If the driver module link is unavailable, the kernel driver name is compared instead. If omitted, do not restrict the kernel module.",
+                    "type": "string",
+                    "minLength": 1
+                },
                 "pciIds": {
                     "description": "PCI vendor and device IDs. An asterisk matches any device ID for that vendor. If omitted or empty, do not restrict PCI IDs.",
                     "type": "array",

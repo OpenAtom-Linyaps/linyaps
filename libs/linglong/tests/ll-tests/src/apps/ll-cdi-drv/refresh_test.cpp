@@ -1316,6 +1316,21 @@ TEST_F(CdiDrvRefreshTest, BuiltinInheritsAndOverridesGlobalDrm)
     EXPECT_EQ(edits.at("env"), json::array({ "GLOBAL=present", "MODE=base", "MODE=render" }));
 }
 
+TEST_F(CdiDrvRefreshTest, BuiltinRejectsEmptyDrmKernelModule)
+{
+    ASSERT_TRUE(writeBuiltin());
+    const auto source = configDir / "builtin.json";
+    const auto content = readFile(source);
+    ASSERT_TRUE(content);
+    auto config = json::parse(*content);
+    config["profile"]["drm"] = { { "kernelModule", "" } };
+    ASSERT_TRUE(succeeded(writeFile(source, config.dump())));
+    const auto refreshed = refresh();
+    ASSERT_TRUE(succeeded(refreshed));
+    EXPECT_THAT(refreshed.error, HasSubstr("empty DRM kernelModule"));
+    EXPECT_FALSE(entryExists(specDir / "builtin.json"));
+}
+
 TEST_F(CdiDrvRefreshTest, BuiltinAllowsDrmWithoutKernelDriver)
 {
     ASSERT_TRUE(writeBuiltin());

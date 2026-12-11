@@ -53,6 +53,9 @@ Result<void> validateSelector(const types::DrmSelector &selector)
     if (selector.kernelDriver && selector.kernelDriver->empty()) {
         return LINGLONG_ERR("empty DRM kernelDriver");
     }
+    if (selector.kernelModule && selector.kernelModule->empty()) {
+        return LINGLONG_ERR("empty DRM kernelModule");
+    }
     return LINGLONG_OK;
 }
 
@@ -193,6 +196,19 @@ Result<std::set<std::string>> selectDrmNodes(const types::DrmSelector &selector,
         if (selector.kernelDriver) {
             const auto driver = fs::read_symlink(parent / "driver", ec);
             if (ec || driver.filename() != *selector.kernelDriver) {
+                continue;
+            }
+        }
+        if (selector.kernelModule) {
+            std::error_code moduleEc;
+            const auto module = fs::read_symlink(parent / "driver" / "module", moduleEc);
+            bool matched = !moduleEc && module.filename() == *selector.kernelModule;
+            if (!matched && moduleEc == std::errc::no_such_file_or_directory) {
+                moduleEc.clear();
+                const auto driver = fs::read_symlink(parent / "driver", moduleEc);
+                matched = !moduleEc && driver.filename() == *selector.kernelModule;
+            }
+            if (!matched) {
                 continue;
             }
         }

@@ -83,32 +83,32 @@ processExecBin() {
 }
 
 collectDependsLibs() {
-        #support multiple path, split by ':'
-        declare paths
-        paths=$(echo "$1" | tr ':' ' ')
+        local -a paths=("$@")
 
-        if [[ -z ${paths} ]]; then
+        if [[ ${#paths[@]} -eq 0 || -z "${paths[0]}" ]]; then
                 logErr "No paths provided"
         fi
 
-        filePaths=$(find "${paths}" -type f)
+        local filePathsText
+        filePathsText=$(find "${paths[@]}" -type f)
 
-        IFS=$'\n'
-        for filePath in ${filePaths}; do
-                local has_start
-                # We can't find executable binaries just by mimeType. Some elf files are of type “shared object file” or otherwise
-                # and it also can be executed. Therefore, try to find the executable binary with the symbol “__libc_start_main”
-                has_start="$(nm -D ${filePath} /dev/null 2>&1 | grep "__libc_start_main" || true)"
-                if [[ -n ${has_start} ]]; then
-                        recordPath=$(mktemp)
-                        processExecBin "${filePath}" "${recordPath}"
-                        if [[ -s ${recordPath} ]]; then
-                                records="$(cat $recordPath)"
-                                rm "$recordPath"
-                                logErr "\n$records"
+        if [[ -n "${filePathsText}" ]]; then
+                while IFS= read -r filePath; do
+                        local has_start
+                        # We can't find executable binaries just by mimeType. Some elf files are of type “shared object file” or otherwise
+                        # and it also can be executed. Therefore, try to find the executable binary with the symbol “__libc_start_main”
+                        has_start="$(nm -D "${filePath}" /dev/null 2>&1 | grep "__libc_start_main" || true)"
+                        if [[ -n ${has_start} ]]; then
+                                recordPath=$(mktemp)
+                                processExecBin "${filePath}" "${recordPath}"
+                                if [[ -s ${recordPath} ]]; then
+                                        records="$(cat "${recordPath}")"
+                                        rm "${recordPath}"
+                                        logErr "\n$records"
+                                fi
                         fi
-                fi
-        done
+                done <<<"${filePathsText}"
+        fi
 
         # remove duplicates
         local oldIFS="${IFS}"
@@ -117,11 +117,9 @@ collectDependsLibs() {
 }
 
 main() {
-        declare arg1="$1"
-        if [[ -z ${arg1} ]]; then
+        if [[ $# -eq 0 || -z "$1" ]]; then
                 echo "usage:
-                        ldd-check.sh path
-                        ldd-check.sh [path:...]"
+                        ldd-check.sh [filepath]..."
                 return 0
         fi
 
@@ -133,7 +131,7 @@ main() {
         fi
 
         # Collect the needed dynamic libraries for the specified binaries
-        collectDependsLibs "${arg1}"
+        collectDependsLibs "$@"
 
         # remove all library which from /runtime
         local oldIFS="${IFS}"

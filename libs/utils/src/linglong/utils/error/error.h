@@ -39,6 +39,7 @@ enum class ErrorCode : int {
     AppInstallModuleNotFound = 2009,        // 远程不存在对应模块
     AppInstallErofsNotFound = 2010,         // erofs解压命令不存在
     AppInstallUnsupportedFileFormat = 2011, // 不支持的文件格式
+    AppInstallSquashfsNotFound = 2012,      // squashfs解压命令不存在
     /* 卸载 */
     AppUninstallFailed = 2101,            // 卸载失败
     AppUninstallNotFoundFromLocal = 2102, // 本地不存在对应应用

@@ -38,6 +38,59 @@
 
 namespace linglong::package {
 
+namespace {
+
+bool isInRange(int value, int minimum, int maximum) noexcept
+{
+    return value >= minimum && value <= maximum;
+}
+
+utils::error::Result<void> validateCompressionOptions(api::types::v1::BundleFormat format,
+                                                      std::string_view compressor,
+                                                      const std::optional<int> &level) noexcept
+{
+    LINGLONG_TRACE("validate compression options");
+
+    if (format == api::types::v1::BundleFormat::Erofs) {
+        if (compressor != "lz4" && compressor != "lzma" && compressor != "zstd") {
+            return LINGLONG_ERR(fmt::format("unsupported EROFS compressor: {}", compressor));
+        }
+        if (!level) {
+            return LINGLONG_OK;
+        }
+        if (compressor == "lzma" && (isInRange(*level, 0, 9) || isInRange(*level, 100, 109))) {
+            return LINGLONG_OK;
+        }
+        if (compressor == "zstd" && isInRange(*level, 0, 22)) {
+            return LINGLONG_OK;
+        }
+        return LINGLONG_ERR(
+          fmt::format("compression level {} is not valid for EROFS/{}", *level, compressor));
+    }
+
+    if (format == api::types::v1::BundleFormat::Squashfs) {
+        if (compressor != "gzip" && compressor != "lzo" && compressor != "lz4"
+            && compressor != "lzma" && compressor != "xz" && compressor != "zstd") {
+            return LINGLONG_ERR(fmt::format("unsupported SquashFS compressor: {}", compressor));
+        }
+        if (!level) {
+            return LINGLONG_OK;
+        }
+        if ((compressor == "gzip" || compressor == "lzo") && isInRange(*level, 1, 9)) {
+            return LINGLONG_OK;
+        }
+        if (compressor == "zstd" && isInRange(*level, 1, 22)) {
+            return LINGLONG_OK;
+        }
+        return LINGLONG_ERR(
+          fmt::format("compression level {} is not valid for SquashFS/{}", *level, compressor));
+    }
+
+    return LINGLONG_ERR("unsupported bundle format");
+}
+
+} // namespace
+
 utils::error::Result<void> detail::copyDirectoryForDistributedBundle(
   const std::filesystem::path &source, const std::filesystem::path &destination) noexcept
 {
@@ -625,15 +678,25 @@ utils::error::Result<void> UABPackager::packBundle(UABPackagerMode mode) noexcep
         return ret;
     }
 
+    if (auto validation =
+          validateCompressionOptions(this->bundleFormat, this->compressor, this->compressionLevel);
+        !validation) {
+        return LINGLONG_ERR(validation);
+    }
+
     if (bundleCB) {
         ret = bundleCB(bundleFile, bundleDir);
         if (!ret) {
             return LINGLONG_ERR("bundle error", ret);
         }
-    } else {
+    } else if (bundleFormat == api::types::v1::BundleFormat::Erofs) {
         // https://github.com/erofs/erofs-utils/blob/b526c0d7da46b14f1328594cf1d1b2401770f59b/README#L171-L183
+        auto erofsCompressor = compressor;
+        if (this->compressionLevel) {
+            erofsCompressor += fmt::format(",level={}", *this->compressionLevel);
+        }
         if (auto ret = utils::Cmd("mkfs.erofs")
-                         .exec({ "-z" + compressor,
+                         .exec({ "-z" + erofsCompressor,
                                  "-Efragments,dedupe,ztailpacking",
                                  "-C1048576",
                                  "-b4096", // force 4096 block size, default is page size
@@ -642,6 +705,26 @@ utils::error::Result<void> UABPackager::packBundle(UABPackagerMode mode) noexcep
             !ret) {
             return LINGLONG_ERR(ret);
         }
+    } else if (bundleFormat == api::types::v1::BundleFormat::Squashfs) {
+        std::vector<std::string> args{
+            bundleDir.string(),
+            bundleFile.string(),
+            "-noappend",
+            "-no-progress",
+            "-b",
+            "1M",
+            "-comp",
+            compressor,
+        };
+        if (this->compressionLevel) {
+            args.emplace_back("-Xcompression-level");
+            args.emplace_back(std::to_string(*this->compressionLevel));
+        }
+        if (auto ret = utils::Cmd("mksquashfs").exec(args); !ret) {
+            return LINGLONG_ERR(ret);
+        }
+    } else {
+        return LINGLONG_ERR("unsupported bundle format");
     }
 
     // calculate digest
@@ -662,6 +745,7 @@ utils::error::Result<void> UABPackager::packBundle(UABPackagerMode mode) noexcep
         return LINGLONG_ERR(ret);
     }
     this->meta.sections.bundle = bundleSection;
+    this->meta.sections.bundleFormat = this->bundleFormat;
 
     return LINGLONG_OK;
 }
@@ -714,6 +798,16 @@ void UABPackager::setLoader(std::filesystem::path loader) noexcept
 void UABPackager::setCompressor(std::string compressor) noexcept
 {
     this->compressor = std::move(compressor);
+}
+
+void UABPackager::setCompressionLevel(std::optional<int> level) noexcept
+{
+    this->compressionLevel = level;
+}
+
+void UABPackager::setBundleFormat(api::types::v1::BundleFormat format) noexcept
+{
+    this->bundleFormat = format;
 }
 
 void UABPackager::setDefaultHeader(std::filesystem::path header) noexcept

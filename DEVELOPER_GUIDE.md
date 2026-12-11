@@ -38,6 +38,9 @@ Before building Linglong, ensure the following dependencies are installed:
 For running the unit tests (`ll-tests`) you also need:
 
 - `erofs-utils` (provides `mkfs.erofs`, used by the `LayerPackagerTest` and `UabFileTest` suite setup)
+- `squashfs-tools` (provides `mksquashfs` and `unsquashfs` for SquashFS UAB tests)
+- `libsquashfuse-dev` (provides the static SquashFS FUSE development files)
+- `liblzo2-dev` and `zlib1g-dev` (static dependencies required by the UABX header)
 
 `libgtest-dev` and `libgmock-dev` are only required when `ENABLE_TESTING=ON`, which is the default. To enable Wayland security-context support, also install `libwayland-dev` and `wayland-protocols` and configure with `LINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT=ON`.
 

@@ -30,7 +30,13 @@ ll-builder-export - 导出如意玲珑 layer 或 UAB 文件
 : 指定 UAB 输出文件的路径，与 `--layer` 互斥
 
 **-z, --compressor** _x_
-: 指定压缩算法。支持 `lz4` (UAB 默认), `lzma` (layer 默认), `zstd`
+: 指定压缩算法。两种格式默认都使用 `lz4`；EROFS 还支持 `lzma`、`zstd`，SquashFS 还支持 `gzip`、`lzo`、`lzma`、`xz`、`zstd`
+
+**--compression-level** _N_
+: 指定压缩等级；必须与显式 `-z` 搭配，且仅对部分格式/算法组合有效
+
+**--bundle-format** _FORMAT_
+: 指定 bundle 文件系统格式，支持 `erofs` (默认) 和 `squashfs`
 
 **--icon** _file_
 : 为导出的 UABX 指定图标，必须与 `--uabx` 一起使用
@@ -42,7 +48,7 @@ ll-builder-export - 导出如意玲珑 layer 或 UAB 文件
 : 为导出的 UABX 指定自定义 loader，必须与 `--uabx` 一起使用；未指定时根据包的 `command` 在应用根目录生成 `entry.sh`，并生成指向该入口的默认 loader
 
 **--layer**
-: **(已弃用)** 导出为 layer 文件格式，而不是 UAB；与 `--icon`、`--loader`、`--output`、`--ref` 和 `--modules` 互斥
+: **(已弃用)** 导出为 layer 文件格式，而不是 UAB；与 `--icon`、`--loader`、`--output`、`--ref`、`--modules`、`--bundle-format` 和 `--compression-level` 互斥
 
 **--no-develop**
 : 在导出 layer 文件时不导出 `develop` 模块，必须与 `--layer` 一起使用
@@ -68,6 +74,12 @@ ll-builder export --ref main:org.example.demo/1.0.0.0/x86_64
 
 # 导出 UAB 文件并使用 zstd 压缩
 ll-builder export -z zstd -o my-app-zstd.uab
+
+# 导出 SquashFS 格式的 UAB
+ll-builder export --bundle-format squashfs -z lz4 -o my-app-squashfs.uab
+
+# 指定 SquashFS 压缩等级
+ll-builder export --bundle-format squashfs -z gzip --compression-level 7 -o my-app-gzip.uab
 
 ```
 
@@ -97,7 +109,22 @@ ll-builder export --layer
 
 ## 进阶说明
 
-UAB 和 UABX 都使用 ELF header 加 EROFS bundle 的格式，但用途和内容不同。
+UAB 和 UABX 都使用 ELF header 加只读文件系统 bundle 的格式。bundle 默认使用
+EROFS，也可以通过 `--bundle-format squashfs` 选择 SquashFS。格式信息记录在
+`linglong.meta` 的 `sections.bundleFormat` 字段中；旧 UAB 缺少该字段时按 EROFS 处理。
+
+SquashFS 默认使用 1 MiB 数据块。压缩等级支持范围如下：
+
+| Bundle | 算法 | 等级 |
+|---|---|---|
+| EROFS | `lzma` | `0-9`, `100-109` |
+| EROFS | `zstd` | `0-22` |
+| SquashFS | `gzip` | `1-9` |
+| SquashFS | `lzo` | `1-9` |
+| SquashFS | `zstd` | `1-22` |
+
+`lz4`、SquashFS 的 `xz`，以及 SquashFS 的 `lzma` 不支持数字压缩等级。SquashFS 的
+`lzma` 指已废弃、无内核支持、但可由当前用户态读取路径处理的 LZMA1 格式。
 
 ### Distribution 模式
 

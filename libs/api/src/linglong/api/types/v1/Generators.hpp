@@ -23,6 +23,7 @@
 #include "linglong/api/types/v1/UabMetaInfo.hpp"
 #include "linglong/api/types/v1/Version.hpp"
 #include "linglong/api/types/v1/Sections.hpp"
+#include "linglong/api/types/v1/BundleFormat.hpp"
 #include "linglong/api/types/v1/UabLayer.hpp"
 #include "linglong/api/types/v1/TaskState.hpp"
 #include "linglong/api/types/v1/State.hpp"
@@ -304,6 +305,9 @@ void to_json(json & j, const InteractionMessageType & x);
 
 void from_json(const json & j, State & x);
 void to_json(json & j, const State & x);
+
+void from_json(const json & j, BundleFormat & x);
+void to_json(json & j, const BundleFormat & x);
 
 void from_json(const json & j, Version & x);
 void to_json(json & j, const Version & x);
@@ -1491,12 +1495,16 @@ j["minified"] = x.minified;
 
 inline void from_json(const json & j, Sections& x) {
 x.bundle = j.at("bundle").get<std::string>();
+x.bundleFormat = get_stack_optional<BundleFormat>(j, "bundleFormat");
 x.icon = get_stack_optional<std::string>(j, "icon");
 }
 
 inline void to_json(json & j, const Sections & x) {
 j = json::object();
 j["bundle"] = x.bundle;
+if (x.bundleFormat) {
+j["bundleFormat"] = x.bundleFormat;
+}
 if (x.icon) {
 j["icon"] = x.icon;
 }
@@ -1828,6 +1836,20 @@ case State::Queued: j = "Queued"; break;
 case State::Succeed: j = "Succeed"; break;
 case State::Unknown: j = "Unknown"; break;
 default: throw std::runtime_error("Unexpected value in enumeration \"State\": " + std::to_string(static_cast<int>(x)));
+}
+}
+
+inline void from_json(const json & j, BundleFormat & x) {
+if (j == "erofs") x = BundleFormat::Erofs;
+else if (j == "squashfs") x = BundleFormat::Squashfs;
+else { throw std::runtime_error("Input JSON does not conform to schema!"); }
+}
+
+inline void to_json(json & j, const BundleFormat & x) {
+switch (x) {
+case BundleFormat::Erofs: j = "erofs"; break;
+case BundleFormat::Squashfs: j = "squashfs"; break;
+default: throw std::runtime_error("Unexpected value in enumeration \"BundleFormat\": " + std::to_string(static_cast<int>(x)));
 }
 }
 

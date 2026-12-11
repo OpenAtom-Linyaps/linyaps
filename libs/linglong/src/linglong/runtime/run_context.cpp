@@ -1120,18 +1120,53 @@ utils::error::Result<void> RunContext::fillExtraAppMounts(generator::ContainerCf
 
             auto bindInnerMount =
               [&applicationMounts, &bundlePath](
-                const api::types::v1::ApplicationConfigurationPermissionsInnerBind &bind) {
-                  const std::filesystem::path source = bind.source;
-                  applicationMounts.push_back(ocppi::runtime::config::types::Mount{
-                    .destination = bind.destination,
-                    .gidMappings = {},
-                    .options = { { "rbind" } },
-                    .source = bundlePath / "rootfs"
-                      / (source.is_absolute() ? source.relative_path() : source),
-                    .type = "bind",
-                    .uidMappings = {},
-                  });
-              };
+                const api::types::v1::ApplicationConfigurationPermissionsInnerBind &bind)
+              -> utils::error::Result<void> {
+                LINGLONG_TRACE("normalize inner bind source");
+
+                const std::filesystem::path source = bind.source;
+                const std::filesystem::path rootfs = bundlePath / "rootfs";
+
+                std::error_code ec;
+                const auto canonicalRootfs = std::filesystem::weakly_canonical(rootfs, ec);
+                if (ec) {
+                    return LINGLONG_ERR("failed to canonicalize inner bind rootfs "
+                                          + rootfs.string(),
+                                        ec);
+                }
+
+                const auto relativeSource = source.is_absolute() ? source.relative_path() : source;
+                const auto canonicalSource =
+                  std::filesystem::weakly_canonical(canonicalRootfs / relativeSource, ec);
+                if (ec) {
+                    return LINGLONG_ERR("failed to canonicalize inner bind source "
+                                          + source.string(),
+                                        ec);
+                }
+
+                const auto relative = canonicalSource.lexically_relative(canonicalRootfs);
+                if (relative.empty() || relative == ".") {
+                    return LINGLONG_ERR("inner bind source must not be empty or the rootfs "
+                                        "itself: "
+                                        + bind.source);
+                }
+                for (const auto &component : relative) {
+                    if (component == "..") {
+                        return LINGLONG_ERR("inner bind source escapes rootfs: " + bind.source);
+                    }
+                }
+
+                applicationMounts.push_back(ocppi::runtime::config::types::Mount{
+                  .destination = bind.destination,
+                  .gidMappings = {},
+                  .options = { { "rbind" } },
+                  .source = rootfs / relative,
+                  .type = "bind",
+                  .uidMappings = {},
+                });
+
+                return LINGLONG_OK;
+            };
 
             const auto &perm = info.permissions;
             if (perm->binds) {
@@ -1141,7 +1176,12 @@ utils::error::Result<void> RunContext::fillExtraAppMounts(generator::ContainerCf
 
             if (perm->innerBinds) {
                 const auto &innerBinds = perm->innerBinds;
-                std::for_each(innerBinds->cbegin(), innerBinds->cend(), bindInnerMount);
+                for (const auto &bind : *innerBinds) {
+                    auto res = bindInnerMount(bind);
+                    if (!res) {
+                        return res;
+                    }
+                }
             }
 
             builder.addExtraMounts(applicationMounts);

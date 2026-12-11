@@ -37,6 +37,7 @@ namespace {
 
 using RuntimeLayer = linglong::runtime::RuntimeLayer;
 using ResolveOptions = linglong::runtime::ResolveOptions;
+using InnerBind = linglong::api::types::v1::ApplicationConfigurationPermissionsInnerBind;
 
 auto makeTempLayerDir(const std::filesystem::path &parent, std::string_view prefix)
   -> utils::error::Result<package::TempLayerDir>
@@ -139,6 +140,109 @@ protected:
     std::unique_ptr<TempDir> tempDir;
     std::unique_ptr<MockRepo> repo;
 };
+
+struct InnerBindFillResult
+{
+    utils::error::Result<void> fillResult;
+    std::optional<std::vector<ocppi::runtime::config::types::Mount>> mounts;
+};
+
+auto fillContextWithInnerBinds(MockRepo &repo,
+                               const std::filesystem::path &tempRoot,
+                               std::vector<InnerBind> innerBinds) -> InnerBindFillResult
+{
+    LINGLONG_TRACE("fill context with inner binds");
+
+    auto appRef = package::Reference::parse("stable:org.example.runnable/1.0.0/x86_64");
+    auto runtimeRef = package::Reference::parse("stable:org.deepin.runtime/23.0.0/x86_64");
+    auto baseRef = package::Reference::parse("stable:org.deepin.base/23.0.0/x86_64");
+    if (!appRef || !runtimeRef || !baseRef) {
+        return { LINGLONG_ERR("failed to parse test references"), std::nullopt };
+    }
+
+    api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.info.id = "org.example.runnable";
+    appItem.info.version = "1.0.0";
+    appItem.info.kind = "app";
+    appItem.info.channel = "stable";
+    appItem.info.arch = { std::string{ "x86_64" } };
+    appItem.info.base = "org.deepin.base/23.0.0";
+    appItem.info.runtime = "org.deepin.runtime/23.0.0";
+    appItem.info.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .innerBinds = std::move(innerBinds),
+    };
+
+    api::types::v1::RepositoryCacheLayersItem runtimeItem;
+    runtimeItem.info.id = "org.deepin.runtime";
+    runtimeItem.info.version = "23.0.0";
+    runtimeItem.info.kind = "runtime";
+    runtimeItem.info.channel = "stable";
+    runtimeItem.info.arch = { std::string{ "x86_64" } };
+    runtimeItem.info.base = "org.deepin.base/23.0.0";
+
+    api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.info.id = "org.deepin.base";
+    baseItem.info.version = "23.0.0";
+    baseItem.info.kind = "base";
+    baseItem.info.channel = "stable";
+    baseItem.info.arch = { std::string{ "x86_64" } };
+
+    EXPECT_CALL(repo, getLayerItem(*appRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(repo, clearReferenceLocal(testing::_, testing::_))
+      .WillOnce(Return(*runtimeRef))
+      .WillOnce(Return(*baseRef));
+    EXPECT_CALL(repo, getLayerItem(*runtimeRef, testing::_)).WillOnce(Return(runtimeItem));
+    EXPECT_CALL(repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+
+    const auto appDir = tempRoot / "app";
+    const auto runtimeDir = tempRoot / "runtime";
+    const auto baseDir = tempRoot / "base";
+    const auto bundlePath = tempRoot / "bundle";
+    package::LayerDir appLayerDir(appDir);
+    package::LayerDir runtimeLayerDir(runtimeDir);
+    package::LayerDir baseLayerDir(baseDir);
+    EXPECT_CALL(repo, getMergedModuleDir(*appRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(appLayerDir)));
+    EXPECT_CALL(repo, getMergedModuleDir(*runtimeRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(runtimeLayerDir)));
+    EXPECT_CALL(repo, getMergedModuleDir(*baseRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(baseLayerDir)));
+
+    std::filesystem::create_directories(appDir / "files");
+    std::filesystem::create_directories(runtimeDir / "files");
+    std::filesystem::create_directories(baseDir / "files");
+    std::filesystem::create_directories(bundlePath / "rootfs");
+
+    RunContext context(repo);
+    auto resolved = context.resolve(*appRef);
+    if (!resolved) {
+        return { std::move(resolved), std::nullopt };
+    }
+
+    generator::ContainerCfgBuilder builder;
+    builder.setAppId("org.example.runnable").setBundlePath(bundlePath).disablePatch();
+
+    auto filled = context.fillContextCfg(builder, bundlePath);
+    if (!filled) {
+        return { std::move(filled), std::nullopt };
+    }
+
+    auto built = builder.build();
+    if (!built) {
+        return { std::move(built), std::nullopt };
+    }
+
+    return { utils::error::Result<void>{}, builder.getConfig().mounts };
+}
+
+auto findMount(const std::vector<ocppi::runtime::config::types::Mount> &mounts,
+               const std::string &destination) -> const ocppi::runtime::config::types::Mount *
+{
+    auto iter = std::find_if(mounts.cbegin(), mounts.cend(), [&destination](const auto &mount) {
+        return mount.destination == destination;
+    });
+    return iter == mounts.cend() ? nullptr : &*iter;
+}
 
 TEST(RunContextBuildModules, UsesExactBaseAndRuntimeModulesIncludingLegacyMainModule)
 {
@@ -1949,6 +2053,70 @@ TEST_F(RunContextTest, FillContextCfgAppliesPermissionsEnvironmentAndDisplayHint
 
     auto unresolved = runtime::RunContext(*repo).fillContextCfg(builder, tempDir->path());
     EXPECT_FALSE(unresolved.has_value());
+}
+
+TEST_F(RunContextTest, FillContextCfgNormalizesInnerBindSources)
+{
+    const auto bundlePath = tempDir->path() / "bundle";
+
+    auto checkSource = [this, &bundlePath](const std::string &source,
+                                           const std::filesystem::path &expectedRelative) {
+        SCOPED_TRACE(source);
+
+        auto outcome = fillContextWithInnerBinds(
+          *repo,
+          tempDir->path(),
+          { InnerBind{ .destination = "/etc/config", .source = source } });
+        ASSERT_TRUE(outcome.fillResult) << outcome.fillResult.error().message();
+        ASSERT_TRUE(outcome.mounts.has_value());
+
+        const auto *mount = findMount(*outcome.mounts, "/etc/config");
+        ASSERT_NE(mount, nullptr);
+        ASSERT_TRUE(mount->source.has_value());
+        EXPECT_EQ(*mount->source, (bundlePath / "rootfs" / expectedRelative).string());
+    };
+
+    checkSource("/usr/share/config", "usr/share/config");
+    checkSource("usr/share/config", "usr/share/config");
+    checkSource("usr/../etc/config", "etc/config");
+    checkSource("usr/share/not-exist", "usr/share/not-exist");
+}
+
+TEST_F(RunContextTest, FillContextCfgRejectsInnerBindEscapes)
+{
+    auto expectFailure = [this](const std::string &source, const std::string &message) {
+        SCOPED_TRACE(source);
+
+        auto outcome = fillContextWithInnerBinds(
+          *repo,
+          tempDir->path(),
+          { InnerBind{ .destination = "/etc/config", .source = source } });
+        ASSERT_FALSE(outcome.fillResult);
+        EXPECT_THAT(outcome.fillResult.error().message(), ::testing::HasSubstr(message));
+        EXPECT_FALSE(outcome.mounts.has_value());
+    };
+
+    expectFailure("../../etc/passwd", "escapes rootfs");
+    expectFailure("/../etc/passwd", "escapes rootfs");
+    expectFailure("", "must not be empty or the rootfs itself");
+    expectFailure("/", "must not be empty or the rootfs itself");
+}
+
+TEST_F(RunContextTest, FillContextCfgRejectsInnerBindSymlinkEscape)
+{
+    const auto rootfs = tempDir->path() / "bundle" / "rootfs";
+    const auto outside = tempDir->path() / "outside";
+    std::filesystem::create_directories(rootfs);
+    std::filesystem::create_directories(outside);
+    std::filesystem::create_directory_symlink(outside, rootfs / "escape");
+
+    auto outcome = fillContextWithInnerBinds(
+      *repo,
+      tempDir->path(),
+      { InnerBind{ .destination = "/etc/config", .source = "escape/passwd" } });
+    ASSERT_FALSE(outcome.fillResult);
+    EXPECT_THAT(outcome.fillResult.error().message(), ::testing::HasSubstr("escapes rootfs"));
+    EXPECT_FALSE(outcome.mounts.has_value());
 }
 
 TEST_F(RunContextTest, resolveRunnableRejectsMalformedRuntime)

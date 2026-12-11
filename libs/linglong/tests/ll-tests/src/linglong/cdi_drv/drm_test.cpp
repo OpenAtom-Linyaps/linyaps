@@ -36,7 +36,8 @@ protected:
                  const std::string &driver = "i915",
                  const std::string &vendor = "0x8086\n",
                  const std::string &device = "0x1234\n",
-                 const std::string &subsystem = "pci")
+                 const std::string &subsystem = "pci",
+                 const std::string &module = "")
     {
         const auto parent = temporary.path() / "devices" / name;
         ASSERT_TRUE(fs::create_directories(parent));
@@ -44,8 +45,15 @@ protected:
         fs::create_directory_symlink(parent, classDirectory / name / "device");
         fs::create_symlink(fs::path("/sys/bus") / subsystem, parent / "subsystem");
         if (!driver.empty()) {
-            fs::create_symlink(fs::path("/sys/bus") / subsystem / "drivers" / driver,
-                               parent / "driver");
+            if (module.empty()) {
+                fs::create_symlink(fs::path("/sys/bus") / subsystem / "drivers" / driver,
+                                   parent / "driver");
+            } else {
+                const auto driverDirectory = temporary.path() / "drivers" / name / driver;
+                ASSERT_TRUE(fs::create_directories(driverDirectory));
+                fs::create_symlink(fs::path("/sys/module") / module, driverDirectory / "module");
+                fs::create_symlink(driverDirectory, parent / "driver");
+            }
         }
         ASSERT_TRUE(writeFile(parent / "vendor", vendor));
         ASSERT_TRUE(writeFile(parent / "device", device));
@@ -143,6 +151,74 @@ TEST_F(DrmNodesSysfsTest, MatchesPciWithoutDriverAndLeavesEmptyRulesUnrestricted
     const auto unbound = drmNodesSysfs(selector, classDirectory, deviceDirectory);
     ASSERT_TRUE(unbound);
     EXPECT_TRUE(unbound->empty());
+}
+
+TEST_F(DrmNodesSysfsTest, FiltersByKernelModuleWhenDriverNameDiffers)
+{
+    addNode("card0", "nvidia-drm", "0x10de\n", "0x1234\n", "pci", "nvidia_drm");
+    DrmSelector selector{};
+    selector.kernelModule = "nvidia_drm";
+    const auto matched = drmNodesSysfs(selector, classDirectory, deviceDirectory);
+    ASSERT_TRUE(matched);
+    EXPECT_EQ(*matched, paths({ "card0" }));
+
+    selector.kernelModule = "nvidia-drm";
+    const auto driverName = drmNodesSysfs(selector, classDirectory, deviceDirectory);
+    ASSERT_TRUE(driverName);
+    EXPECT_TRUE(driverName->empty());
+}
+
+TEST_F(DrmNodesSysfsTest, FallsBackToDriverNameWhenModuleLinkIsMissing)
+{
+    addNode("card0", "i915");
+    DrmSelector selector{};
+    selector.kernelModule = "i915";
+    const auto fallback = drmNodesSysfs(selector, classDirectory, deviceDirectory);
+    ASSERT_TRUE(fallback);
+    EXPECT_EQ(*fallback, paths({ "card0" }));
+
+    selector.kernelModule = "xe";
+    const auto mismatch = drmNodesSysfs(selector, classDirectory, deviceDirectory);
+    ASSERT_TRUE(mismatch);
+    EXPECT_TRUE(mismatch->empty());
+}
+
+TEST_F(DrmNodesSysfsTest, DoesNotFallBackWhenModuleExistsAndDiffers)
+{
+    addNode("card0", "foo", "0x8086\n", "0x1234\n", "pci", "bar");
+    DrmSelector selector{};
+    selector.kernelModule = "foo";
+    const auto result = drmNodesSysfs(selector, classDirectory, deviceDirectory);
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->empty());
+}
+
+TEST_F(DrmNodesSysfsTest, CombinesKernelModuleWithDriverAndPciFilters)
+{
+    addNode("card0", "i915", "0x8086\n", "0x1234\n", "pci", "i915");
+    addNode("card1", "i915", "0x8086\n", "0x5678\n", "pci", "i915");
+    addNode("card2", "xe", "0x8086\n", "0x1234\n", "pci", "xe");
+    DrmSelector selector{};
+    selector.kernelDriver = "i915";
+    selector.kernelModule = "i915";
+    selector.pciIDS = std::vector<std::string>{ "8086:1234" };
+    const auto exact = drmNodesSysfs(selector, classDirectory, deviceDirectory);
+    ASSERT_TRUE(exact);
+    EXPECT_EQ(*exact, paths({ "card0" }));
+
+    selector.kernelModule = "xe";
+    const auto mismatch = drmNodesSysfs(selector, classDirectory, deviceDirectory);
+    ASSERT_TRUE(mismatch);
+    EXPECT_TRUE(mismatch->empty());
+}
+
+TEST_F(DrmNodesSysfsTest, RejectsEmptyKernelModule)
+{
+    addNode("card0");
+    DrmSelector selector{};
+    selector.kernelModule = "";
+    const auto result = drmNodesSysfs(selector, classDirectory, deviceDirectory);
+    ASSERT_FALSE(result);
 }
 
 TEST_F(DrmNodesSysfsTest, SkipsMissingAttributesAndBrokenClassLinks)

@@ -322,11 +322,12 @@ The builtin generator requires `kind` and either `profile` or a nonempty `device
 | Field | Rule |
 | --- | --- |
 | `kernelDriver` | Optional; filters by kernel driver name when present |
+| `kernelModule` | Optional; filters by an exact kernel module name, falling back to the driver name when the module link is missing |
 | `pciIds` | Optional or empty for unrestricted IDs. Supports `1234:5678` and `1234:*`; entries are alternative matches |
 | `nodes` | An array containing `render` and/or `primary`. Omission selects both; an empty array skips DRM node selection |
 | `required` | Optional, defaults to `false`. When true, a profile that matches no DRM node is skipped |
 
-When both driver and PCI filters are provided, both must match. Multiple matching nodes can belong to one CDI device. With `required: true`, a profile that matches no DRM node is skipped while the other profiles continue; if every profile is skipped, no artifacts are emitted. A selector in the top-level `profile` is inherited by device profiles. Node enumeration failures skip the corresponding device.
+`kernelModule` is taken from the module name of the `/sys/class/drm/<node>/device/driver/module` link; if that link is missing, the driver name from the `driver` link is compared instead. The module name is compared exactly, without `-`/`_` normalization. When `kernelDriver`, `kernelModule`, and `pciIds` are all provided, every condition must match. Multiple matching nodes can belong to one CDI device. With `required: true`, a profile that matches no DRM node is skipped while the other profiles continue; if every profile is skipped, no artifacts are emitted. A selector in the top-level `profile` is inherited by device profiles. Node enumeration failures skip the corresponding device.
 
 Device and mount paths follow these rules:
 

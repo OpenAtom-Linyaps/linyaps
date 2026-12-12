@@ -1196,8 +1196,18 @@ TEST_F(RealRepoTest, RepairRecreatesMissingLayersAndReexportsAppWrapper)
 // copy even when the new checkout has not reached its final name.
 TEST_F(RealRepoTest, RepairRestoresBackupWhenTargetIsMissing)
 {
-    auto item = repo->getLayerItem(*appRef, "binary");
+    auto wrapperRef = importLayer("com.example.wrapper",
+                                  "1.0.0",
+                                  "app",
+                                  "binary",
+                                  { "files/usr/bin/hello" },
+                                  std::vector<std::string>{ "/usr/bin/hello" });
+    ASSERT_TRUE(wrapperRef.has_value());
+    auto item = repo->getLayerItem(*wrapperRef, "binary");
     ASSERT_TRUE(item.has_value()) << item.error().message();
+    ASSERT_TRUE(fs::create_directory(repoRoot / "entries"));
+    const auto wrapper = repoRoot / "entries/bin/com.example.wrapper";
+    ASSERT_FALSE(fs::exists(wrapper));
 
     std::error_code ec;
     const auto layerDir = repoRoot / "layers" / item->commit;
@@ -1214,12 +1224,15 @@ TEST_F(RealRepoTest, RepairRestoresBackupWhenTargetIsMissing)
     EXPECT_TRUE(fs::exists(layerDir / "recovery-marker"));
     EXPECT_TRUE(fs::exists(layerDir / "info.json"));
     EXPECT_FALSE(fs::exists(backup));
+    EXPECT_TRUE(fs::is_symlink(wrapper));
+    EXPECT_TRUE(fs::is_regular_file(wrapper));
 
     repo.reset();
     reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
     ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
     repo = std::move(*reopened);
     EXPECT_TRUE(fs::exists(layerDir / "recovery-marker"));
+    EXPECT_TRUE(fs::is_regular_file(wrapper));
 }
 
 // The temporary directories of the deployment must not pile up, and the layers

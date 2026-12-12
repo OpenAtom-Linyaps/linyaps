@@ -786,10 +786,9 @@ utils::error::Result<void> OSTreeRepo::deployLayer(const std::string &commit,
 //     ostree repository, so the layer is deployed again instead of leaving the
 //     application unusable.
 //
-// When the entries tree already exists, the entries of a redeployed layer are
-// exported again as well: the export step rewrites desktop and service files
-// inside the layer directory, and a deployment done directly from the commit
-// does not contain those rewritten files.
+// Re-export recovered layers when the entries tree exists. A fresh checkout
+// lacks rewritten desktop files, and restoring a backup cannot recover
+// wrappers stored outside the layer.
 utils::error::Result<void> OSTreeRepo::repairLayers() noexcept
 {
     LINGLONG_TRACE("repair the deployed layers");
@@ -824,6 +823,7 @@ utils::error::Result<void> OSTreeRepo::repairLayers() noexcept
 
     for (const auto &item : items) {
         const auto layerDir = this->layerPath(item.commit);
+        bool restored = false;
         if (!std::filesystem::exists(layerDir, ec) && !ec) {
             const auto backupPrefix = fmt::format(".old-{}-", item.commit);
             for (const auto &leftover : leftovers) {
@@ -840,27 +840,30 @@ utils::error::Result<void> OSTreeRepo::repairLayers() noexcept
                 if (auto syncError = syncCheckout(layersDir, false); syncError) {
                     return LINGLONG_ERR("failed to sync the restored layer", syncError);
                 }
+                restored = true;
                 break;
             }
         }
         if (ec) {
             return LINGLONG_ERR(fmt::format("failed to check {}", layerDir), ec);
         }
-        if (isCompleteLayer(layerDir, item.info)) {
-            continue;
-        }
+        if (!restored) {
+            if (isCompleteLayer(layerDir, item.info)) {
+                continue;
+            }
 
-        LogW("the deployed layer {} of {} is incomplete, deploying it again from {}",
-             item.commit,
-             item.info.id,
-             item.repo);
-
-        auto deployed = this->deployLayer(item.commit, layerDir);
-        if (!deployed) {
-            LogE("failed to deploy the layer {} again: {}",
+            LogW("the deployed layer {} of {} is incomplete, deploying it again from {}",
                  item.commit,
-                 deployed.error().message());
-            continue;
+                 item.info.id,
+                 item.repo);
+
+            auto deployed = this->deployLayer(item.commit, layerDir);
+            if (!deployed) {
+                LogE("failed to deploy the layer {} again: {}",
+                     item.commit,
+                     deployed.error().message());
+                continue;
+            }
         }
 
         const auto entriesDir = this->getEntriesDir();

@@ -37,7 +37,7 @@ ll-builder build
 2. Export as UAB format:
 
 ```bash
-ll-builder export --type=uab
+ll-builder export
 ```
 
 3. The generated UAB file will be saved in the current directory, with the file name format: `{app-id}_{version}_{arch}.uab`
@@ -64,10 +64,16 @@ You can directly distribute the generated UAB file to users through the followin
 
 ### Method 2: Repository Publishing
 
-Upload the UAB file to the Linyaps repository:
+Publish the built application modules to the configured default Linyaps repository. This does not upload the exported `.uab` file:
 
 ```bash
-ll-builder push --repo=your-repo
+ll-builder push
+```
+
+To publish to a different repository, provide its URL and name:
+
+```bash
+ll-builder push --repo-url https://repo.example.com --repo-name your-repo
 ```
 
 ### Method 3: App Store Publishing
@@ -99,7 +105,7 @@ ll-cli list
 ### Update Applications
 
 ```bash
-ll-cli update your-app-id
+ll-cli upgrade your-app-id
 ```
 
 ### Uninstall Applications

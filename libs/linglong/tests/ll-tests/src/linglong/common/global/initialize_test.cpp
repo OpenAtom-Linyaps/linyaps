@@ -38,23 +38,21 @@ TEST(ApplicationInitialize, RunsWithoutCrashing)
     SUCCEED();
 }
 
-TEST(ApplicationInitialize, IgnoresSigPipe)
+TEST(ApplicationInitialize, PreservesSigPipeDisposition)
 {
-    // Cmd::exec writes into pipes whose reader can vanish at any moment, for
-    // example an executable OCI config patch that exits without draining its
-    // input. Keeping the default disposition would terminate the application
-    // from inside write(2) instead of letting it observe EPIPE.
-    struct sigaction restore{};
-    restore.sa_handler = SIG_DFL;
-    sigemptyset(&restore.sa_mask);
-    restore.sa_flags = 0;
-    ASSERT_EQ(sigaction(SIGPIPE, &restore, nullptr), 0);
+    // The test runner may have inherited SIG_IGN, which would hide a global override.
+    struct sigaction action{};
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    struct sigaction previous{};
+    ASSERT_EQ(sigaction(SIGPIPE, &action, &previous), 0);
 
     applicationInitialize();
 
     struct sigaction current{};
-    ASSERT_EQ(sigaction(SIGPIPE, nullptr, &current), 0);
-    EXPECT_EQ(current.sa_handler, SIG_IGN);
+    EXPECT_EQ(sigaction(SIGPIPE, nullptr, &current), 0);
+    EXPECT_EQ(sigaction(SIGPIPE, &previous, nullptr), 0);
+    EXPECT_EQ(current.sa_handler, SIG_DFL);
 }
 
 TEST(InitLogSystem, ParsesEnvironment)

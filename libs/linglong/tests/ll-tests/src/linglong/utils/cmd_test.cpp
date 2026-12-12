@@ -432,6 +432,8 @@ TEST(command, PartialStdinReadIsRepeatable)
 
 TEST(command, ExecKeepsFileDescriptorsStable)
 {
+    using linglong::utils::Cmd;
+
     const auto countOpenFds = []() -> std::size_t {
         std::size_t count = 0;
         std::error_code ec;
@@ -445,21 +447,20 @@ TEST(command, ExecKeepsFileDescriptorsStable)
 
     // Warm up first: the very first exec() may create descriptors that are kept
     // around (locale or resolver state), which would distort the baseline.
-    ASSERT_TRUE(linglong::utils::Cmd("cat").toStdin("warmup").exec().has_value());
+    ASSERT_TRUE(Cmd("cat").toStdin("warmup").exec().has_value());
 
     const auto baseline = countOpenFds();
     for (int i = 0; i < 16; ++i) {
         // ordinary round trip
-        auto drained = linglong::utils::Cmd("cat").toStdin(std::string(8192, 'x')).exec();
+        auto drained = Cmd("cat").toStdin(std::string(8192, 'x')).exec();
         ASSERT_TRUE(drained.has_value()) << drained.error().message();
 
         // child that stops reading: exercises the in-loop close of the write end
-        auto broken =
-          linglong::utils::Cmd("sh").toStdin(std::string(1 << 20, 'y')).exec({ "-c", "exit 0" });
+        auto broken = Cmd("sh").toStdin(std::string(1 << 20, 'y')).exec({ "-c", "exit 0" });
         ASSERT_TRUE(broken.has_value()) << broken.error().message();
 
         // no input at all: the write end is closed before the loop even starts
-        auto empty = linglong::utils::Cmd("cat").toStdin("").exec();
+        auto empty = Cmd("cat").toStdin("").exec();
         ASSERT_TRUE(empty.has_value()) << empty.error().message();
     }
 

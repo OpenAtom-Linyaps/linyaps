@@ -1127,6 +1127,42 @@ TEST_F(RealRepoTest, RepairRedeploysLayersWithEmptyOrTruncatedMetadata)
     EXPECT_EQ(restoredRuntime->id, runtime->info.id);
 }
 
+TEST_F(RealRepoTest, RepairRedeploysLayerWithMismatchedKind)
+{
+    auto app = repo->getLayerItem(*appRef, "binary");
+    ASSERT_TRUE(app.has_value()) << app.error().message();
+    const auto layer = repoRoot / "layers" / app->commit;
+    auto metadata = app->info;
+    metadata.kind = "runtime";
+    // Unlink first so writing the damaged metadata cannot modify a hard-linked OSTree object.
+    ASSERT_TRUE(fs::remove(layer / "info.json"));
+    std::ofstream(layer / "info.json") << nlohmann::json(metadata).dump();
+    auto damaged = LayerDir(layer).info();
+    ASSERT_TRUE(damaged.has_value()) << damaged.error().message();
+    ASSERT_EQ(damaged->kind, "runtime");
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    auto restored = LayerDir(layer).info();
+    ASSERT_TRUE(restored.has_value()) << restored.error().message();
+    EXPECT_EQ(restored->kind, "app");
+}
+
+TEST_F(RealRepoTest, RepairRedeploysLayerWithValidMetadataButMissingPayload)
+{
+    auto runtime = repo->getLayerItem(*runtimeRef, "binary");
+    ASSERT_TRUE(runtime.has_value()) << runtime.error().message();
+    const auto layer = repoRoot / "layers" / runtime->commit;
+    ASSERT_GT(fs::remove_all(layer / "files"), 0U);
+    ASSERT_TRUE(LayerDir(layer).info().has_value());
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    EXPECT_TRUE(fs::is_regular_file(layer / "files/usr/lib/libruntime.so"));
+}
+
 TEST_F(RealRepoTest, RepairRecreatesMissingLayersAndReexportsAppWrapper)
 {
     auto wrapperRef = importLayer("com.example.wrapper",

@@ -148,7 +148,9 @@ bool isCompleteLayer(const std::filesystem::path &path,
         return false;
     }
     auto info = layer.info();
-    return info && info->id == expected.id && info->version == expected.version
+    // Entry export uses the cached kind, so the checkout must agree on whether this is an app.
+    return info && info->kind == expected.kind && info->id == expected.id
+      && info->version == expected.version
       && info->channel == expected.channel && info->arch == expected.arch
       && info->packageInfoV2Module == expected.packageInfoV2Module;
 }

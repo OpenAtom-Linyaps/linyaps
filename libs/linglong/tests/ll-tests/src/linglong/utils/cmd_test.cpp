@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2024 - 2026 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2024-2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
@@ -395,6 +395,75 @@ TEST(command, TimeoutTerminatesDescendantHoldingStdout)
     if (stopped) {
         descendant = -1;
     }
+}
+
+TEST(command, EarlyStdinClosureAllowsNextCommand)
+{
+    const std::string payload(1 << 20, 'A');
+    auto ret = linglong::utils::Cmd("sh").toStdin(payload).exec({ "-c", "exit 0" });
+    ASSERT_TRUE(ret.has_value()) << ret.error().message();
+    EXPECT_TRUE(ret->empty());
+
+    auto after = linglong::utils::Cmd("cat").toStdin("still alive").exec();
+    ASSERT_TRUE(after.has_value()) << after.error().message();
+    EXPECT_EQ(*after, "still alive");
+}
+
+TEST(command, EarlyStdinClosureKeepsExitCodeAndOutput)
+{
+    const std::string payload(1 << 20, 'B');
+    auto ret = linglong::utils::Cmd("sh").toStdin(payload).exec({ "-c", "echo partial; exit 7" });
+
+    ASSERT_FALSE(ret.has_value());
+    const auto message = ret.error().message();
+    EXPECT_NE(message.find("exit code 7"), std::string::npos) << message;
+    EXPECT_NE(message.find("partial"), std::string::npos) << message;
+}
+
+TEST(command, PartialStdinReadIsRepeatable)
+{
+    const std::string payload(1 << 20, 'C');
+    for (int i = 0; i < 3; ++i) {
+        auto ret = linglong::utils::Cmd("head").toStdin(payload).exec({ "-c", "1" });
+        ASSERT_TRUE(ret.has_value()) << ret.error().message();
+        EXPECT_EQ(*ret, "C") << "iteration " << i;
+    }
+}
+
+TEST(command, ExecKeepsFileDescriptorsStable)
+{
+    const auto countOpenFds = []() -> std::size_t {
+        std::size_t count = 0;
+        std::error_code ec;
+        for (const auto &entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+            static_cast<void>(entry);
+            ++count;
+        }
+        EXPECT_FALSE(ec) << "cannot inspect /proc/self/fd: " << ec.message();
+        return count;
+    };
+
+    // Warm up first: the very first exec() may create descriptors that are kept
+    // around (locale or resolver state), which would distort the baseline.
+    ASSERT_TRUE(linglong::utils::Cmd("cat").toStdin("warmup").exec().has_value());
+
+    const auto baseline = countOpenFds();
+    for (int i = 0; i < 16; ++i) {
+        // ordinary round trip
+        auto drained = linglong::utils::Cmd("cat").toStdin(std::string(8192, 'x')).exec();
+        ASSERT_TRUE(drained.has_value()) << drained.error().message();
+
+        // child that stops reading: exercises the in-loop close of the write end
+        auto broken =
+          linglong::utils::Cmd("sh").toStdin(std::string(1 << 20, 'y')).exec({ "-c", "exit 0" });
+        ASSERT_TRUE(broken.has_value()) << broken.error().message();
+
+        // no input at all: the write end is closed before the loop even starts
+        auto empty = linglong::utils::Cmd("cat").toStdin("").exec();
+        ASSERT_TRUE(empty.has_value()) << empty.error().message();
+    }
+
+    EXPECT_EQ(baseline, countOpenFds());
 }
 
 } // namespace

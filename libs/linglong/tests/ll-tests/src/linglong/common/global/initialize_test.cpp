@@ -10,6 +10,8 @@
 #include "linglong/utils/env.h"
 #include "linglong/utils/finally/finally.h"
 
+#include <csignal>
+
 using namespace linglong::common::global;
 using linglong::utils::EnvironmentVariableGuard;
 
@@ -35,6 +37,23 @@ TEST(ApplicationInitialize, RunsWithoutCrashing)
     applicationInitialize();
     // Signal handlers were installed without terminating the process.
     SUCCEED();
+}
+
+TEST(ApplicationInitialize, PreservesSigPipeDisposition)
+{
+    // The test runner may have inherited SIG_IGN, which would hide a global override.
+    struct sigaction action{};
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    struct sigaction previous{};
+    ASSERT_EQ(sigaction(SIGPIPE, &action, &previous), 0);
+
+    applicationInitialize();
+
+    struct sigaction current{};
+    EXPECT_EQ(sigaction(SIGPIPE, nullptr, &current), 0);
+    EXPECT_EQ(sigaction(SIGPIPE, &previous, nullptr), 0);
+    EXPECT_EQ(current.sa_handler, SIG_DFL);
 }
 
 TEST(InitLogSystem, ParsesEnvironment)

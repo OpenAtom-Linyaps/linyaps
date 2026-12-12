@@ -61,10 +61,16 @@ You can directly distribute the generated UAB file to users through the followin
 
 ### Method 2: Repository Publishing
 
-Upload the UAB file to the Linyaps repository:
+Publish the built application modules to the configured default Linyaps repository. This does not upload the exported `.uab` file:
 
 ```bash
-ll-builder push --repo-name your-repo
+ll-builder push
+```
+
+To publish to a different repository, provide its URL and name:
+
+```bash
+ll-builder push --repo-url https://repo.example.com --repo-name your-repo
 ```
 
 ### Method 3: App Store Publishing

@@ -403,8 +403,11 @@ TEST(command, EarlyStdinClosureDrainsLargeOutputAndAllowsNextCommand)
 {
     const std::string payload(1 << 20, 'A');
     // A short reply could fit in a single read before the parent notices the closed stdin.
-    auto ret = linglong::utils::Cmd("sh").toStdin(payload).exec(
-      { "-c", "exec 0<&-; exec head -c 1048576 /dev/zero" });
+    // Bound the wait if the child stalls on a full stdout pipe.
+    auto ret = linglong::utils::Cmd("sh")
+                 .toStdin(payload)
+                 .setTimeout(std::chrono::seconds(5))
+                 .exec({ "-c", "exec 0<&-; exec head -c 1048576 /dev/zero" });
     ASSERT_TRUE(ret.has_value()) << ret.error().message();
     ASSERT_EQ(ret->size(), payload.size());
     EXPECT_EQ(ret->find_first_not_of('\0'), std::string::npos);
@@ -417,7 +420,7 @@ TEST(command, EarlyStdinClosureDrainsLargeOutputAndAllowsNextCommand)
 TEST(command, EarlyStdinClosureKeepsExitCodeAndOutput)
 {
     const std::string payload(1 << 20, 'B');
-    // Closing stdin before printing requires exec() to keep draining stdout after EPIPE.
+    // Unwritten input must not obscure the child's diagnostic or exit status.
     auto ret = linglong::utils::Cmd("sh").toStdin(payload).exec(
       { "-c", "exec 0<&-; printf partial; exit 7" });
 
@@ -428,11 +431,12 @@ TEST(command, EarlyStdinClosureKeepsExitCodeAndOutput)
 
 TEST(command, PartialStdinReadIsRepeatable)
 {
-    const std::string payload(1 << 20, 'C');
-    for (int i = 0; i < 3; ++i) {
+    // Distinct prefixes expose output accidentally carried over from the previous call.
+    for (char prefix : { 'A', 'B', 'C' }) {
+        const std::string payload(1 << 20, prefix);
         auto ret = linglong::utils::Cmd("head").toStdin(payload).exec({ "-c", "1" });
         ASSERT_TRUE(ret.has_value()) << ret.error().message();
-        EXPECT_EQ(*ret, "C") << "iteration " << i;
+        EXPECT_EQ(*ret, std::string(1, prefix));
     }
 }
 

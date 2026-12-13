@@ -399,12 +399,15 @@ TEST(command, TimeoutTerminatesDescendantHoldingStdout)
     }
 }
 
-TEST(command, EarlyStdinClosureAllowsNextCommand)
+TEST(command, EarlyStdinClosureDrainsLargeOutputAndAllowsNextCommand)
 {
     const std::string payload(1 << 20, 'A');
-    auto ret = linglong::utils::Cmd("sh").toStdin(payload).exec({ "-c", "exit 0" });
+    // A short reply could fit in a single read before the parent notices the closed stdin.
+    auto ret = linglong::utils::Cmd("sh").toStdin(payload).exec(
+      { "-c", "exec 0<&-; exec head -c 1048576 /dev/zero" });
     ASSERT_TRUE(ret.has_value()) << ret.error().message();
-    EXPECT_TRUE(ret->empty());
+    ASSERT_EQ(ret->size(), payload.size());
+    EXPECT_EQ(ret->find_first_not_of('\0'), std::string::npos);
 
     auto after = linglong::utils::Cmd("cat").toStdin("still alive").exec();
     ASSERT_TRUE(after.has_value()) << after.error().message();

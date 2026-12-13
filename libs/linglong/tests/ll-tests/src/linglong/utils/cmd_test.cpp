@@ -307,16 +307,18 @@ TEST(command, TimeoutLimitsPartialOutputInError)
     EXPECT_LT(result.error().message().size(), 5000U);
 }
 
+auto descriptorCount()
+{
+    return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
+                         std::filesystem::directory_iterator{});
+}
+
 TEST(command, RepeatedTimeoutsDoNotLeakDescriptors)
 {
     TempDir directory;
     const auto fifo = directory.path() / "blocked";
     ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
     ASSERT_TRUE(linglong::utils::Cmd("true").exec());
-    const auto descriptorCount = [] {
-        return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
-                             std::filesystem::directory_iterator{});
-    };
     const auto before = descriptorCount();
     for (int attempt = 0; attempt < 4; ++attempt) {
         for (const bool closeStdout : { false, true }) {
@@ -412,12 +414,13 @@ TEST(command, EarlyStdinClosureAllowsNextCommand)
 TEST(command, EarlyStdinClosureKeepsExitCodeAndOutput)
 {
     const std::string payload(1 << 20, 'B');
-    auto ret = linglong::utils::Cmd("sh").toStdin(payload).exec({ "-c", "echo partial; exit 7" });
+    // Closing stdin before printing requires exec() to keep draining stdout after EPIPE.
+    auto ret = linglong::utils::Cmd("sh").toStdin(payload).exec(
+      { "-c", "exec 0<&-; printf partial; exit 7" });
 
     ASSERT_FALSE(ret.has_value());
     const auto message = ret.error().message();
-    EXPECT_NE(message.find("exit code 7"), std::string::npos) << message;
-    EXPECT_NE(message.find("partial"), std::string::npos) << message;
+    EXPECT_NE(message.find("exit code 7: partial"), std::string::npos) << message;
 }
 
 TEST(command, PartialStdinReadIsRepeatable)
@@ -434,22 +437,11 @@ TEST(command, ExecKeepsFileDescriptorsStable)
 {
     using linglong::utils::Cmd;
 
-    const auto countOpenFds = []() -> std::size_t {
-        std::size_t count = 0;
-        std::error_code ec;
-        for (const auto &entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
-            static_cast<void>(entry);
-            ++count;
-        }
-        EXPECT_FALSE(ec) << "cannot inspect /proc/self/fd: " << ec.message();
-        return count;
-    };
-
     // Warm up first: the very first exec() may create descriptors that are kept
     // around (locale or resolver state), which would distort the baseline.
     ASSERT_TRUE(Cmd("cat").toStdin("warmup").exec().has_value());
 
-    const auto baseline = countOpenFds();
+    const auto baseline = descriptorCount();
     for (int i = 0; i < 16; ++i) {
         // ordinary round trip
         auto drained = Cmd("cat").toStdin(std::string(8192, 'x')).exec();
@@ -464,7 +456,7 @@ TEST(command, ExecKeepsFileDescriptorsStable)
         ASSERT_TRUE(empty.has_value()) << empty.error().message();
     }
 
-    EXPECT_EQ(baseline, countOpenFds());
+    EXPECT_EQ(baseline, descriptorCount());
 }
 
 } // namespace

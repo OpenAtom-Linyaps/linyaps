@@ -28,7 +28,8 @@ public:
     virtual utils::error::Result<std::string>
     exec(const std::vector<std::string> &args = {}) noexcept;
     virtual Cmd &setEnv(const std::string &name, const std::string &value) noexcept;
-    // A child may close stdin early. Its exit status still determines success.
+    // If the child closes stdin early, exec() stops writing on EPIPE and still
+    // collects output and checks the child's exit status.
     virtual Cmd &toStdin(std::string content) noexcept;
     // A positive timeout terminates the command's process group on expiration.
     // Nonpositive values disable the timeout (the default is zero).

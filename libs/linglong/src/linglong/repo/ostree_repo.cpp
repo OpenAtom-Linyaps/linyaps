@@ -143,7 +143,10 @@ bool isCompleteLayer(const std::filesystem::path &path,
 {
     std::error_code ec;
     package::LayerDir layer(path);
-    if (!std::filesystem::is_directory(layer.filesDirPath(), ec)
+    // Renaming a symlink restores only the link. Its target may be a staging
+    // directory that repair removes immediately after validating the layer.
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(path, ec))
+        || !std::filesystem::is_directory(layer.filesDirPath(), ec)
         || !std::filesystem::is_regular_file(path / "info.json", ec)) {
         return false;
     }
@@ -727,8 +730,8 @@ utils::error::Result<void> OSTreeRepo::deployLayer(const std::string &commit,
     // rename(2) refuses to replace a non-empty directory, so an already
     // deployed copy is moved aside first. Only the two rename calls below run
     // while the layer directory does not exist; should the machine lose power
-    // inside that window, repairLayers() removes the leftover copy and deploys
-    // the commit again on the next start.
+    // inside that window, repairLayers() can restore a complete backup or
+    // redeploy the commit on the next start.
     const auto replaced = std::filesystem::exists(target, ec);
     if (ec) {
         return LINGLONG_ERR(fmt::format("failed to check the layer directory {}", target), ec);
@@ -780,7 +783,8 @@ utils::error::Result<void> OSTreeRepo::deployLayer(const std::string &commit,
 //
 // Two kinds of leftovers are handled:
 //   * the staging and backup directories of the atomic deployment. A backup
-//     restores a missing target before any remaining leftovers are removed;
+//     must itself be a directory to restore a missing target, since cleanup
+//     can invalidate links to other leftovers;
 //   * a layer recorded in the repository cache whose directory is missing or
 //     does not contain a usable info.json. Its commit is still stored in the
 //     ostree repository, so the layer is deployed again instead of leaving the

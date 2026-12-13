@@ -1235,6 +1235,27 @@ TEST_F(RealRepoTest, RepairRestoresBackupWhenTargetIsMissing)
     EXPECT_TRUE(fs::is_regular_file(wrapper));
 }
 
+TEST_F(RealRepoTest, RepairRejectsBackupLinkedToStagingDirectory)
+{
+    auto runtime = repo->getLayerItem(*runtimeRef, "binary");
+    ASSERT_TRUE(runtime.has_value()) << runtime.error().message();
+    const auto layers = repoRoot / "layers";
+    const auto layer = layers / runtime->commit;
+    const auto staging = layers / (".tmp-" + runtime->commit + "-interrupted");
+    const auto backup = layers / (".old-" + runtime->commit + "-interrupted");
+    fs::rename(layer, staging);
+    fs::create_directory_symlink(staging.filename(), backup);
+    ASSERT_TRUE(fs::is_regular_file(backup / "files/usr/lib/libruntime.so"));
+
+    repo.reset();
+    auto reopened = OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    EXPECT_FALSE(fs::exists(staging));
+    EXPECT_FALSE(fs::is_symlink(backup));
+    ASSERT_TRUE(fs::is_directory(fs::symlink_status(layer)));
+    EXPECT_TRUE(fs::is_regular_file(layer / "files/usr/lib/libruntime.so"));
+}
+
 // The temporary directories of the deployment must not pile up, and the layers
 // that are deployed correctly must be kept.
 TEST_F(RealRepoTest, RepairRemovesStaleDeploymentDirectories)

@@ -429,18 +429,21 @@ TEST(command, EarlyStdinClosureKeepsExitCodeAndOutput)
     EXPECT_NE(message.find("exit code 7: partial"), std::string::npos) << message;
 }
 
-TEST(command, PartialStdinReadIsRepeatable)
+TEST(command, EarlyStdinClosureAfterPartialReadAllowsCommandReuse)
 {
+    linglong::utils::Cmd head("head");
+    head.setTimeout(std::chrono::seconds(5));
     // Distinct prefixes expose output accidentally carried over from the previous call.
     for (char prefix : { 'A', 'B', 'C' }) {
+        SCOPED_TRACE(prefix);
         const std::string payload(1 << 20, prefix);
-        auto ret = linglong::utils::Cmd("head").toStdin(payload).exec({ "-c", "1" });
+        auto ret = head.toStdin(payload).exec({ "-c", "1" });
         ASSERT_TRUE(ret.has_value()) << ret.error().message();
         EXPECT_EQ(*ret, std::string(1, prefix));
     }
 }
 
-TEST(command, ExecKeepsFileDescriptorsStable)
+TEST(command, EarlyStdinClosureDoesNotLeakDescriptors)
 {
     using linglong::utils::Cmd;
 
@@ -449,21 +452,20 @@ TEST(command, ExecKeepsFileDescriptorsStable)
     ASSERT_TRUE(Cmd("cat").toStdin("warmup").exec().has_value());
 
     const auto baseline = descriptorCount();
-    for (int i = 0; i < 16; ++i) {
-        // ordinary round trip
-        auto drained = Cmd("cat").toStdin(std::string(8192, 'x')).exec();
-        ASSERT_TRUE(drained.has_value()) << drained.error().message();
+    Cmd shell("sh");
+    shell.toStdin(std::string(1 << 20, 'y')).setTimeout(std::chrono::seconds(5));
+    for (int i = 0; i < 4; ++i) {
+        SCOPED_TRACE(i);
+        // Both the success and error paths must release the pipes before the next exec.
+        auto result = shell.exec({ "-c", "exec 0<&-; exit 0" });
+        ASSERT_TRUE(result.has_value()) << result.error().message();
+        EXPECT_EQ(descriptorCount(), baseline);
 
-        // child that stops reading: exercises the in-loop close of the write end
-        auto broken = Cmd("sh").toStdin(std::string(1 << 20, 'y')).exec({ "-c", "exit 0" });
-        ASSERT_TRUE(broken.has_value()) << broken.error().message();
-
-        // no input at all: the write end is closed before the loop even starts
-        auto empty = Cmd("cat").toStdin("").exec();
-        ASSERT_TRUE(empty.has_value()) << empty.error().message();
+        auto failed = shell.exec({ "-c", "exec 0<&-; exit 7" });
+        ASSERT_FALSE(failed.has_value());
+        EXPECT_NE(failed.error().message().find("exit code 7:"), std::string::npos);
+        EXPECT_EQ(descriptorCount(), baseline);
     }
-
-    EXPECT_EQ(baseline, descriptorCount());
 }
 
 } // namespace

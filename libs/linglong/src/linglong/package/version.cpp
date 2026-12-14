@@ -175,4 +175,17 @@ std::string Version::toString() const noexcept
     return "unknown version type";
 }
 
+bool versionLess(const std::string &lhs, const std::string &rhs) noexcept
+{
+    auto lhsVersion = Version::parse(lhs);
+    auto rhsVersion = Version::parse(rhs);
+    if (lhsVersion && rhsVersion) {
+        if (*lhsVersion != *rhsVersion) {
+            return *lhsVersion < *rhsVersion;
+        }
+    }
+
+    return lhs < rhs;
+}
+
 } // namespace linglong::package

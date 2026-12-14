@@ -121,29 +121,6 @@ void CLIPrinter::printSearchResult(
         return;
     }
 
-    // 搜索结果排序, 优先级为 repo > id > channel > module > version, 高版本在前
-    for (auto &[repo, packages] : list) {
-        std::sort(packages.begin(), packages.end(), [](const auto &lhs, const auto &rhs) {
-            if (lhs.id != rhs.id)
-                return lhs.id < rhs.id;
-            if (lhs.channel != rhs.channel)
-                return lhs.channel < rhs.channel;
-            if (lhs.packageInfoV2Module != rhs.packageInfoV2Module)
-                return lhs.packageInfoV2Module < rhs.packageInfoV2Module;
-
-            auto lhsVer = package::Version::parse(lhs.version.c_str());
-            if (!lhsVer) {
-                return false;
-            }
-            auto rhsVer = package::Version::parse(rhs.version.c_str());
-            if (!rhsVer) {
-                return false;
-            }
-
-            return *lhsVer > *rhsVer;
-        });
-    }
-
     std::cout << "\033[38;5;214m" << std::left << adjustDisplayWidth(qUtf8Printable(_("ID")), 43)
               << adjustDisplayWidth(qUtf8Printable(_("Name")), 33)
               << adjustDisplayWidth(qUtf8Printable(_("Version")), 16)

@@ -630,19 +630,6 @@ struct ModuleSizeCalculation
     std::uint64_t actualTotalSize{ 0 };
 };
 
-bool versionLess(const std::string &lhs, const std::string &rhs) noexcept
-{
-    auto lhsVersion = linglong::package::Version::parse(lhs);
-    auto rhsVersion = linglong::package::Version::parse(rhs);
-    if (lhsVersion && rhsVersion) {
-        if (*lhsVersion != *rhsVersion) {
-            return *lhsVersion < *rhsVersion;
-        }
-    }
-
-    return lhs < rhs;
-}
-
 bool moduleNameLess(const linglong::cli::Printer::ModuleSizeInfo &lhs,
                     const linglong::cli::Printer::ModuleSizeInfo &rhs) noexcept
 {
@@ -656,7 +643,7 @@ bool moduleNameLess(const linglong::cli::Printer::ModuleSizeInfo &lhs,
         return lhs.module < rhs.module;
     }
 
-    return versionLess(lhs.version, rhs.version);
+    return linglong::package::versionLess(lhs.version, rhs.version);
 }
 
 Result<ModuleSizeCalculation>
@@ -3801,6 +3788,23 @@ bool Cli::handleSearchResult(const QVariantMap &result, const SearchOptions &opt
     }
     if (!options.showAllVersion) {
         filterPackageInfosByVersion(allPackages);
+    }
+
+    // 搜索结果排序, 优先级为 repo > id > channel > module > version, 高版本在前
+    for (auto &[repo, packages] : allPackages) {
+        std::stable_sort(packages.begin(), packages.end(), [](const auto &lhs, const auto &rhs) {
+            if (lhs.id != rhs.id) {
+                return lhs.id < rhs.id;
+            }
+            if (lhs.channel != rhs.channel) {
+                return lhs.channel < rhs.channel;
+            }
+            if (lhs.packageInfoV2Module != rhs.packageInfoV2Module) {
+                return lhs.packageInfoV2Module < rhs.packageInfoV2Module;
+            }
+
+            return package::versionLess(rhs.version, lhs.version);
+        });
     }
 
     this->printer.printSearchResult(std::move(allPackages));

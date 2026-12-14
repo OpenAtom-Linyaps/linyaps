@@ -150,7 +150,7 @@ TEST(CLIPrinter, PrintSearchResultEmpty)
     EXPECT_THAT(capture.str(), ::testing::HasSubstr("No packages"));
 }
 
-TEST(CLIPrinter, PrintSearchResultSorts)
+TEST(CLIPrinter, PrintSearchResultPreservesInputOrder)
 {
     auto older = makePackage("org.deepin.a", "A", "1.0.0", "stable", "binary", "older");
     auto newer = makePackage("org.deepin.a", "A", "2.0.0", "stable", "binary", "newer");
@@ -161,8 +161,8 @@ TEST(CLIPrinter, PrintSearchResultSorts)
       { "repo1", { older, newer } },
     });
     auto out = capture.str();
-    // newer version (2.0.0) must be printed before older (1.0.0)
-    EXPECT_LT(out.find("2.0.0"), out.find("1.0.0"));
+    // Printers must format the given order and never reorder it.
+    EXPECT_LT(out.find("1.0.0"), out.find("2.0.0"));
 }
 
 TEST(CLIPrinter, PrintPruneResultEmpty)
@@ -458,11 +458,16 @@ TEST_F(JSONPrinterTest, PrintPackagesDisplay)
 
 TEST_F(JSONPrinterTest, PrintSearchResult)
 {
-    auto pkg = makePackage("org.deepin.demo", "Demo", "1.0.0", "stable", "binary", "a demo app");
+    auto older = makePackage("org.deepin.demo", "Demo", "1.0.0", "stable", "binary", "older");
+    auto newer = makePackage("org.deepin.demo", "Demo", "2.0.0", "stable", "binary", "newer");
     CaptureStdout capture;
-    printer.printSearchResult(
-      std::map<std::string, std::vector<PackageInfoV2>>{ { "repo1", { pkg } } });
-    EXPECT_THAT(capture.str(), ::testing::HasSubstr("org.deepin.demo"));
+    printer.printSearchResult(std::map<std::string, std::vector<PackageInfoV2>>{
+      { "repo1", { older, newer } },
+    });
+    auto out = capture.str();
+    EXPECT_THAT(out, ::testing::HasSubstr("org.deepin.demo"));
+    // Printers must format the given order and never reorder it.
+    EXPECT_LT(out.find("\"version\":\"1.0.0\""), out.find("\"version\":\"2.0.0\""));
 }
 
 TEST_F(JSONPrinterTest, PrintPruneResult)

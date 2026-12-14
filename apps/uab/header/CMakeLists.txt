@@ -28,12 +28,16 @@ pkg_search_module(lzma REQUIRED IMPORTED_TARGET liblzma)
 pkg_search_module(FUSE3 REQUIRED IMPORTED_TARGET fuse3)
 pkg_search_module(SELINUX REQUIRED IMPORTED_TARGET libselinux)
 pkg_search_module(ZSTD REQUIRED IMPORTED_TARGET libzstd)
+pkg_search_module(ZLIB REQUIRED IMPORTED_TARGET zlib)
+pkg_search_module(LZO2 REQUIRED IMPORTED_TARGET lzo2)
 pkg_search_module(PCRE2_8 REQUIRED IMPORTED_TARGET libpcre2-8)
+pkg_search_module(SQUASHFUSE_LL REQUIRED IMPORTED_TARGET squashfuse_ll)
 
 pfl_add_executable(
   DISABLE_INSTALL
   SOURCES
   ./src/main.cpp
+  ./src/squashfuse_ll_main.c
   ./src/light_elf.h
   ./src/utils.h
   OUTPUT_NAME
@@ -44,12 +48,15 @@ pfl_add_executable(
   linglong::utils
   nlohmann_json::nlohmann_json
   PkgConfig::SELINUX
+  PkgConfig::SQUASHFUSE_LL
+  ${EROFSFUSE_ABS_FILE}
+  PkgConfig::FUSE3
+  PkgConfig::ZLIB
+  PkgConfig::LZO2
   PkgConfig::ZSTD
   PkgConfig::lz4
   PkgConfig::lzma
   PkgConfig::PCRE2_8
-  PkgConfig::FUSE3
-  ${EROFSFUSE_ABS_FILE}
   ${LIBDEFLATE_ABS_FILE}
   stdc++fs)
 

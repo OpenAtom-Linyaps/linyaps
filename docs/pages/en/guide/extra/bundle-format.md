@@ -41,11 +41,12 @@ The specifications for export bundles:
 
 - The bundle is a simple ELF loader that combines a readonly filesystem with cat.
 - The loader simply calls read_elf64 to calculate the offset of the readonly filesystem.
-- The loader mounts the readonly filesystem with `squashfuse -o ro,offset=xxx`
+- The loader uses `erofsfuse` or `squashfuse` to mount the readonly filesystem
 - The filesystem is now a readonly filesystem
   - The root of the filesystem should contain a file named loader (currently .loader)
   - The directory structure should be: `/{id}/{version}/{arch}/`
-- The readonly filesystem should support EROFS, and MAY support SquashFS
+- The readonly filesystem supports EROFS and SquashFS. The selected format is recorded in
+  `sections.bundleFormat` in `linglong.meta`; a missing field is treated as EROFS
 
 A full example of the filesystem is:
 

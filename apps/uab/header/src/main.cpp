@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 extern "C" int erofsfuse_main(int argc, char **argv);
+extern "C" int squashfuse_ll_main(int argc, char **argv);
 
 // Stable ELF ABI for signing tools. The linker renames this executable input section to
 // .note.uab.sig. Its descriptor stores the 64-byte SHA-256 digest of linglong.meta.
@@ -341,10 +342,30 @@ int mountSelfBundle(const lightElf::native_elf &elf,
     auto bundleOffset = bundleSh->sh_offset;
     auto selfBin = elf.absolutePath();
     auto offsetStr = "--offset=" + std::to_string(bundleOffset);
-    std::array<const char *, 4> erofs_argv = { "erofsfuse",
-                                               offsetStr.c_str(),
-                                               selfBin.c_str(),
-                                               mountPoint.c_str() };
+    auto bundleFormat =
+      meta.sections.bundleFormat.value_or(linglong::api::types::v1::BundleFormat::Erofs);
+
+    std::vector<std::string> fuseArgs;
+    int (*fuseMain)(int, char **){ nullptr };
+    if (bundleFormat == linglong::api::types::v1::BundleFormat::Erofs) {
+        fuseMain = erofsfuse_main;
+        fuseArgs = { "erofsfuse", std::move(offsetStr), selfBin.string(), mountPoint.string() };
+    } else if (bundleFormat == linglong::api::types::v1::BundleFormat::Squashfs) {
+        fuseMain = squashfuse_ll_main;
+        fuseArgs = { "squashfuse_ll",
+                     selfBin.string(),
+                     mountPoint.string(),
+                     std::to_string(bundleOffset) };
+    } else {
+        std::cerr << "unsupported bundle format" << std::endl;
+        return -1;
+    }
+
+    std::vector<char *> fuseArgv;
+    fuseArgv.reserve(fuseArgs.size());
+    for (auto &arg : fuseArgs) {
+        fuseArgv.push_back(arg.data());
+    }
 
     auto fusePid = fork();
     if (fusePid < 0) {
@@ -353,7 +374,10 @@ int mountSelfBundle(const lightElf::native_elf &elf,
     }
 
     if (fusePid == 0) {
-        auto *maskOutput = ::getenv("UAB_EROFSFUSE_VERBOSE");
+        auto *maskOutput = ::getenv("UAB_FUSE_VERBOSE");
+        if (maskOutput == nullptr) {
+            maskOutput = ::getenv("UAB_EROFSFUSE_VERBOSE");
+        }
         if (maskOutput == nullptr) {
             auto tmpfd = ::open("/tmp", O_TMPFILE | O_WRONLY, S_IRUSR | S_IWUSR);
             if (tmpfd != -1) {
@@ -372,7 +396,7 @@ int mountSelfBundle(const lightElf::native_elf &elf,
             }
         }
 
-        _exit(erofsfuse_main(4, const_cast<char **>(erofs_argv.data())));
+        _exit(fuseMain(static_cast<int>(fuseArgv.size()), fuseArgv.data()));
     }
 
     int status{ 0 };
@@ -394,7 +418,8 @@ int mountSelfBundle(const lightElf::native_elf &elf,
         ret = code;
     } else if (WIFSIGNALED(status)) {
         auto sig = WTERMSIG(status);
-        std::cerr << "erofsfuse terminated due to signal " << strsignal(sig) << std::endl;
+        std::cerr << "bundle filesystem process terminated due to signal " << strsignal(sig)
+                  << std::endl;
     }
 
     return ret;
@@ -414,8 +439,12 @@ void cleanResource() noexcept
 
     if (pid == 0) {
         if (::execlp("fusermount", "fusermount", "-z", "-u", mountPoint.c_str(), nullptr) == -1) {
-            std::cerr << "fusermount error: " << ::strerror(errno) << std::endl;
-            ::_exit(1);
+            if (errno != ENOENT
+                || ::execlp("fusermount3", "fusermount3", "-z", "-u", mountPoint.c_str(), nullptr)
+                  == -1) {
+                std::cerr << "fusermount error: " << ::strerror(errno) << std::endl;
+                ::_exit(1);
+            }
         }
 
         ::_exit(0);

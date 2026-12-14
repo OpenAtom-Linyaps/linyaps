@@ -409,7 +409,8 @@ TEST_F(CdiDrvRefreshTest, SkipsInvalidQueuedNamesAndProcessesValidRequests)
 
 TEST_F(CdiDrvRefreshTest, DrainsInvalidOnlyRequestBatchWithoutPublishing)
 {
-    ASSERT_TRUE(fs::create_directories(singleRequests));
+    ASSERT_TRUE(succeeded(run("refresh", { "--request", "builtin" })));
+    ASSERT_TRUE(fs::remove(singleRequests / "builtin"));
     ASSERT_TRUE(succeeded(writeFile(singleRequests / "legacy$gpu", "")));
     ASSERT_TRUE(succeeded(writeFile(singleRequests / "gpu name", "")));
 

@@ -16,6 +16,7 @@
 #include "linglong/common/strings.h"
 #include "linglong/common/version.h"
 #include "linglong/package/architecture.h"
+#include "linglong/package/bundle_format.h"
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/package/layer_dir.h"
 #include "linglong/package/layer_packager.h"
@@ -1881,6 +1882,13 @@ utils::error::Result<void> Builder::exportUAB(const ExportOption &option,
 {
     LINGLONG_TRACE("export uab file");
 
+    auto bundleFormat = package::parseBundleFormat(option.bundleFormat.empty()
+                                                     ? std::string_view{ "erofs" }
+                                                     : std::string_view{ option.bundleFormat });
+    if (!bundleFormat) {
+        return LINGLONG_ERR(bundleFormat);
+    }
+
     auto locked = lockProject();
     if (!locked) {
         return LINGLONG_ERR(locked);
@@ -1948,6 +1956,8 @@ utils::error::Result<void> Builder::exportUAB(const ExportOption &option,
 
     package::UABPackager packager(exportWorkingDir);
     packager.setCompressor(exportOpts.compressor);
+    packager.setCompressionLevel(exportOpts.compressionLevel);
+    packager.setBundleFormat(*bundleFormat);
 
     // Only the architecture-matched UAB header is needed by either mode. Exec mode generates its
     // own loader, and neither mode embeds ll-box.
@@ -1989,7 +1999,7 @@ utils::error::Result<void> Builder::exportUAB(const ExportOption &option,
     }
     if (utilsRef) {
         auto utilsBundler =
-          [&utilsRef, &exportOpts, this](
+          [&utilsRef, &exportOpts, &bundleFormat, this](
             const std::filesystem::path &bundleFile,
             const std::filesystem::path &bundleDir) -> utils::error::Result<void> {
             LINGLONG_TRACE("use utils to bundle file");
@@ -2018,7 +2028,13 @@ utils::error::Result<void> Builder::exportUAB(const ExportOption &option,
                             directories.containerProject / relativeBundleFile),
                 "-z",
                 exportOpts.compressor,
+                "--bundle-format",
+                std::string{ package::bundleFormatToString(*bundleFormat) },
             };
+            if (exportOpts.compressionLevel) {
+                args.emplace_back("--compression-level");
+                args.emplace_back(std::to_string(*exportOpts.compressionLevel));
+            }
             return runFromRepo(*utilsRef, args);
         };
         packager.setBundleCB(utilsBundler);
@@ -2111,6 +2127,19 @@ utils::error::Result<void> Builder::exportUAB(const ExportOption &option,
 utils::error::Result<void> Builder::exportLayer(const ExportOption &option)
 {
     LINGLONG_TRACE("export layer file");
+
+    auto bundleFormat = package::parseBundleFormat(option.bundleFormat.empty()
+                                                     ? std::string_view{ "erofs" }
+                                                     : std::string_view{ option.bundleFormat });
+    if (!bundleFormat) {
+        return LINGLONG_ERR(bundleFormat);
+    }
+    if (*bundleFormat != api::types::v1::BundleFormat::Erofs) {
+        return LINGLONG_ERR("squashfs bundle format is only supported for UAB and UABX");
+    }
+    if (option.compressionLevel) {
+        return LINGLONG_ERR("compression level is only supported for UAB and UABX");
+    }
 
     auto locked = lockProject();
     if (!locked) {

@@ -48,8 +48,10 @@ _ll-builder() {
                 export)
                     _arguments \
                         '(-f --file)'{-f,--file} '--icon' '--layer' '--uabx' '--loader' '--no-develop' \
+                        '--bundle-format: :(erofs squashfs)' \
+                        '--compression-level:' \
                         '(-o --output)'{-o,--output} '--modules' \
-                        '(-z --compressor)'{-z,--compressor}': :(lz4 lzma zstd)' \
+                        '(-z --compressor)'{-z,--compressor}': :(lz4 lzma zstd gzip lzo xz)' \
                         '--ref: :($( _ll_builder_get_commited_list ))' \
                         '(-h --help --help-all)'{-h,--help,--help-all}
                     ;;

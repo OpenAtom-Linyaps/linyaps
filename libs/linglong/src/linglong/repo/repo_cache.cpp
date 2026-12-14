@@ -255,18 +255,8 @@ RepoCache::queryLayerItem(const repoCacheQuery &query) const noexcept
         layers_view.emplace_back(layer);
     }
 
-    std::sort(layers_view.begin(), layers_view.end(), [](itemRef lhs, itemRef rhs) {
-        auto lhsVersion = linglong::package::Version::parse(lhs.get().info.version.c_str());
-        if (!lhsVersion) {
-            LogE("Failed to parse lhs version: {}", lhs.get().info.version);
-            return false;
-        }
-        auto rhsVersion = linglong::package::Version::parse(rhs.get().info.version.c_str());
-        if (!rhsVersion) {
-            LogE("Failed to parse rhs version: {}", rhs.get().info.version);
-            return false;
-        }
-        return *lhsVersion > *rhsVersion;
+    std::stable_sort(layers_view.begin(), layers_view.end(), [](itemRef lhs, itemRef rhs) {
+        return package::versionLess(rhs.get().info.version, lhs.get().info.version);
     });
 
     return { layers_view.cbegin(), layers_view.cend() };

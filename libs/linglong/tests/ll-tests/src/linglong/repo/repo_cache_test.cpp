@@ -216,6 +216,30 @@ TEST_F(RepoCacheTest, QueryByIdExcludesDeletedLayer)
     EXPECT_EQ(active.front().info.version, "2.0.0");
 }
 
+TEST_F(RepoCacheTest, QueryOrdersVersionsDescendingWithStableFallback)
+{
+    auto cacheFile = tempDir.path() / "states.json";
+    RepoCache cache(cacheFile);
+
+    EXPECT_TRUE(cache.addLayerItem(createLayerItem("c-1", "app.sorted", "1.0.0")).has_value());
+    EXPECT_TRUE(cache.addLayerItem(createLayerItem("c-2", "app.sorted", "2.0.0")).has_value());
+    EXPECT_TRUE(cache.addLayerItem(createLayerItem("c-3", "app.sorted", "1.5.0")).has_value());
+    EXPECT_TRUE(cache.addLayerItem(createLayerItem("c-4", "app.sorted", "")).has_value());
+
+    auto items = cache.queryLayerItem(repoCacheQuery{ .id = "app.sorted" });
+    ASSERT_EQ(items.size(), 4U);
+    EXPECT_EQ(items[0].info.version, "2.0.0");
+    EXPECT_EQ(items[1].info.version, "1.5.0");
+    EXPECT_EQ(items[2].info.version, "1.0.0");
+    EXPECT_EQ(items[3].info.version, "");
+
+    auto repeated = cache.queryLayerItem(repoCacheQuery{ .id = "app.sorted" });
+    ASSERT_EQ(repeated.size(), items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        EXPECT_EQ(repeated[i].commit, items[i].commit);
+    }
+}
+
 TEST_F(RepoCacheTest, UpdateMergedItemsPersists)
 {
     auto cacheFile = tempDir.path() / "states.json";

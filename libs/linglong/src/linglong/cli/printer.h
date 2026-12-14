@@ -78,6 +78,8 @@ public:
     virtual void printErr(const utils::error::Error &) = 0;
     virtual void printPackage(const api::types::v1::PackageInfoV2 &) = 0;
     virtual void printPackages(const std::vector<api::types::v1::PackageInfoDisplay> &) = 0;
+    // The input must already be sorted by (id, channel, module, version desc);
+    // printers only format the given order and never reorder it.
     virtual void
       printSearchResult(std::map<std::string, std::vector<api::types::v1::PackageInfoV2>>) = 0;
     virtual void printPruneResult(const std::vector<api::types::v1::PackageInfoV2> &) = 0;

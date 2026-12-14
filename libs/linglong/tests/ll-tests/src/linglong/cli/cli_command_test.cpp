@@ -864,6 +864,48 @@ TEST_F(CliCommandTest, SearchKeepsDevelModulesAndAllVersionsWhenRequested)
               0);
 }
 
+TEST_F(CliCommandTest, SearchSortsPackagesBeforePrinting)
+{
+    auto packages = std::map<std::string, std::vector<v1::PackageInfoV2>>{
+        { "stable",
+          {
+            makePackage("org.example.Base", "1.0.0", "base", "binary"),
+            makePackage("org.example.App", "1.0.0", "app", "binary"),
+            makePackage("org.example.App", "", "app", "binary"),
+            makePackage("org.example.App", "2.0.0", "app", "binary"),
+            makePackage("org.example.App", "2.0.0", "app", "develop"),
+          } },
+    };
+    publishTask(common::serialize::toQVariantMap(v1::PackageManager1SearchResult{
+      .packages = packages,
+      .code = 0,
+      .message = "searched",
+    }));
+
+    EXPECT_CALL(*printer, printSearchResult(testing::_))
+      .WillOnce([](std::map<std::string, std::vector<v1::PackageInfoV2>> result) {
+          ASSERT_EQ(result.size(), 1U);
+          const auto &found = result.at("stable");
+          ASSERT_EQ(found.size(), 5U);
+          EXPECT_EQ(found[0].id, "org.example.App");
+          EXPECT_EQ(found[0].packageInfoV2Module, "binary");
+          EXPECT_EQ(found[0].version, "2.0.0");
+          EXPECT_EQ(found[1].version, "1.0.0");
+          EXPECT_EQ(found[2].version, "");
+          EXPECT_EQ(found[3].packageInfoV2Module, "develop");
+          EXPECT_EQ(found[3].version, "2.0.0");
+          EXPECT_EQ(found[4].id, "org.example.Base");
+      });
+
+    EXPECT_EQ(cli->search(cli::SearchOptions{
+                .appid = "App",
+                .type = "all",
+                .showDevel = true,
+                .showAllVersion = true,
+              }),
+              0);
+}
+
 TEST_F(CliCommandTest, SearchWithoutPackagesPrintsEmptyResult)
 {
     publishTask(common::serialize::toQVariantMap(v1::PackageManager1SearchResult{

@@ -167,7 +167,21 @@ utils::error::Result<pid_t> startCommand(const std::filesystem::path &path,
         }
         ::execve(command, argv, envp);
         constexpr char message[] = "execve failed\n";
-        ::write(STDERR_FILENO, message, sizeof(message) - 1);
+        std::size_t written = 0;
+        while (written < sizeof(message) - 1) {
+            const auto result =
+              ::write(STDERR_FILENO, message + written, sizeof(message) - 1 - written);
+            if (result < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (result == 0) {
+                break;
+            }
+            written += static_cast<std::size_t>(result);
+        }
         ::_exit(EXIT_FAILURE);
     }
     return pid;

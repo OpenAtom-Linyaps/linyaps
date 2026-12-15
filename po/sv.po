@@ -113,7 +113,7 @@ msgstr ""
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3706
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3739
 msgid "Application is not installed."
-msgstr "Applikationen är inte installerad."
+msgstr "Programmet är inte installerat."
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3710
 #, c++-format
@@ -121,12 +121,12 @@ msgid ""
 "Multiple versions of the package are installed. Please specify a single version to uninstall:\n"
 "{}"
 msgstr ""
-"Flera versioner av paketet är installerade. Ange en version att "
-"avinstallera:\\n{}"
+"Flera versioner av paketet är installerade. Ange en version att avinstallera:\n"
+"{}"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3716
 msgid "Base or runtime cannot be uninstalled, please use 'll-cli prune'."
-msgstr "Bas eller körtid kan inte avinstalleras. Använd ”ll-cli prune”."
+msgstr "Basen eller körmiljön kan inte avinstalleras. Använd ”ll-cli prune”."
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3720
 msgid "Uninstall failed"
@@ -142,9 +142,9 @@ msgid ""
 "1. Check your internet connection\n"
 "2. Verify network proxy settings if used"
 msgstr ""
-"Nätverksanslutningen misslyckades.\\n1. Kontrollera "
-"internetanslutningen\\n2. Kontrollera inställningarna för nätverksproxy om "
-"den används"
+"Nätverksanslutningen misslyckades. Gör följande:\n"
+"1. Kontrollera internetanslutningen\n"
+"2. Kontrollera eventuella proxyinställningar"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3767
 msgid "Package not found"
@@ -164,7 +164,7 @@ msgstr "Indataparametern är tom. Ange i stället en giltig parameter"
 
 #: ../apps/ll-cli/src/main.cpp:81
 msgid "Run an application"
-msgstr "Kör en applikation"
+msgstr "Kör ett program"
 
 #. add sub command run options
 #: ../apps/ll-cli/src/main.cpp:84
@@ -215,7 +215,7 @@ msgstr "Ange den bas som används för att köra programmet"
 
 #: ../apps/ll-cli/src/main.cpp:125
 msgid "Specify the runtime used by the application to run"
-msgstr "Ange den körtid som används för att köra programmet"
+msgstr "Ange den körmiljö som programmet använder"
 
 #: ../apps/ll-cli/src/main.cpp:131 ../apps/ll-builder/src/main.cpp:574
 msgid "Specify the working directory where the application runs"
@@ -223,7 +223,7 @@ msgstr "Ange arbetskatalogen där programmet körs"
 
 #: ../apps/ll-cli/src/main.cpp:136
 msgid "Specify extension(s) used by the application to run"
-msgstr "Ange tillägg som används för att köra programmet"
+msgstr "Ange tilläggsmoduler som programmet använder"
 
 #: ../apps/ll-cli/src/main.cpp:144
 msgid ""
@@ -249,7 +249,7 @@ msgstr "Kör programmet i privilegierat läge"
 
 #: ../apps/ll-cli/src/main.cpp:161
 msgid "Add capabilities to the application"
-msgstr "Lägg till capabilities för programmet"
+msgstr "Lägg till behörigheter för programmet"
 
 #: ../apps/ll-cli/src/main.cpp:165
 msgid "CDI spec directory"
@@ -265,7 +265,7 @@ msgstr "Lägg till enhetsalternativ"
 
 #: ../apps/ll-cli/src/main.cpp:182
 msgid "Specify the container instance name for reuse or identification"
-msgstr "Ange containerns instansnamn för återanvändning eller identifiering"
+msgstr "Ange behållarinstansens namn för återanvändning eller identifiering"
 
 #: ../apps/ll-cli/src/main.cpp:186
 msgid "Run the application under gdbserver"
@@ -293,7 +293,7 @@ msgstr "Lista körande program"
 
 #: ../apps/ll-cli/src/main.cpp:218
 msgid "Do not truncate container IDs"
-msgstr "Korta inte container-ID:n"
+msgstr "Förkorta inte behållar-ID:n"
 
 #: ../apps/ll-cli/src/main.cpp:219
 msgid "Usage: ll-cli ps [OPTIONS]"
@@ -313,7 +313,7 @@ msgstr "Ange arbetskatalog"
 
 #: ../apps/ll-cli/src/main.cpp:247
 msgid "Stop running applications"
-msgstr "Stoppa körande program"
+msgstr "Stoppa program som körs"
 
 #: ../apps/ll-cli/src/main.cpp:250
 msgid "Usage: ll-cli kill [OPTIONS] APP"
@@ -329,7 +329,7 @@ msgstr "Ange det körande programmet"
 
 #: ../apps/ll-cli/src/main.cpp:267
 msgid "Installing an application or runtime"
-msgstr "Installerar ett program eller en körtid"
+msgstr "Installerar ett program eller en körmiljö"
 
 #: ../apps/ll-cli/src/main.cpp:270
 msgid ""
@@ -393,7 +393,7 @@ msgstr "Ta inte bort oanvända beroenden automatiskt"
 
 #: ../apps/ll-cli/src/main.cpp:313
 msgid "Uninstall the application or runtimes"
-msgstr "Avinstallera programmet eller körtider"
+msgstr "Avinstallera programmet eller körmiljöerna"
 
 #: ../apps/ll-cli/src/main.cpp:316
 msgid "Usage: ll-cli uninstall [OPTIONS] APP"
@@ -659,8 +659,8 @@ msgid ""
 "linyaps CLI\n"
 "A CLI program to run application and manage application and runtime\n"
 msgstr ""
-"linyaps CLI\\nEtt CLI-program för att köra och hantera program och "
-"körtider\\n"
+"linyaps CLI\n"
+"Ett kommandoradsprogram för att köra och hantera program och körmiljöer\n"
 
 #: ../apps/ll-cli/src/main.cpp:585 ../apps/ll-builder/src/main.cpp:478
 msgid "Print this help message and exit"
@@ -702,7 +702,7 @@ msgstr "Använd JSON-format för resultatet"
 
 #: ../apps/ll-cli/src/main.cpp:612
 msgid "Show debug info; repeat to enable backtrace"
-msgstr "Visa felsökningsinformation; upprepa för att aktivera bakåtspårning"
+msgstr "Visa felsökningsinformation. Upprepa för att aktivera anropsspårning"
 
 #: ../apps/ll-cli/src/main.cpp:615
 msgid "Don't output progress information"
@@ -715,15 +715,15 @@ msgstr "Hantera installerade program och körtider"
 
 #: ../apps/ll-cli/src/main.cpp:636
 msgid "Managing running applications"
-msgstr "Hantera körande program"
+msgstr "Hantera program som körs"
 
 #: ../apps/ll-cli/src/main.cpp:637
 msgid "Finding applications and runtimes"
-msgstr "Sök program och körtider"
+msgstr "Sök efter program och körmiljöer"
 
 #: ../apps/ll-cli/src/main.cpp:638 ../apps/ll-builder/src/main.cpp:703
 msgid "Managing remote repositories"
-msgstr "Hanterar fjärrarkiv"
+msgstr "Hantera fjärrförråd"
 
 #: ../apps/ll-cli/src/main.cpp:669
 msgid "linyaps CLI version "
@@ -853,7 +853,9 @@ msgstr "Förrådets verkliga storlek: "
 msgid ""
 "linyaps builder CLI \n"
 "A CLI program to build linyaps application\n"
-msgstr "linyaps byggar-CLI \\nEtt CLI-program för att bygga linyaps-program\\n"
+msgstr ""
+"linyaps byggverktyg för kommandoraden\n"
+"Ett kommandoradsprogram för att bygga linyaps-program\n"
 
 #: ../apps/ll-builder/src/main.cpp:481
 msgid "Usage: ll-builder [OPTIONS] [SUBCOMMAND]"
@@ -909,7 +911,7 @@ msgstr ""
 
 #: ../apps/ll-builder/src/main.cpp:534
 msgid "Build full develop packages, runtime requires"
-msgstr "Bygg fullständiga utvecklingspaket. Körtid krävs"
+msgstr "Bygg fullständiga utvecklingspaket. Körmiljö krävs"
 
 #: ../apps/ll-builder/src/main.cpp:538
 msgid "Skip fetch sources"
@@ -925,7 +927,7 @@ msgstr "Hoppa över att köra containern"
 
 #: ../apps/ll-builder/src/main.cpp:547
 msgid "Skip commit build output"
-msgstr "Hoppa över att checka in byggutdata"
+msgstr "Hoppa över incheckning av byggresultatet"
 
 #: ../apps/ll-builder/src/main.cpp:550
 msgid "Skip output check"
@@ -963,7 +965,7 @@ msgstr "Kör i felsökningsläge (aktiverar utvecklingsmodulen)"
 
 #: ../apps/ll-builder/src/main.cpp:586
 msgid "Specify extension(s) used by the app to run"
-msgstr "Ange tillägg som används när programmet körs"
+msgstr "Ange tilläggsmoduler som programmet använder"
 
 #: ../apps/ll-builder/src/main.cpp:592
 msgid "List built linyaps app"
@@ -1094,7 +1096,7 @@ msgstr "Användning: ll-builder clean"
 
 #: ../apps/ll-builder/src/main.cpp:710
 msgid "linyaps build tool version "
-msgstr "linyaps byggverktygsversion "
+msgstr "linyaps byggverktyg, version "
 
 #. Define command line options
 #: ../apps/ll-driver-detect/src/main.cpp:104
@@ -1139,7 +1141,7 @@ msgid ""
 "Restart the Linyaps app to experience the performance improvement."
 msgstr ""
 "Grafikdrivrutinspaketet har installerats.\n"
-"Starta om Linyaps-programmet för att använda prestandaförbättringen."
+"Starta om Linyaps-programmet för att dra nytta av den förbättrade prestandan."
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:36
 msgid "Usage: "

@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace linglong::repo::test {
@@ -58,12 +59,78 @@ api::types::v1::RepoConfigV2 createRepoConfig(std::string defaultRepo,
     };
 }
 
+// Check the link itself so dangling symlinks are detected.
+void expectNotExist(const std::filesystem::path &path)
+{
+    std::error_code ec;
+    EXPECT_EQ(std::filesystem::symlink_status(path, ec).type(),
+              std::filesystem::file_type::not_found)
+      << path;
+    EXPECT_TRUE(!ec || ec == std::errc::no_such_file_or_directory) << ec.message();
+}
+
 class RepoTest : public ::testing::Test
 {
 protected:
     void SetUp() override { }
 
     void TearDown() override { }
+};
+
+// Reproduces the layer layout created by the 1.7 migration.
+class LegacyLayerRemovalTest : public RepoTest
+{
+protected:
+    void SetUp() override
+    {
+        const auto repoRoot = tempDir.path() / "repo-root";
+        ASSERT_TRUE(fs::create_directories(repoRoot));
+        auto created = OSTreeRepo::create(repoRoot, createRepoConfig());
+        ASSERT_TRUE(created) << created.error().message();
+        repo = std::move(*created);
+
+        info = api::types::v1::PackageInfoV2{
+            .arch = std::vector<std::string>{ "x86_64" },
+            .channel = "main",
+            .id = "org.test.legacy",
+            .kind = "app",
+            .packageInfoV2Module = "binary",
+            .version = "1.0.0",
+        };
+        std::ofstream(binaryDir.path() / "info.json") << nlohmann::json(info).dump();
+
+        auto imported = repo->importLayerDir(package::LayerDir{ binaryDir.path() });
+        ASSERT_TRUE(imported) << imported.error().message();
+
+        auto reference = package::Reference::fromPackageInfo(info);
+        ASSERT_TRUE(reference) << reference.error().message();
+        ref = std::move(*reference);
+
+        layersDir = repoRoot / "layers";
+        deployedPath = layersDir / imported->commit;
+        legacyLayerDir =
+          layersDir / info.channel / info.id / info.version / info.arch.front() / "binary";
+    }
+
+    void replaceDeployedLayerWithSymlink(const std::filesystem::path &target, bool relative = true)
+    {
+        std::error_code ec;
+        fs::remove_all(deployedPath, ec);
+        ASSERT_FALSE(ec) << ec.message();
+        fs::create_directory_symlink(relative ? target.lexically_relative(layersDir) : target,
+                                     deployedPath,
+                                     ec);
+        ASSERT_FALSE(ec) << ec.message();
+    }
+
+    TempDir tempDir;
+    TempDir binaryDir;
+    std::unique_ptr<OSTreeRepo> repo;
+    api::types::v1::PackageInfoV2 info;
+    std::optional<package::Reference> ref;
+    std::filesystem::path layersDir;
+    std::filesystem::path deployedPath;
+    std::filesystem::path legacyLayerDir;
 };
 
 TEST_F(RepoTest, resolveDesktopFileExportPathUsesOverlayWhenPresent)
@@ -514,6 +581,82 @@ TEST_F(RepoTest, moduleMergesKeepChannelsSeparate)
             }
         }
     }
+}
+
+TEST_F(LegacyLayerRemovalTest, removeCleansLegacySymlinkLayout)
+{
+    ASSERT_TRUE(fs::create_directories(legacyLayerDir));
+    replaceDeployedLayerWithSymlink(legacyLayerDir);
+
+    auto removed = repo->remove(*ref, "binary");
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    // the symlink and empty legacy directories are removed
+    expectNotExist(deployedPath);
+    expectNotExist(legacyLayerDir);
+    expectNotExist(layersDir / info.channel);
+}
+
+TEST_F(LegacyLayerRemovalTest, removeRemovesLegacyLayerContent)
+{
+    ASSERT_TRUE(fs::create_directories(legacyLayerDir));
+    std::ofstream(legacyLayerDir / "layer-content") << "data";
+    replaceDeployedLayerWithSymlink(legacyLayerDir);
+
+    auto removed = repo->remove(*ref, "binary");
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    // legacy layer content is removed
+    expectNotExist(deployedPath);
+    expectNotExist(legacyLayerDir);
+    expectNotExist(layersDir / info.channel);
+}
+
+TEST_F(LegacyLayerRemovalTest, removeCleansDanglingLegacySymlink)
+{
+    // the legacy target is missing
+    replaceDeployedLayerWithSymlink(legacyLayerDir);
+
+    auto removed = repo->remove(*ref, "binary");
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    expectNotExist(deployedPath);
+}
+
+TEST_F(LegacyLayerRemovalTest, removeKeepsLegacyTargetOutsideLayers)
+{
+    TempDir outsideDir;
+    const auto externalTarget = outsideDir.path() / "x86_64";
+    ASSERT_TRUE(fs::create_directories(externalTarget));
+    std::ofstream(externalTarget / "layer-content") << "data";
+    replaceDeployedLayerWithSymlink(externalTarget, false);
+
+    auto removed = repo->remove(*ref, "binary");
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    // the link is removed, but targets outside layers/ are kept
+    expectNotExist(deployedPath);
+    std::error_code ec;
+    EXPECT_TRUE(fs::exists(externalTarget / "layer-content", ec));
+    EXPECT_FALSE(ec) << ec.message();
+}
+
+TEST_F(LegacyLayerRemovalTest, removeKeepsRelativeLegacyTargetOutsideLayers)
+{
+    TempDir outsideDir;
+    const auto externalTarget = outsideDir.path() / "x86_64";
+    ASSERT_TRUE(fs::create_directories(externalTarget));
+    std::ofstream(externalTarget / "layer-content") << "data";
+    replaceDeployedLayerWithSymlink(externalTarget, true);
+
+    auto removed = repo->remove(*ref, "binary");
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    // the link is removed, but relative targets escaping layers/ are kept
+    expectNotExist(deployedPath);
+    std::error_code ec;
+    EXPECT_TRUE(fs::exists(externalTarget / "layer-content", ec));
+    EXPECT_FALSE(ec) << ec.message();
 }
 
 TEST_F(RepoTest, createPrefersRepoLocalConfigOverFallbackConfig)

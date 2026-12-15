@@ -1104,42 +1104,64 @@ utils::error::Result<void> OSTreeRepo::undeployedLayer(const std::string &commit
 {
     LINGLONG_TRACE(fmt::format("undeployed layer {}", commit));
 
-    auto layerDir = getLayerDir(commit);
-    if (!layerDir) {
-        LogW("layer dir not found, skip remove: {}", layerDir.error());
-        return LINGLONG_OK;
-    }
-
+    const auto layerPath = this->layerPath(commit);
     std::error_code ec;
-    std::filesystem::remove_all(layerDir->path(), ec);
-    if (ec) {
-        return LINGLONG_ERR(fmt::format("failed to remove layer dir {}", layerDir->path()), ec);
+    const auto layerStatus = std::filesystem::symlink_status(layerPath, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        return LINGLONG_ERR(fmt::format("failed to get status of layer dir {}", layerPath), ec);
     }
-
-    // In older versions, LINGLONG_ROOT/layers/<commit> could be a symlink pointing to
-    // LINGLONG_ROOT/layers/<appid>/<version>/<arch>.
-    // This code attempts to clean up any empty parent directories up to `LINGLONG_ROOT/layers/
-    // for compatibility,
-    QFileInfo dirInfo{ layerDir->path().c_str() };
-    if (!dirInfo.isSymLink()) {
+    if (!std::filesystem::exists(layerStatus)) {
+        LogW("layer dir {} not found, skip remove", layerPath.string());
         return LINGLONG_OK;
     }
 
-    QDir target = dirInfo.symLinkTarget();
-    QDir topLevel = dirInfo.absoluteDir().absolutePath();
-    target.cdUp();
-    while (topLevel.relativeFilePath(target.absolutePath()) != ".") {
-        if (target.isEmpty() && !QFile::remove(target.absolutePath())) {
-            LogW("failed to remove {}", target.absolutePath().toStdString());
+    // In older versions, LINGLONG_ROOT/layers/<commit> was a symlink into the pre-1.7 layer
+    // layout (layers/<channel>/<id>/<version>/<arch>/<module>). The target must be resolved
+    // before remove_all() deletes the link itself.
+    std::filesystem::path legacyTarget;
+    if (std::filesystem::is_symlink(layerStatus)) {
+        legacyTarget = std::filesystem::read_symlink(layerPath, ec);
+        if (ec) {
+            LogW("failed to read legacy symlink {}: {}", layerPath.string(), ec.message());
+            legacyTarget.clear();
         }
+    }
 
-        if (!target.cdUp()) {
-            LogW("failed to cd up from {}", target.absolutePath().toStdString());
+    std::filesystem::remove_all(layerPath, ec);
+    if (ec) {
+        return LINGLONG_ERR(fmt::format("failed to remove layer dir {}", layerPath), ec);
+    }
+
+    if (legacyTarget.empty()) {
+        return LINGLONG_OK;
+    }
+
+    const auto layersDir = layerPath.parent_path().lexically_normal();
+    const auto legacyDir =
+      (legacyTarget.is_absolute() ? legacyTarget : layersDir / legacyTarget).lexically_normal();
+
+    // Only clean up targets inside the layers directory.
+    const auto relative = legacyDir.lexically_relative(layersDir);
+    if (relative.empty() || relative == "." || *relative.begin() == "..") {
+        LogW("skip legacy cleanup outside of {}: {}", layersDir.string(), legacyTarget.string());
+        return LINGLONG_OK;
+    }
+
+    std::error_code cleanupEc;
+    std::filesystem::remove_all(legacyDir, cleanupEc);
+    if (cleanupEc) {
+        LogW("failed to remove legacy layer dir {}: {}", legacyDir.string(), cleanupEc.message());
+        return LINGLONG_OK;
+    }
+
+    // Prune empty parent directories until one is not empty.
+    for (auto dir = legacyDir.parent_path(); dir != layersDir; dir = dir.parent_path()) {
+        std::error_code pruneEc;
+        if (!std::filesystem::remove(dir, pruneEc)) {
             break;
         }
     }
 
-    QFile::remove(layerDir->path().c_str());
     return LINGLONG_OK;
 }
 

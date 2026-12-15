@@ -15,6 +15,8 @@
 
 #include <chrono>
 #include <filesystem>
+#include <initializer_list>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,6 +32,58 @@ using nlohmann::json;
 using testing::HasSubstr;
 using testing::Not;
 
+std::string watchUnit(const std::string &name)
+{
+    return "ll-cdi-drv-watch@" + name + ".path";
+}
+
+std::string startWatch(const std::string &name)
+{
+    const auto unit = watchUnit(name);
+    return "restart -- " + unit + "\nshow -p LoadState -p ActiveState -p SubState -- " + unit
+      + "\n";
+}
+
+std::string startWatches(std::initializer_list<std::string> names)
+{
+    std::string commands;
+    for (const auto &name : names) {
+        commands += startWatch(name);
+    }
+    return commands;
+}
+
+std::string specWithEnv(const std::string &value)
+{
+    return R"({"cdiVersion":"0.6.0","kind":"example.com/test","devices":[{"name":"device","containerEdits":{"env":[")"
+      + value + R"("]}}]})";
+}
+
+std::size_t countOccurrences(const std::string &text, const std::string &needle)
+{
+    std::size_t count = 0;
+    for (auto position = text.find(needle); position != std::string::npos;
+         position = text.find(needle, position + needle.size())) {
+        ++count;
+    }
+    return count;
+}
+
+std::size_t countLines(const fs::path &path)
+{
+    auto content = readFile(path);
+    if (!content) {
+        return 0;
+    }
+    std::size_t lines = 0;
+    for (const auto ch : *content) {
+        if (ch == '\n') {
+            ++lines;
+        }
+    }
+    return lines;
+}
+
 class CdiDrvWatchTest : public testing::Test
 {
 protected:
@@ -37,13 +91,73 @@ protected:
     {
         ASSERT_TRUE(fs::create_directory(configDir));
         auto result = writeFile(systemctl, R"sh(#!/bin/sh
-printf '%s\n' "$*" >> "${0%/*}/calls"
-if [ -e "${0%/*}/fail" ]; then
+dir="${0%/*}"
+printf '%s\n' "$*" >> "$dir/calls"
+if [ -e "$dir/fail" ]; then
     exit 1
 fi
-if [ -e "${0%/*}/fail-restart" ] && [ "$2" = restart ]; then
-    exit 1
+if [ -e "$dir/slow-$1" ]; then
+    sleep 10
 fi
+case "$1" in
+daemon-reload)
+    if [ -e "$dir/fail-reload" ]; then
+        exit 1
+    fi
+    ;;
+stop)
+    if [ -e "$dir/fail-stop" ] || [ -e "$dir/fail-stop-$3" ]; then
+        exit 1
+    fi
+    if [ -e "$dir/slow-stop-$3" ]; then
+        sleep 10
+    fi
+    ;;
+restart)
+    if [ -e "$dir/fail-restart" ] || [ -e "$dir/fail-restart-$3" ]; then
+        exit 1
+    fi
+    if [ -e "$dir/slow-restart-$3" ]; then
+        sleep 10
+    fi
+    ;;
+show)
+    unit="$9"
+    if [ -e "$dir/fail-show" ] || [ -e "$dir/fail-show-$unit" ]; then
+        exit 1
+    fi
+    if [ -e "$dir/slow-show-$unit" ]; then
+        sleep 10
+    fi
+    if [ -e "$dir/slow-show-once-$unit" ]; then
+        count="$dir/slow-show-count-$unit"
+        if [ ! -e "$count" ]; then
+            : > "$count"
+            sleep 10
+        fi
+    fi
+    if [ -e "$dir/running-$unit" ]; then
+        printf 'LoadState=loaded\nActiveState=active\nSubState=running\n'
+        exit 0
+    fi
+    if [ -e "$dir/running-once-$unit" ]; then
+        count="$dir/running-count-$unit"
+        if [ ! -e "$count" ]; then
+            : > "$count"
+            printf 'LoadState=loaded\nActiveState=active\nSubState=running\n'
+            exit 0
+        fi
+    fi
+    if [ -e "$dir/notwaiting-$unit" ] || [ -e "$dir/notwaiting" ]; then
+        printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\n'
+        exit 0
+    fi
+    if [ -e "$dir/show-hook" ]; then
+        "$dir/show-hook" "$unit"
+    fi
+    printf 'LoadState=loaded\nActiveState=active\nSubState=waiting\n'
+    ;;
+esac
 )sh");
         ASSERT_TRUE(result);
         fs::permissions(systemctl, fs::perms::owner_all);
@@ -61,6 +175,36 @@ fi
         if (!written) {
             return testing::AssertionFailure() << written.error().message();
         }
+        return testing::AssertionSuccess();
+    }
+
+    testing::AssertionResult configureCommand(const std::string &name,
+                                              const fs::path &script,
+                                              const std::vector<std::string> &extraArguments,
+                                              const std::vector<std::string> &paths) const
+    {
+        json argv = json::array({ script.string() });
+        for (const auto &argument : extraArguments) {
+            argv.push_back(argument);
+        }
+        const json config{ { "version", "1" },
+                           { "generator", "command" },
+                           { "argv", std::move(argv) },
+                           { "watchPathChanged", paths } };
+        auto written = writeFile(configDir / (name + ".json"), config.dump());
+        if (!written) {
+            return testing::AssertionFailure() << written.error().message();
+        }
+        return testing::AssertionSuccess();
+    }
+
+    testing::AssertionResult writeScript(const fs::path &path, const std::string &content) const
+    {
+        auto written = writeFile(path, content);
+        if (!written) {
+            return testing::AssertionFailure() << written.error().message();
+        }
+        fs::permissions(path, fs::perms::owner_all);
         return testing::AssertionSuccess();
     }
 
@@ -116,9 +260,7 @@ TEST_F(CdiDrvWatchTest, GeneratesOneWatchPerConfigurationWithoutRunningGenerator
     EXPECT_THAT(*intel, HasSubstr("PathChanged=/usr/lib/driver with spaces.so\n"));
     auto commands = readFile(calls);
     ASSERT_TRUE(commands);
-    EXPECT_EQ(*commands,
-              "daemon-reload\n"
-              "--no-block restart -- ll-cdi-drv-watch@intel.path ll-cdi-drv-watch@nvidia.path\n");
+    EXPECT_EQ(*commands, "daemon-reload\n" + startWatches({ "intel", "nvidia" }));
 }
 
 TEST_F(CdiDrvWatchTest, RewritesUnchangedDefinitionsAndRestartsWatches)
@@ -135,9 +277,7 @@ TEST_F(CdiDrvWatchTest, RewritesUnchangedDefinitionsAndRestartsWatches)
     EXPECT_NE(before.st_ino, after.st_ino);
     auto commands = readFile(calls);
     ASSERT_TRUE(commands);
-    EXPECT_EQ(*commands,
-              "daemon-reload\n"
-              "--no-block restart -- ll-cdi-drv-watch@nvidia.path\n");
+    EXPECT_EQ(*commands, "daemon-reload\n" + startWatches({ "nvidia" }));
 }
 
 TEST_F(CdiDrvWatchTest, RestartsAllWatchesInTheFullRefreshScope)
@@ -150,9 +290,7 @@ TEST_F(CdiDrvWatchTest, RestartsAllWatchesInTheFullRefreshScope)
     ASSERT_TRUE(sync());
     auto commands = readFile(calls);
     ASSERT_TRUE(commands);
-    EXPECT_EQ(*commands,
-              "daemon-reload\n"
-              "--no-block restart -- ll-cdi-drv-watch@intel.path ll-cdi-drv-watch@nvidia.path\n");
+    EXPECT_EQ(*commands, "daemon-reload\n" + startWatches({ "intel", "nvidia" }));
     auto content = readFile(unitDir / "ll-cdi-drv-watch@nvidia.path");
     ASSERT_TRUE(content);
     EXPECT_THAT(*content, HasSubstr("PathChanged=/usr/lib/nvidia.so\n"));
@@ -175,7 +313,8 @@ TEST_F(CdiDrvWatchTest, StopsWatchesForDeletedAndClearedConfigurations)
     auto commands = readFile(calls);
     ASSERT_TRUE(commands);
     EXPECT_EQ(*commands,
-              "--no-block stop -- ll-cdi-drv-watch@intel.path ll-cdi-drv-watch@nvidia.path\n"
+              "stop -- ll-cdi-drv-watch@intel.path\n"
+              "stop -- ll-cdi-drv-watch@nvidia.path\n"
               "daemon-reload\n");
 }
 
@@ -255,16 +394,14 @@ TEST_F(CdiDrvWatchTest, RetriesManagerUpdatesAfterFailure)
     ASSERT_TRUE(configure("nvidia", { "/usr/bin/nvidia-ctk" }));
     const auto failure = directory.path() / "fail";
     ASSERT_TRUE(writeFile(failure, ""));
-    EXPECT_FALSE(sync());
+    EXPECT_TRUE(sync());
     EXPECT_TRUE(fs::exists(unitDir / "ll-cdi-drv-watch@nvidia.path"));
     ASSERT_TRUE(fs::remove(failure));
     ASSERT_TRUE(writeFile(calls, ""));
     ASSERT_TRUE(sync());
     auto commands = readFile(calls);
     ASSERT_TRUE(commands);
-    EXPECT_EQ(*commands,
-              "daemon-reload\n"
-              "--no-block restart -- ll-cdi-drv-watch@nvidia.path\n");
+    EXPECT_EQ(*commands, "daemon-reload\n" + startWatches({ "nvidia" }));
 }
 
 TEST_F(CdiDrvWatchTest, KeepsExistingWatchesWhenConfigurationDirectoryCannotBeRead)
@@ -303,9 +440,7 @@ TEST_F(CdiDrvWatchTest, NamedSynchronizationUpdatesOnlyRequestedConfigurations)
     EXPECT_TRUE(fs::exists(unitDir / "ll-cdi-drv-watch@amd.path"));
     auto commands = readFile(calls);
     ASSERT_TRUE(commands);
-    EXPECT_EQ(*commands,
-              "daemon-reload\n"
-              "--no-block restart -- ll-cdi-drv-watch@amd.path ll-cdi-drv-watch@nvidia.path\n");
+    EXPECT_EQ(*commands, "daemon-reload\n" + startWatches({ "amd", "nvidia" }));
 }
 
 TEST_F(CdiDrvWatchTest, NamedSynchronizationRemovesOnlyDeletedOrClearedWatches)
@@ -327,7 +462,7 @@ TEST_F(CdiDrvWatchTest, NamedSynchronizationRemovesOnlyDeletedOrClearedWatches)
         auto commands = readFile(calls);
         ASSERT_TRUE(commands);
         EXPECT_EQ(*commands,
-                  "--no-block stop -- ll-cdi-drv-watch@nvidia.path\n"
+                  "stop -- ll-cdi-drv-watch@nvidia.path\n"
                   "daemon-reload\n");
     }
 }
@@ -340,7 +475,7 @@ TEST_F(CdiDrvWatchTest, NamedSynchronizationRecoversOnlyTheRequestedWatchAfterFa
     ASSERT_TRUE(configure("nvidia", { "/usr/lib/nvidia.so" }));
     const auto failure = directory.path() / "fail";
     ASSERT_TRUE(writeFile(failure, ""));
-    EXPECT_FALSE(sync({ false, { "nvidia" } }));
+    EXPECT_TRUE(sync({ false, { "nvidia" } }));
     ASSERT_TRUE(fs::remove(failure));
     ASSERT_TRUE(configure("intel", { "/usr/lib/intel-new.so" }));
     ASSERT_TRUE(writeFile(calls, ""));
@@ -352,9 +487,7 @@ TEST_F(CdiDrvWatchTest, NamedSynchronizationRecoversOnlyTheRequestedWatchAfterFa
     ASSERT_TRUE(sync({ false, { "nvidia" } }));
     commands = readFile(calls);
     ASSERT_TRUE(commands);
-    EXPECT_EQ(*commands,
-              "daemon-reload\n"
-              "--no-block restart -- ll-cdi-drv-watch@nvidia.path\n");
+    EXPECT_EQ(*commands, "daemon-reload\n" + startWatches({ "nvidia" }));
 }
 
 TEST_F(CdiDrvWatchTest, NamedRefreshUsesTheSameScopeForWatchesAndGeneration)
@@ -390,6 +523,9 @@ if [ ! -e "${0%/*}/requested" ]; then
     : > "${0%/*}/runtime/pending/refresh-all"
 fi
 printf '%s\n' "$*" >> "${0%/*}/calls"
+if [ "$1" = show ]; then
+    printf 'LoadState=loaded\nActiveState=active\nSubState=waiting\n'
+fi
 )sh"));
     linglong::cdi_drv::RefreshOptions options{ configDir, runtimeDir, {}, true };
     options.idleTimeout = std::chrono::seconds::zero();
@@ -399,8 +535,7 @@ printf '%s\n' "$*" >> "${0%/*}/calls"
     EXPECT_FALSE(fs::exists(runtimeDir / "pending/refresh-all"));
     const auto commands = readFile(calls);
     ASSERT_TRUE(commands);
-    const std::string batch = "daemon-reload\n"
-                              "--no-block restart -- ll-cdi-drv-watch@nvidia.path\n";
+    const std::string batch = "daemon-reload\n" + startWatch("nvidia");
     EXPECT_EQ(*commands, batch + batch);
     EXPECT_TRUE(fs::exists(unitDir / "ll-cdi-drv-watch@nvidia.path"));
     // The missing generator does not prevent installing watches.
@@ -444,6 +579,9 @@ TEST_F(CdiDrvWatchTest, SourceChangesDuringWatchCommitApplyOnTheNextRefresh)
     // Change the source when the generated watch definitions are committed.
     ASSERT_TRUE(writeFile(systemctl, R"sh(#!/bin/sh
 /bin/cp "${0%/*}/updated.json" "${0%/*}/config/builtin.json"
+if [ "$1" = show ]; then
+    printf 'LoadState=loaded\nActiveState=active\nSubState=waiting\n'
+fi
 )sh"));
     const auto runtimeDir = directory.path() / "runtime";
     linglong::cdi_drv::RefreshOptions options{ configDir, runtimeDir };
@@ -522,11 +660,11 @@ TEST_F(CdiDrvWatchTest, FullRefreshRemovesDeletedWatchesWithoutPriorGeneratedArt
     EXPECT_FALSE(fs::exists(watch));
 }
 
-TEST_F(CdiDrvWatchTest, ProcessesConfigurationsIndividuallyAndReloadsWatchesOnceAtTheEnd)
+TEST_F(CdiDrvWatchTest, SynchronizesWatchesOnceBeforeGeneratingAllConfigurations)
 {
     const auto generator = directory.path() / "generate-a";
     ASSERT_TRUE(writeFile(generator, R"sh(#!/bin/sh
-if [ -e "${0%/*}/calls" ]; then
+if [ ! -e "${0%/*}/calls" ]; then
     exit 1
 fi
 /bin/cp "${0%/*}/updated-a.json" "${0%/*}/config/a.json"
@@ -563,18 +701,16 @@ printf '%s' "$1"
     const auto generatedB = readFile(runtimeDir / "spec/b.json");
     ASSERT_TRUE(generatedB);
     EXPECT_EQ(json::parse(*generatedB)["devices"][0]["containerEdits"]["env"],
-              json::array({ "AFTER=1" }));
+              json::array({ "BEFORE=1" }));
     const auto watchA = readFile(unitDir / "ll-cdi-drv-watch@a.path");
     ASSERT_TRUE(watchA);
     EXPECT_THAT(*watchA, HasSubstr("PathChanged=/usr/lib/a-original.so\n"));
     const auto watchB = readFile(unitDir / "ll-cdi-drv-watch@b.path");
     ASSERT_TRUE(watchB);
-    EXPECT_THAT(*watchB, HasSubstr("PathChanged=/usr/lib/b-updated.so\n"));
+    EXPECT_THAT(*watchB, HasSubstr("PathChanged=/usr/lib/b-original.so\n"));
     const auto commands = readFile(calls);
     ASSERT_TRUE(commands);
-    EXPECT_EQ(*commands,
-              "daemon-reload\n"
-              "--no-block restart -- ll-cdi-drv-watch@a.path ll-cdi-drv-watch@b.path\n");
+    EXPECT_EQ(*commands, "daemon-reload\n" + startWatches({ "a", "b" }));
 }
 
 TEST_F(CdiDrvWatchTest, CommitsAllPreparedWatchesOnceWhenEveryGeneratorFails)
@@ -591,9 +727,7 @@ TEST_F(CdiDrvWatchTest, CommitsAllPreparedWatchesOnceWhenEveryGeneratorFails)
     EXPECT_TRUE(fs::exists(unitDir / "ll-cdi-drv-watch@b.path"));
     const auto commands = readFile(calls);
     ASSERT_TRUE(commands);
-    EXPECT_EQ(*commands,
-              "daemon-reload\n"
-              "--no-block restart -- ll-cdi-drv-watch@a.path ll-cdi-drv-watch@b.path\n");
+    EXPECT_EQ(*commands, "daemon-reload\n" + startWatches({ "a", "b" }));
 }
 
 TEST_F(CdiDrvWatchTest, ReactivatesUnchangedWatchAfterRestartFailureOnNextRefresh)
@@ -602,16 +736,383 @@ TEST_F(CdiDrvWatchTest, ReactivatesUnchangedWatchAfterRestartFailureOnNextRefres
     ASSERT_TRUE(sync());
     const auto failure = directory.path() / "fail-restart";
     ASSERT_TRUE(writeFile(failure, ""));
-    EXPECT_FALSE(sync({ false, { "nvidia" } }));
+    EXPECT_TRUE(sync({ false, { "nvidia" } }));
     ASSERT_TRUE(fs::remove(failure));
     ASSERT_TRUE(writeFile(calls, ""));
     ASSERT_TRUE(sync({ false, { "nvidia" } }));
     const auto commands = readFile(calls);
     ASSERT_TRUE(commands);
-    EXPECT_EQ(*commands,
-              "daemon-reload\n"
-              "--no-block restart -- ll-cdi-drv-watch@nvidia.path\n");
-    EXPECT_FALSE(fs::exists(unitDir / ".ll-cdi-drv-watch-dirty"));
+    EXPECT_EQ(*commands, "daemon-reload\n" + startWatches({ "nvidia" }));
 }
 
+TEST_F(CdiDrvWatchTest, SynchronizesWatchesBeforeRunningGenerators)
+{
+    const auto dependency = directory.path() / "window.so";
+    const auto generator = directory.path() / "generator";
+    const auto count = directory.path() / "generator-count";
+    const auto original = directory.path() / "original.json";
+    const auto updated = directory.path() / "updated.json";
+    const auto seeded = directory.path() / "seeded";
+    ASSERT_TRUE(writeFile(original, specWithEnv("ORIGINAL=1")));
+    ASSERT_TRUE(writeFile(updated, specWithEnv("UPDATED=1")));
+    ASSERT_TRUE(writeScript(generator,
+                            "#!/bin/sh\n"
+                            "printf 'run\\n' >> '"
+                              + count.string()
+                              + "'\n"
+                                "if [ -e '"
+                              + dependency.string()
+                              + "' ]; then\n"
+                                "  cat '"
+                              + updated.string()
+                              + "'\n"
+                                "else\n"
+                                "  cat '"
+                              + original.string()
+                              + "'\n"
+                                "fi\n"));
+    ASSERT_TRUE(writeScript(directory.path() / "show-hook",
+                            "#!/bin/sh\n"
+                            "if [ ! -e '"
+                              + seeded.string()
+                              + "' ]; then\n"
+                                "  printf 'changed' > '"
+                              + dependency.string()
+                              + "'\n"
+                                "  : > '"
+                              + seeded.string()
+                              + "'\n"
+                                "fi\n"));
+    ASSERT_TRUE(configureCommand("builtin", generator, {}, { dependency.string() }));
+
+    const auto runtimeDir = directory.path() / "runtime";
+    linglong::cdi_drv::RefreshOptions options{ configDir, runtimeDir };
+    options.watches = { unitDir, systemctl.string() };
+    auto result = linglong::cdi_drv::refresh(options);
+    ASSERT_TRUE(result) << result.error().message();
+
+    EXPECT_EQ(countLines(count), 1U);
+    auto spec = readFile(runtimeDir / "spec/builtin.json");
+    ASSERT_TRUE(spec);
+    EXPECT_EQ(json::parse(*spec)["devices"][0]["containerEdits"]["env"],
+              json::array({ "UPDATED=1" }));
+    auto commands = readFile(calls);
+    ASSERT_TRUE(commands);
+    EXPECT_EQ(countOccurrences(*commands, "restart -- ll-cdi-drv-watch@builtin.path"), 1U);
+    EXPECT_EQ(countOccurrences(*commands,
+                               "show -p LoadState -p ActiveState -p SubState -- "
+                               "ll-cdi-drv-watch@builtin.path"),
+              1U);
+}
+
+TEST_F(CdiDrvWatchTest, PollsRunningSubStateUntilWaiting)
+{
+    const auto dependency = directory.path() / "stable.so";
+    ASSERT_TRUE(writeFile(dependency, "stable"));
+    const auto generator = directory.path() / "generator";
+    const auto count = directory.path() / "generator-count";
+    const auto spec = directory.path() / "spec.json";
+    ASSERT_TRUE(writeFile(spec, specWithEnv("POLL=1")));
+    ASSERT_TRUE(writeScript(generator,
+                            "#!/bin/sh\n"
+                            "printf 'run\\n' >> '"
+                              + count.string()
+                              + "'\n"
+                                "cat '"
+                              + spec.string() + "'\n"));
+    ASSERT_TRUE(configureCommand("builtin", generator, {}, { dependency.string() }));
+    ASSERT_TRUE(writeFile(directory.path() / ("running-once-" + watchUnit("builtin")), ""));
+
+    const auto runtimeDir = directory.path() / "runtime";
+    linglong::cdi_drv::RefreshOptions options{ configDir, runtimeDir };
+    options.watches = { unitDir, systemctl.string() };
+    auto result = linglong::cdi_drv::refresh(options);
+    ASSERT_TRUE(result) << result.error().message();
+
+    EXPECT_EQ(countLines(count), 1U);
+    auto commands = readFile(calls);
+    ASSERT_TRUE(commands);
+    EXPECT_EQ(countOccurrences(*commands, "restart -- ll-cdi-drv-watch@builtin.path"), 1U);
+    EXPECT_EQ(countOccurrences(*commands,
+                               "show -p LoadState -p ActiveState -p SubState -- "
+                               "ll-cdi-drv-watch@builtin.path"),
+              2U);
+}
+
+TEST_F(CdiDrvWatchTest, SkipsConfigurationThatDoesNotEnterWaitingState)
+{
+    const auto dependencyA = directory.path() / "a-window.so";
+    const auto dependencyB = directory.path() / "b-stable.so";
+    ASSERT_TRUE(writeFile(dependencyB, "stable"));
+    const auto generatorA = directory.path() / "generator-a";
+    const auto generatorB = directory.path() / "generator-b";
+    const auto countA = directory.path() / "count-a";
+    const auto countB = directory.path() / "count-b";
+    const auto originalA = directory.path() / "original-a.json";
+    const auto specB = directory.path() / "spec-b.json";
+    ASSERT_TRUE(writeFile(originalA, specWithEnv("A=ORIGINAL")));
+    ASSERT_TRUE(writeFile(specB, specWithEnv("B=STABLE")));
+    ASSERT_TRUE(writeScript(generatorA,
+                            "#!/bin/sh\n"
+                            "printf 'run\\n' >> '"
+                              + countA.string()
+                              + "'\n"
+                                "cat '"
+                              + originalA.string() + "'\n"));
+    ASSERT_TRUE(writeScript(generatorB,
+                            "#!/bin/sh\n"
+                            "printf 'run\\n' >> '"
+                              + countB.string()
+                              + "'\n"
+                                "cat '"
+                              + specB.string() + "'\n"));
+    ASSERT_TRUE(configureCommand("a", generatorA, {}, { dependencyA.string() }));
+    ASSERT_TRUE(configureCommand("b", generatorB, {}, { dependencyB.string() }));
+    ASSERT_TRUE(writeFile(directory.path() / ("notwaiting-" + watchUnit("a")), ""));
+
+    const auto runtimeDir = directory.path() / "runtime";
+    linglong::cdi_drv::RefreshOptions options{ configDir, runtimeDir };
+    options.watches = { unitDir, systemctl.string() };
+    auto result = linglong::cdi_drv::refresh(options);
+    ASSERT_TRUE(result) << result.error().message();
+
+    EXPECT_EQ(countLines(countA), 1U);
+    EXPECT_EQ(countLines(countB), 1U);
+    auto specA = readFile(runtimeDir / "spec/a.json");
+    ASSERT_TRUE(specA);
+    EXPECT_EQ(json::parse(*specA)["devices"][0]["containerEdits"]["env"],
+              json::array({ "A=ORIGINAL" }));
+    auto publishedB = readFile(runtimeDir / "spec/b.json");
+    ASSERT_TRUE(publishedB);
+}
+
+TEST_F(CdiDrvWatchTest, RestartTimeoutSkipsOnlyThatConfiguration)
+{
+    const auto dependencyA = directory.path() / "a.so";
+    const auto dependencyB = directory.path() / "b.so";
+    ASSERT_TRUE(writeFile(dependencyA, "a"));
+    ASSERT_TRUE(writeFile(dependencyB, "b"));
+    const auto generatorA = directory.path() / "generator-a";
+    const auto generatorB = directory.path() / "generator-b";
+    const auto specA = directory.path() / "spec-a.json";
+    const auto specB = directory.path() / "spec-b.json";
+    ASSERT_TRUE(writeFile(specA, specWithEnv("A=1")));
+    ASSERT_TRUE(writeFile(specB, specWithEnv("B=1")));
+    ASSERT_TRUE(writeScript(generatorA, "#!/bin/sh\ncat '" + specA.string() + "'\n"));
+    ASSERT_TRUE(writeScript(generatorB, "#!/bin/sh\ncat '" + specB.string() + "'\n"));
+    ASSERT_TRUE(configureCommand("a", generatorA, {}, { dependencyA.string() }));
+    ASSERT_TRUE(configureCommand("b", generatorB, {}, { dependencyB.string() }));
+    ASSERT_TRUE(writeFile(directory.path() / ("slow-restart-" + watchUnit("a")), ""));
+
+    const auto runtimeDir = directory.path() / "runtime";
+    linglong::cdi_drv::RefreshOptions options{ configDir, runtimeDir };
+    options.watches = { unitDir, systemctl.string() };
+    const auto started = std::chrono::steady_clock::now();
+    auto result = linglong::cdi_drv::refresh(options);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_GE(elapsed, std::chrono::seconds(5));
+    EXPECT_LT(elapsed, std::chrono::seconds(9));
+    EXPECT_TRUE(fs::exists(runtimeDir / "spec/a.json"));
+    EXPECT_TRUE(fs::exists(runtimeDir / "spec/b.json"));
+    auto commands = readFile(calls);
+    ASSERT_TRUE(commands);
+    EXPECT_EQ(countOccurrences(*commands,
+                               "show -p LoadState -p ActiveState -p SubState -- "
+                               "ll-cdi-drv-watch@a.path"),
+              0U);
+    EXPECT_EQ(countOccurrences(*commands,
+                               "show -p LoadState -p ActiveState -p SubState -- "
+                               "ll-cdi-drv-watch@b.path"),
+              1U);
+}
+
+TEST_F(CdiDrvWatchTest, StateQueryTimeoutSkipsOnlyThatWatchConfirmation)
+{
+    const auto dependencyA = directory.path() / "a-window.so";
+    const auto dependencyB = directory.path() / "b.so";
+    ASSERT_TRUE(writeFile(dependencyB, "b"));
+    const auto generatorA = directory.path() / "generator-a";
+    const auto generatorB = directory.path() / "generator-b";
+    const auto countA = directory.path() / "count-a";
+    const auto countB = directory.path() / "count-b";
+    const auto specA = directory.path() / "spec-a.json";
+    const auto specB = directory.path() / "spec-b.json";
+    ASSERT_TRUE(writeFile(specA, specWithEnv("A=1")));
+    ASSERT_TRUE(writeFile(specB, specWithEnv("B=1")));
+    ASSERT_TRUE(writeScript(generatorA,
+                            "#!/bin/sh\n"
+                            "printf 'run\\n' >> '"
+                              + countA.string()
+                              + "'\n"
+                                "cat '"
+                              + specA.string() + "'\n"));
+    ASSERT_TRUE(writeScript(generatorB,
+                            "#!/bin/sh\n"
+                            "printf 'run\\n' >> '"
+                              + countB.string()
+                              + "'\n"
+                                "cat '"
+                              + specB.string() + "'\n"));
+    ASSERT_TRUE(configureCommand("a", generatorA, {}, { dependencyA.string() }));
+    ASSERT_TRUE(configureCommand("b", generatorB, {}, { dependencyB.string() }));
+    ASSERT_TRUE(writeFile(directory.path() / ("slow-show-" + watchUnit("a")), ""));
+
+    const auto runtimeDir = directory.path() / "runtime";
+    linglong::cdi_drv::RefreshOptions options{ configDir, runtimeDir };
+    options.watches = { unitDir, systemctl.string() };
+    const auto started = std::chrono::steady_clock::now();
+    auto result = linglong::cdi_drv::refresh(options);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_GE(elapsed, std::chrono::seconds(5));
+    EXPECT_LT(elapsed, std::chrono::seconds(9));
+    EXPECT_EQ(countLines(countA), 1U);
+    EXPECT_EQ(countLines(countB), 1U);
+    auto commands = readFile(calls);
+    ASSERT_TRUE(commands);
+    EXPECT_GE(countOccurrences(*commands,
+                               "show -p LoadState -p ActiveState -p SubState -- "
+                               "ll-cdi-drv-watch@a.path"),
+              2U);
+    EXPECT_EQ(countOccurrences(*commands,
+                               "show -p LoadState -p ActiveState -p SubState -- "
+                               "ll-cdi-drv-watch@b.path"),
+              1U);
+}
+
+TEST_F(CdiDrvWatchTest, RetriesTimedOutStateQueryUntilWaiting)
+{
+    const auto dependency = directory.path() / "window.so";
+    const auto generator = directory.path() / "generator";
+    const auto count = directory.path() / "generator-count";
+    const auto original = directory.path() / "original.json";
+    const auto updated = directory.path() / "updated.json";
+    const auto seeded = directory.path() / "seeded";
+    ASSERT_TRUE(writeFile(original, specWithEnv("ORIGINAL=1")));
+    ASSERT_TRUE(writeFile(updated, specWithEnv("UPDATED=1")));
+    ASSERT_TRUE(writeScript(generator,
+                            "#!/bin/sh\n"
+                            "printf 'run\\n' >> '"
+                              + count.string()
+                              + "'\n"
+                                "if [ -e '"
+                              + dependency.string()
+                              + "' ]; then\n"
+                                "  cat '"
+                              + updated.string()
+                              + "'\n"
+                                "else\n"
+                                "  cat '"
+                              + original.string()
+                              + "'\n"
+                                "fi\n"));
+    ASSERT_TRUE(writeScript(directory.path() / "show-hook",
+                            "#!/bin/sh\n"
+                            "if [ ! -e '"
+                              + seeded.string()
+                              + "' ]; then\n"
+                                "  printf 'changed' > '"
+                              + dependency.string()
+                              + "'\n"
+                                "  : > '"
+                              + seeded.string()
+                              + "'\n"
+                                "fi\n"));
+    ASSERT_TRUE(configureCommand("builtin", generator, {}, { dependency.string() }));
+    ASSERT_TRUE(writeFile(directory.path() / ("slow-show-once-" + watchUnit("builtin")), ""));
+
+    const auto runtimeDir = directory.path() / "runtime";
+    linglong::cdi_drv::RefreshOptions options{ configDir, runtimeDir };
+    options.watches = { unitDir, systemctl.string() };
+    const auto started = std::chrono::steady_clock::now();
+    auto result = linglong::cdi_drv::refresh(options);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_GE(elapsed, std::chrono::seconds(1));
+    EXPECT_LT(elapsed, std::chrono::seconds(4));
+
+    EXPECT_EQ(countLines(count), 1U);
+    auto spec = readFile(runtimeDir / "spec/builtin.json");
+    ASSERT_TRUE(spec);
+    EXPECT_EQ(json::parse(*spec)["devices"][0]["containerEdits"]["env"],
+              json::array({ "UPDATED=1" }));
+    auto commands = readFile(calls);
+    ASSERT_TRUE(commands);
+    EXPECT_GE(countOccurrences(*commands,
+                               "show -p LoadState -p ActiveState -p SubState -- "
+                               "ll-cdi-drv-watch@builtin.path"),
+              2U);
+}
+
+TEST_F(CdiDrvWatchTest, ReloadTimeoutSkipsConfirmationButStillPublishes)
+{
+    const auto dependency = directory.path() / "stable.so";
+    ASSERT_TRUE(writeFile(dependency, "stable"));
+    const auto generator = directory.path() / "generator";
+    const auto spec = directory.path() / "spec.json";
+    ASSERT_TRUE(writeFile(spec, specWithEnv("RELOAD=1")));
+    ASSERT_TRUE(writeScript(generator, "#!/bin/sh\ncat '" + spec.string() + "'\n"));
+    ASSERT_TRUE(configureCommand("builtin", generator, {}, { dependency.string() }));
+    ASSERT_TRUE(writeFile(directory.path() / "slow-daemon-reload", ""));
+
+    const auto runtimeDir = directory.path() / "runtime";
+    linglong::cdi_drv::RefreshOptions options{ configDir, runtimeDir };
+    options.watches = { unitDir, systemctl.string() };
+    const auto started = std::chrono::steady_clock::now();
+    auto result = linglong::cdi_drv::refresh(options);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_GE(elapsed, std::chrono::seconds(5));
+    EXPECT_LT(elapsed, std::chrono::seconds(9));
+    EXPECT_TRUE(fs::exists(runtimeDir / "spec/builtin.json"));
+    EXPECT_TRUE(fs::exists(unitDir / "ll-cdi-drv-watch@builtin.path"));
+    auto commands = readFile(calls);
+    ASSERT_TRUE(commands);
+    EXPECT_EQ(countOccurrences(*commands, "restart -- "), 0U);
+}
+
+TEST_F(CdiDrvWatchTest, ReloadFailureSkipsWatchActivationButStillPublishes)
+{
+    const auto dependency = directory.path() / "stable.so";
+    ASSERT_TRUE(writeFile(dependency, "stable"));
+    const auto generator = directory.path() / "generator";
+    const auto spec = directory.path() / "spec.json";
+    ASSERT_TRUE(writeFile(spec, specWithEnv("RELOAD=1")));
+    ASSERT_TRUE(writeScript(generator, "#!/bin/sh\ncat '" + spec.string() + "'\n"));
+    ASSERT_TRUE(configureCommand("builtin", generator, {}, { dependency.string() }));
+    ASSERT_TRUE(writeFile(directory.path() / "fail-reload", ""));
+
+    const auto runtimeDir = directory.path() / "runtime";
+    linglong::cdi_drv::RefreshOptions options{ configDir, runtimeDir };
+    options.watches = { unitDir, systemctl.string() };
+    auto result = linglong::cdi_drv::refresh(options);
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_TRUE(fs::exists(runtimeDir / "spec/builtin.json"));
+    EXPECT_TRUE(fs::exists(unitDir / "ll-cdi-drv-watch@builtin.path"));
+    auto commands = readFile(calls);
+    ASSERT_TRUE(commands);
+    EXPECT_EQ(*commands, "daemon-reload\n");
+}
+
+TEST_F(CdiDrvWatchTest, KeepsObsoleteWatchWhenStopFails)
+{
+    ASSERT_TRUE(configure("nvidia", { "/usr/bin/nvidia-ctk" }));
+    ASSERT_TRUE(sync());
+    const auto unit = unitDir / "ll-cdi-drv-watch@nvidia.path";
+    ASSERT_TRUE(fs::exists(unit));
+    ASSERT_TRUE(fs::remove(configDir / "nvidia.json"));
+    ASSERT_TRUE(writeFile(directory.path() / "fail-stop", ""));
+    ASSERT_TRUE(writeFile(calls, ""));
+    ASSERT_TRUE(sync());
+    EXPECT_TRUE(fs::exists(unit));
+    auto commands = readFile(calls);
+    ASSERT_TRUE(commands);
+    EXPECT_EQ(*commands, "stop -- ll-cdi-drv-watch@nvidia.path\ndaemon-reload\n");
+
+    ASSERT_TRUE(fs::remove(directory.path() / "fail-stop"));
+    ASSERT_TRUE(writeFile(calls, ""));
+    ASSERT_TRUE(sync());
+    EXPECT_FALSE(fs::exists(unit));
+}
 } // namespace

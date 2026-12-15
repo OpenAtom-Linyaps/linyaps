@@ -12,9 +12,15 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <map>
+#include <optional>
 #include <set>
+#include <sstream>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -27,6 +33,10 @@ using utils::filelock::LockType;
 using Units = std::map<std::string, std::string>;
 constexpr std::string_view unitPrefix = "ll-cdi-drv-watch@";
 constexpr std::string_view requestUnitPrefix = "ll-cdi-drv-request@";
+constexpr auto systemctlTimeout = std::chrono::milliseconds(5000);
+constexpr auto statusQueryTimeout = std::chrono::milliseconds(1000);
+constexpr auto watchWaitTimeout = std::chrono::milliseconds(5000);
+constexpr auto watchPollInterval = std::chrono::milliseconds(100);
 
 std::string escapeInstance(std::string_view name)
 {
@@ -100,22 +110,112 @@ Result<void> collectUnitNames(const fs::path &directory, std::set<std::string> &
     return LINGLONG_OK;
 }
 
-Result<void> controlUnits(const std::string &systemctl,
-                          const std::string &action,
-                          const std::set<std::string> &units)
+Result<void> controlUnit(const std::string &systemctl,
+                         const std::string &action,
+                         const std::string &unit)
 {
-    LINGLONG_TRACE("control CDI path units");
+    LINGLONG_TRACE(fmt::format("{} CDI path unit", action));
 
-    if (units.empty()) {
-        return LINGLONG_OK;
-    }
-    std::vector<std::string> args{ "--no-block", action, "--" };
-    args.insert(args.end(), units.begin(), units.end());
-    auto result = utils::Cmd(systemctl).exec(args);
+    auto result = utils::Cmd(systemctl).setTimeout(systemctlTimeout).exec({ action, "--", unit });
     if (!result) {
         return LINGLONG_ERR(result);
     }
     return LINGLONG_OK;
+}
+
+struct UnitState
+{
+    std::string loadState;
+    std::string activeState;
+    std::string subState;
+};
+
+Result<UnitState> queryUnitState(const std::string &systemctl,
+                                 const std::string &unit,
+                                 std::chrono::milliseconds timeout)
+{
+    LINGLONG_TRACE(fmt::format("query CDI path unit state {}", unit));
+
+    auto output = utils::Cmd(systemctl).setTimeout(timeout).exec(
+      { "show", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState", "--", unit });
+    if (!output) {
+        return LINGLONG_ERR(output);
+    }
+
+    std::optional<std::string> loadState;
+    std::optional<std::string> activeState;
+    std::optional<std::string> subState;
+    std::istringstream lines(*output);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const auto separator = line.find('=');
+        if (separator == std::string::npos) {
+            continue;
+        }
+        const auto key = line.substr(0, separator);
+        if (key == "LoadState") {
+            loadState = line.substr(separator + 1);
+        } else if (key == "ActiveState") {
+            activeState = line.substr(separator + 1);
+        } else if (key == "SubState") {
+            subState = line.substr(separator + 1);
+        }
+    }
+    if (!loadState || !activeState || !subState) {
+        return LINGLONG_ERR("systemctl show did not report all unit state fields");
+    }
+    return UnitState{ std::move(*loadState), std::move(*activeState), std::move(*subState) };
+}
+
+Result<void> waitForWaiting(const std::string &systemctl,
+                            const std::string &unit,
+                            std::chrono::steady_clock::time_point deadline)
+{
+    LINGLONG_TRACE(fmt::format("wait for CDI path unit {} to watch", unit));
+
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return LINGLONG_ERR("timed out waiting for CDI path unit to become active", ETIMEDOUT);
+        }
+        auto timeout =
+          std::min(statusQueryTimeout,
+                   std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now));
+        if (timeout <= std::chrono::milliseconds::zero()) {
+            timeout = std::chrono::milliseconds(1);
+        }
+        auto state = queryUnitState(systemctl, unit, timeout);
+        if (!state) {
+            if (state.error().code() == ETIMEDOUT) {
+                continue;
+            }
+            return LINGLONG_ERR(state);
+        }
+        if (state->loadState == "loaded" && state->activeState == "active"
+            && state->subState == "waiting") {
+            return LINGLONG_OK;
+        }
+        if (state->subState != "running") {
+            return LINGLONG_ERR(fmt::format("CDI path unit {} is not waiting ({} {} {})",
+                                            unit,
+                                            state->loadState,
+                                            state->activeState,
+                                            state->subState));
+        }
+        const auto afterQuery = std::chrono::steady_clock::now();
+        if (afterQuery >= deadline) {
+            return LINGLONG_ERR("timed out waiting for CDI path unit to become active", ETIMEDOUT);
+        }
+        const auto pause =
+          std::min(watchPollInterval,
+                   std::chrono::duration_cast<std::chrono::milliseconds>(deadline - afterQuery));
+        if (pause > std::chrono::milliseconds::zero()) {
+            std::this_thread::sleep_for(pause);
+        }
+    }
 }
 
 } // namespace
@@ -140,22 +240,20 @@ Result<std::optional<std::string>> generateWatch(const std::string &name,
     return std::move(*content);
 }
 
-Result<void> syncWatches(const WatchFiles &watches,
-                         const RefreshRequests &requests,
-                         const WatchOptions &options)
-{
-    LINGLONG_TRACE("synchronize CDI path units");
+namespace {
 
-    const auto &unitDir = options.unitDir;
-    const auto &systemctl = options.systemctl;
+Result<utils::filelock::FileLock> lockWatchDirectory(const WatchOptions &options)
+{
+    LINGLONG_TRACE("lock CDI path unit directory");
+
     std::error_code ec;
-    fs::create_directories(unitDir, ec);
+    fs::create_directories(options.unitDir, ec);
     if (ec) {
         return LINGLONG_ERR("create systemd runtime unit directory", ec);
     }
 
-    auto lock =
-      utils::filelock::FileLock::create(unitDir / ".ll-cdi-drv-watch.lock", LockType::Write);
+    auto lock = utils::filelock::FileLock::create(options.unitDir / ".ll-cdi-drv-watch.lock",
+                                                  LockType::Write);
     if (!lock) {
         return LINGLONG_ERR(lock);
     }
@@ -163,75 +261,139 @@ Result<void> syncWatches(const WatchFiles &watches,
     if (!acquired) {
         return LINGLONG_ERR(acquired);
     }
+    return std::move(*lock);
+}
 
-    Units desired;
-    for (const auto &[name, content] : watches) {
-        if (requests.all || requests.names.find(name) != requests.names.end()) {
-            desired.emplace(watchUnitName(name), content);
+Result<void> applyWatches(const WatchOptions &options,
+                          const Units &desired,
+                          const std::set<std::string> &targets,
+                          const std::set<std::string> &managedUnits)
+{
+    LINGLONG_TRACE("apply CDI path units");
+
+    const auto &unitDir = options.unitDir;
+    const auto &systemctl = options.systemctl;
+
+    std::set<std::string> removed;
+    for (const auto &unit : managedUnits) {
+        if (desired.find(unit) != desired.end()) {
+            continue;
+        }
+        auto exists = pathExists(unitDir / unit);
+        if (!exists) {
+            return LINGLONG_ERR(exists);
+        }
+        if (*exists) {
+            removed.insert(unit);
         }
     }
 
-    std::set<std::string> removed;
-    std::set<std::string> restart;
-    std::set<std::string> names;
+    // Stop obsolete watches before removing their unit definitions. A failed stop
+    // keeps the old unit for the next refresh without blocking other units.
+    for (const auto &unit : removed) {
+        auto stopped = controlUnit(systemctl, "stop", unit);
+        if (!stopped) {
+            LogW("Failed to stop obsolete CDI path unit {}: {}", unit, stopped.error().message());
+            continue;
+        }
+        std::error_code removeEc;
+        fs::remove(unitDir / unit, removeEc);
+        if (removeEc) {
+            LogW("Failed to remove obsolete CDI path unit {}: {}", unit, removeEc.message());
+        }
+    }
+
+    std::set<std::string> written;
+    if (!targets.empty()) {
+        auto staging = utils::TemporaryDirectory::create(".ll-cdi-drv-watch-", unitDir);
+        if (!staging) {
+            return LINGLONG_ERR(staging);
+        }
+        for (const auto &name : targets) {
+            const auto unit = watchUnitName(name);
+            const auto entry = desired.find(unit);
+            if (entry == desired.end()) {
+                continue;
+            }
+            const auto path = staging->path() / unit;
+            auto write = utils::writeFile(path, entry->second);
+            if (!write) {
+                LogW("Failed to write CDI path unit {}: {}", unit, write.error().message());
+                continue;
+            }
+            std::error_code renameEc;
+            fs::rename(path, unitDir / unit, renameEc);
+            if (renameEc) {
+                LogW("Failed to publish CDI path unit {}: {}", unit, renameEc.message());
+                continue;
+            }
+            written.insert(name);
+        }
+    }
+
+    auto reloaded = utils::Cmd(systemctl).setTimeout(systemctlTimeout).exec({ "daemon-reload" });
+    if (!reloaded) {
+        LogW("Failed to reload systemd units for CDI watches: {}", reloaded.error().message());
+        return LINGLONG_OK;
+    }
+
+    for (const auto &name : targets) {
+        if (written.find(name) == written.end()) {
+            continue;
+        }
+        const auto unit = watchUnitName(name);
+        auto restarted = controlUnit(systemctl, "restart", unit);
+        if (!restarted) {
+            LogW("Failed to restart CDI path unit {}: {}", unit, restarted.error().message());
+            continue;
+        }
+        auto waited =
+          waitForWaiting(systemctl, unit, std::chrono::steady_clock::now() + watchWaitTimeout);
+        if (!waited) {
+            LogW("CDI path unit {} did not confirm waiting state: {}",
+                 unit,
+                 waited.error().message());
+            continue;
+        }
+    }
+    return LINGLONG_OK;
+}
+
+} // namespace
+
+Result<void> syncWatches(const WatchFiles &watches,
+                         const RefreshRequests &requests,
+                         const WatchOptions &options)
+{
+    LINGLONG_TRACE("synchronize CDI path units");
+
+    auto lock = lockWatchDirectory(options);
+    if (!lock) {
+        return LINGLONG_ERR(lock);
+    }
+
+    Units desired;
+    std::set<std::string> targets;
+    for (const auto &[name, content] : watches) {
+        if (requests.all || requests.names.find(name) != requests.names.end()) {
+            desired.emplace(watchUnitName(name), content);
+            targets.insert(name);
+        }
+    }
+
+    std::set<std::string> managedUnits;
     if (requests.all) {
-        auto collected = collectUnitNames(unitDir, names);
+        auto collected = collectUnitNames(options.unitDir, managedUnits);
         if (!collected) {
             return LINGLONG_ERR(collected);
         }
     } else {
         for (const auto &name : requests.names) {
-            names.insert(watchUnitName(name));
-        }
-    }
-    for (const auto &name : names) {
-        if (desired.find(name) != desired.end()) {
-            continue;
-        }
-        auto exists = pathExists(unitDir / name);
-        if (!exists) {
-            return LINGLONG_ERR(exists);
-        }
-        if (*exists) {
-            removed.insert(name);
+            managedUnits.insert(watchUnitName(name));
         }
     }
 
-    // Stop obsolete watches before removing their unit definitions.
-    auto stopped = controlUnits(systemctl, "stop", removed);
-    if (!stopped) {
-        return LINGLONG_ERR(stopped);
-    }
-    for (const auto &name : removed) {
-        fs::remove(unitDir / name, ec);
-        if (ec) {
-            return LINGLONG_ERR("remove obsolete CDI path unit", ec);
-        }
-    }
-
-    if (!desired.empty()) {
-        auto staging = utils::TemporaryDirectory::create(".ll-cdi-drv-watch-", unitDir);
-        if (!staging) {
-            return LINGLONG_ERR(staging);
-        }
-        for (const auto &[name, content] : desired) {
-            const auto path = staging->path() / name;
-            auto written = utils::writeFile(path, content);
-            if (!written) {
-                return LINGLONG_ERR(written);
-            }
-            fs::rename(path, unitDir / name, ec);
-            if (ec) {
-                return LINGLONG_ERR("publish CDI path unit", ec);
-            }
-            restart.insert(name);
-        }
-    }
-    auto reloaded = utils::Cmd(systemctl).exec({ "daemon-reload" });
-    if (!reloaded) {
-        return LINGLONG_ERR(reloaded);
-    }
-    return controlUnits(systemctl, "restart", restart);
+    return applyWatches(options, desired, targets, managedUnits);
 }
 
 } // namespace linglong::cdi_drv

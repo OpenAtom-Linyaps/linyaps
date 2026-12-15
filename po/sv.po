@@ -184,11 +184,11 @@ msgid ""
 "ll-cli run org.deepin.demo -- bash -x /path/to/bash/script"
 msgstr ""
 "Användning: ll-cli run [FLAGGOR] APP [KOMMANDO...]\n"
-"\n"
+" \n"
 "Exempel:\n"
-"# kör applikation efter appid\n"
+"# kör program efter program-ID\n"
 "ll-cli run org.deepin.demo\n"
-"# kör kommandon i behållaren istället för att köra applikationen\n"
+"# kör kommandon i behållaren i stället för att köra programmet\n"
 "ll-cli run org.deepin.demo bash\n"
 "ll-cli run org.deepin.demo -- bash\n"
 "ll-cli run org.deepin.demo -- bash -x /sökväg/till/bash/script"
@@ -285,11 +285,11 @@ msgstr "Ange katalogen som gdb använder för att läsa in felsökningssymboler"
 
 #: ../apps/ll-cli/src/main.cpp:209 ../apps/ll-cli/src/main.cpp:241
 msgid "Run commands in a running sandbox"
-msgstr "Kör kommandon i en körande sandlåda"
+msgstr "Kör kommandon i en behållare som körs"
 
 #: ../apps/ll-cli/src/main.cpp:215
 msgid "List running applications"
-msgstr "Lista körande program"
+msgstr "Lista program som körs"
 
 #: ../apps/ll-cli/src/main.cpp:218
 msgid "Do not truncate container IDs"
@@ -305,7 +305,7 @@ msgstr "Gå in i namnrymden där programmet körs"
 
 #: ../apps/ll-cli/src/main.cpp:234
 msgid "Specify the application running instance(you can get it by ps command)"
-msgstr "Ange programmets körande instans (du kan hämta den med kommandot ps)"
+msgstr "Ange programmets körande instans (den kan hämtas med kommandot ps)"
 
 #: ../apps/ll-cli/src/main.cpp:238
 msgid "Specify working directory"
@@ -944,7 +944,7 @@ msgstr "Bygg i en isolerad nätverksmiljö"
 #. add builder run
 #: ../apps/ll-builder/src/main.cpp:559
 msgid "Run built linyaps app"
-msgstr "Kör byggt linyaps-program"
+msgstr "Kör byggt Linyaps-program"
 
 #: ../apps/ll-builder/src/main.cpp:560
 msgid "Usage: ll-builder run [OPTIONS] [COMMAND...]"

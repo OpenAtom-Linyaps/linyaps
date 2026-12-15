@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <chrono>
 #include <map>
+#include <optional>
 #include <set>
 #include <system_error>
 #include <thread>
@@ -241,8 +242,6 @@ Result<RefreshRequests> claimRequests(const fs::path &runtimeDir)
     return requests;
 }
 
-using Artifacts = std::map<std::string, GeneratedFiles>;
-
 Result<SourceSpecs> listSpecFiles(const fs::path &directory)
 {
     LINGLONG_TRACE("list published CDI spec files");
@@ -263,21 +262,35 @@ Result<SourceSpecs> listSpecFiles(const fs::path &directory)
     return specs;
 }
 
-struct GeneratedBatch
+struct PreparedConfig
 {
-    Artifacts files;
-    WatchFiles watches;
+    types::CdiDrvConfig config;
+    std::optional<std::string> watch;
+    std::optional<GeneratedFiles> files;
 };
 
-Result<GeneratedBatch> generateFiles(const fs::path &configDir, const RefreshRequests &requests)
+using PreparedConfigs = std::map<std::string, PreparedConfig>;
+
+WatchFiles collectWatchFiles(const PreparedConfigs &configs)
 {
-    LINGLONG_TRACE("generate CDI source artifacts");
+    WatchFiles watches;
+    for (const auto &[name, prepared] : configs) {
+        if (prepared.watch) {
+            watches.emplace(name, *prepared.watch);
+        }
+    }
+    return watches;
+}
+
+Result<PreparedConfigs> loadConfigs(const fs::path &configDir, const RefreshRequests &requests)
+{
+    LINGLONG_TRACE("load CDI source configurations");
 
     auto names = configNames(configDir, requests);
     if (!names) {
         return LINGLONG_ERR(names);
     }
-    GeneratedBatch batch;
+    PreparedConfigs configs;
     for (const auto &name : *names) {
         auto config = loadConfig(configDir / (name + ".json"));
         if (!config) {
@@ -286,20 +299,29 @@ Result<GeneratedBatch> generateFiles(const fs::path &configDir, const RefreshReq
         if (!*config) {
             continue;
         }
-        auto watch = generateWatch(name, **config);
+        PreparedConfig prepared;
+        prepared.config = std::move(**config);
+        auto watch = generateWatch(name, prepared.config);
         if (!watch) {
             LogE("Skipping CDI watches for {}: {}", name, watch.error().message());
         } else if (*watch) {
-            batch.watches.emplace(name, std::move(**watch));
+            prepared.watch = std::move(**watch);
         }
-        auto generated = generate(name, **config);
+        configs.emplace(name, std::move(prepared));
+    }
+    return configs;
+}
+
+void generateFiles(PreparedConfigs &configs)
+{
+    for (auto &[name, prepared] : configs) {
+        auto generated = generate(name, prepared.config);
         if (!generated) {
             LogE("Skipping CDI source {}: {}", name, generated.error().message());
         } else if (*generated) {
-            batch.files.emplace(name, std::move(**generated));
+            prepared.files = std::move(**generated);
         }
     }
-    return batch;
 }
 
 Result<bool> stageFile(const fs::path &destination,
@@ -340,7 +362,7 @@ Result<void> publish(const fs::path &runtimeDir,
                      const fs::path &current,
                      const SourceSpecs &previous,
                      const SourceNames &next,
-                     const Artifacts &files)
+                     const PreparedConfigs &configs)
 {
     LINGLONG_TRACE("publish CDI generation");
 
@@ -378,21 +400,25 @@ Result<void> publish(const fs::path &runtimeDir,
     bool changed = current.empty() || previous.size() != next.size();
     for (const auto &name : next) {
         const auto cfg = fs::path("cfg") / (name + ".json");
-        const auto artifact = files.find(name);
+        const auto prepared = configs.find(name);
+        const GeneratedFiles *artifact = nullptr;
+        if (prepared != configs.end() && prepared->second.files) {
+            artifact = &*prepared->second.files;
+        }
         const auto old = previous.find(name);
         const auto hadFiles = old != previous.end();
-        const auto spec = fs::path("spec")
-          / (artifact == files.end() ? old->second : fs::path(artifact->second.specFilename));
+        const auto spec =
+          fs::path("spec") / (artifact == nullptr ? old->second : fs::path(artifact->specFilename));
         const auto previousSpec = hadFiles ? fs::path("spec") / old->second : fs::path{};
         auto specResult = stageFile(destination / spec,
                                     hadFiles ? current / previousSpec : fs::path{},
-                                    artifact == files.end() ? nullptr : &artifact->second.spec);
+                                    artifact == nullptr ? nullptr : &artifact->spec);
         if (!specResult) {
             return LINGLONG_ERR(specResult);
         }
         auto configResult = stageFile(destination / cfg,
                                       hadFiles ? current / cfg : fs::path{},
-                                      artifact == files.end() ? nullptr : &artifact->second.config);
+                                      artifact == nullptr ? nullptr : &artifact->config);
         if (!configResult) {
             return LINGLONG_ERR(configResult);
         }
@@ -426,7 +452,7 @@ Result<void> publish(const fs::path &runtimeDir,
 Result<void> refreshGeneration(const fs::path &configDir,
                                const fs::path &runtimeDir,
                                const RefreshRequests &requests,
-                               const WatchOptions &watches)
+                               const WatchOptions &watchOptions)
 {
     LINGLONG_TRACE("refresh CDI generation");
 
@@ -438,14 +464,16 @@ Result<void> refreshGeneration(const fs::path &configDir,
     if (!previous) {
         return LINGLONG_ERR(previous);
     }
-    auto batch = generateFiles(configDir, requests);
-    if (!batch) {
-        return LINGLONG_ERR(batch);
+    auto configs = loadConfigs(configDir, requests);
+    if (!configs) {
+        return LINGLONG_ERR(configs);
     }
-    auto synced = syncWatches(batch->watches, requests, watches);
+    const auto watches = collectWatchFiles(*configs);
+    auto synced = syncWatches(watches, requests, watchOptions);
     if (!synced) {
         LogE("Failed to synchronize CDI watches: {}", synced.error().message());
     }
+    generateFiles(*configs);
 
     SourceNames next;
     if (!requests.all) {
@@ -456,10 +484,12 @@ Result<void> refreshGeneration(const fs::path &configDir,
             next.erase(name);
         }
     }
-    for (const auto &entry : batch->files) {
-        next.emplace(entry.first);
+    for (const auto &[name, prepared] : *configs) {
+        if (prepared.files) {
+            next.emplace(name);
+        }
     }
-    return publish(runtimeDir, *current, *previous, next, batch->files);
+    return publish(runtimeDir, *current, *previous, next, *configs);
 }
 
 Result<bool> refreshBatch(const RefreshOptions &options)

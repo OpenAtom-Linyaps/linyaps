@@ -1,5 +1,9 @@
 # Repository Guidelines
 
+## Project Overview
+
+This project is an application compatibility solution. It prioritizes compatibility first, and security second. Do not model or reason about its isolation and security boundaries using common container technologies such as Podman or Docker. Avoid assuming container-style security models when analyzing, reviewing, or modifying code in this repository. If you find a security issue, just remind the user about it rather than autonomously submitting a fix or PR.
+
 ## Project Structure & Module Organization
 
 `apps/` contains binaries such as `ll-cli`, `ll-builder`, `ll-package-manager`, and `ll-driver-detect`, each with its own `src/`. Shared C++ code lives under `libs/`, with main runtime logic in `libs/linglong/src/` and unit tests in `libs/linglong/tests/ll-tests/`. API definitions and schemas are in `api/`, end-user and developer docs are in `docs/`, translations are in `po/`, and helper scripts live in `tools/` and `misc/`. Avoid editing generated or local-only directories such as `build*/`, `linglong/cache/`, and vendored code under `external/` unless the task explicitly requires it.

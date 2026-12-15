@@ -13,6 +13,7 @@
 #include <cassert>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace linglong::utils::error {
@@ -238,6 +239,16 @@ using Result = tl::expected<Value, Error>;
 
 } // namespace linglong::utils::error
 
+namespace linglong::utils::error::details {
+
+template <typename T>
+constexpr auto moveErrorArg(T &&value) noexcept -> std::remove_reference_t<T> &&
+{
+    return std::move(value);
+}
+
+} // namespace linglong::utils::error::details
+
 // Use this macro to set trace message for the current scope
 #define LINGLONG_TRACE(message) const std::string _linglong_trace_message = message;
 
@@ -258,20 +269,21 @@ using Result = tl::expected<Value, Error>;
     LINGLONG_ERR_GETMACRO(__VA_ARGS__, LINGLONG_ERR_3, LINGLONG_ERR_2, LINGLONG_ERR_1, ...) \
     (__VA_ARGS__)
 
-// std::move is used for Result<Value>
-#define LINGLONG_ERR_1(_1) /*NOLINT*/                                            \
-    tl::unexpected(::linglong::utils::error::Error::Err(__FILE__,                \
-                                                        __LINE__,                \
-                                                        _linglong_trace_message, \
-                                                        std::move((_1)) /*NOLINT*/))
+// Move the argument so lvalue Result values bind to the rvalue-reference overloads.
+#define LINGLONG_ERR_1(_1) /*NOLINT*/                    \
+    tl::unexpected(::linglong::utils::error::Error::Err( \
+      __FILE__,                                          \
+      __LINE__,                                          \
+      _linglong_trace_message,                           \
+      ::linglong::utils::error::details::moveErrorArg((_1)) /*NOLINT*/))
 
-// std::move is used for Result<Value>
-#define LINGLONG_ERR_2(_1, _2) /*NOLINT*/                                        \
-    tl::unexpected(::linglong::utils::error::Error::Err(__FILE__,                \
-                                                        __LINE__,                \
-                                                        _linglong_trace_message, \
-                                                        (_1),                    \
-                                                        std::move((_2)) /*NOLINT*/))
+#define LINGLONG_ERR_2(_1, _2) /*NOLINT*/                \
+    tl::unexpected(::linglong::utils::error::Error::Err( \
+      __FILE__,                                          \
+      __LINE__,                                          \
+      _linglong_trace_message,                           \
+      (_1),                                              \
+      ::linglong::utils::error::details::moveErrorArg((_2)) /*NOLINT*/))
 
 #define LINGLONG_ERR_3(_1, _2, _3) /*NOLINT*/                                    \
     tl::unexpected(::linglong::utils::error::Error::Err(__FILE__,                \

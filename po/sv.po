@@ -73,7 +73,7 @@ msgstr "Modulen är redan installerad."
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3637
 msgid "The module could not be found remotely."
-msgstr "Modulen kunde inte hittas i fjärrkällan."
+msgstr "Modulen hittades inte i fjärrförrådet."
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3640
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3676
@@ -409,7 +409,7 @@ msgstr "Avinstallera en angiven modul"
 
 #: ../apps/ll-cli/src/main.cpp:325
 msgid "Force uninstall base or runtime"
-msgstr "Tvinga avinstallation av bas eller körtid"
+msgstr "Tvinga avinstallation av basen eller körmiljön"
 
 #. below options are used for compatibility with old ll-cli
 #: ../apps/ll-cli/src/main.cpp:331
@@ -422,7 +422,7 @@ msgstr "Avinstallera alla moduler"
 
 #: ../apps/ll-cli/src/main.cpp:345
 msgid "Upgrade the application or runtimes"
-msgstr "Uppgradera programmet eller körtider"
+msgstr "Uppgradera programmet eller körmiljöerna"
 
 #: ../apps/ll-cli/src/main.cpp:348
 msgid "Usage: ll-cli upgrade [OPTIONS] [APP]"
@@ -443,8 +443,8 @@ msgid ""
 "Search the applications/runtimes containing the specified text from the "
 "remote repository"
 msgstr ""
-"Sök efter program och körtider som innehåller den angivna texten i "
-"fjärrförrådet"
+"Sök i fjärrförrådet efter program och körmiljöer som innehåller den angivna "
+"texten"
 
 #: ../apps/ll-cli/src/main.cpp:374
 msgid ""
@@ -483,7 +483,7 @@ msgstr ""
 
 #: ../apps/ll-cli/src/main.cpp:396
 msgid "Specify the repo"
-msgstr "Ange arkivet"
+msgstr "Ange förrådet"
 
 #: ../apps/ll-cli/src/main.cpp:401
 msgid "Include develop application in result"
@@ -617,7 +617,7 @@ msgstr "Användning: ll-cli content [ALTERNATIV] APP"
 
 #: ../apps/ll-cli/src/main.cpp:528
 msgid "Remove the unused base or runtime"
-msgstr "Ta bort oanvänd bas eller körtid"
+msgstr "Ta bort oanvänd bas eller körmiljö"
 
 #: ../apps/ll-cli/src/main.cpp:530
 msgid "Usage: ll-cli prune [OPTIONS]"
@@ -625,7 +625,7 @@ msgstr "Användning: ll-cli prune [ALTERNATIV]"
 
 #: ../apps/ll-cli/src/main.cpp:541
 msgid "Display the inspect information of the installed application"
-msgstr "Visa inspektionsinformation om installerat program"
+msgstr "Visa information om det installerade programmet"
 
 #: ../apps/ll-cli/src/main.cpp:543
 msgid "Usage: ll-cli inspect SUBCOMMAND [OPTIONS]"
@@ -634,7 +634,8 @@ msgstr "Användning: ll-cli inspect DELKOMMANDO [ALTERNATIV]"
 #: ../apps/ll-cli/src/main.cpp:550
 msgid ""
 "Display the data(bundle) directory of the installed(running) application"
-msgstr "Visa datakatalogen (bundle) för installerat eller körande program"
+msgstr ""
+"Visa datakatalogen (bundle) för det installerade eller körande programmet"
 
 #: ../apps/ll-cli/src/main.cpp:551
 msgid "Usage: ll-cli inspect dir [OPTIONS] APP"
@@ -692,8 +693,7 @@ msgid ""
 "Use peer to peer DBus, this is used only in case that DBus daemon is not "
 "available"
 msgstr ""
-"Använd peer-to-peer-D-Bus. Detta används endast när D-Bus-demonen inte är "
-"tillgänglig"
+"Använd direktanslutning via D-Bus när D-Bus-tjänsten inte är tillgänglig"
 
 #. json flag
 #: ../apps/ll-cli/src/main.cpp:605
@@ -711,7 +711,7 @@ msgstr "Visa inte förloppsinformation"
 #. groups for subcommands
 #: ../apps/ll-cli/src/main.cpp:635
 msgid "Managing installed applications and runtimes"
-msgstr "Hantera installerade program och körtider"
+msgstr "Hantera installerade program och körmiljöer"
 
 #: ../apps/ll-cli/src/main.cpp:636
 msgid "Managing running applications"
@@ -854,8 +854,8 @@ msgid ""
 "linyaps builder CLI \n"
 "A CLI program to build linyaps application\n"
 msgstr ""
-"linyaps byggverktyg för kommandoraden\n"
-"Ett kommandoradsprogram för att bygga linyaps-program\n"
+"Kommandoradsverktyget för att bygga Linyaps-program\n"
+"Ett kommandoradsprogram för att bygga Linyaps-program\n"
 
 #: ../apps/ll-builder/src/main.cpp:481
 msgid "Usage: ll-builder [OPTIONS] [SUBCOMMAND]"

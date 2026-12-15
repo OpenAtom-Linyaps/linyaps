@@ -9,7 +9,6 @@
 #include "configure.h"
 #include "linglong/common/dir.h"
 #include "linglong/common/error.h"
-#include "linglong/common/helper.h"
 #include "linglong/common/socket.h"
 #include "linglong/runtime/container_builder.h"
 #include "linglong/runtime/overlayfs_driver.h"

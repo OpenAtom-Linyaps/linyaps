@@ -2377,6 +2377,9 @@ utils::error::Result<void> Builder::run(std::vector<std::string> modules,
         .containerCachePath = appCache,
         .extraMounts = applicationMounts,
     };
+    // ll-builder run 是本地开发调试路径，和 `ll-cli run --device-mode passthru`
+    // 保持一致：把宿主的 /dev 透传进容器，否则 /dev/kvm、/dev/dri 等设备看不到。
+    runOptions.devicePassthru = true;
 
     auto container = this->containerBuilder.createRunContainer(runContext, runOptions);
     if (!container) {
@@ -2457,6 +2460,8 @@ utils::error::Result<void> Builder::runFromRepo(const package::Reference &ref,
             },
           },
     };
+    // 同上：runFromRepo（ll-builder run 跑仓库里已构建的应用）同样透传宿主 /dev。
+    runOptions.devicePassthru = true;
 
     auto container = this->containerBuilder.createRunContainer(runContext, runOptions);
     if (!container) {

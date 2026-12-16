@@ -4,6 +4,7 @@
 
 #include "uab_installation.h"
 
+#include "linglong/runtime/dbus_policy.h"
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 
@@ -262,6 +263,53 @@ utils::error::Result<void> UabInstallationAction::preInstall(PackageTask &task)
                             utils::error::ErrorCode::AppInstallNeedDowngrade);
     }
 
+    std::optional<api::types::v1::ApplicationDBusPermissions> addedPermissions;
+    auto collectDBusPermissions =
+      [&](const std::vector<api::types::v1::UabLayer> &layers) -> utils::error::Result<void> {
+        LINGLONG_TRACE("collect uab D-Bus permissions");
+        for (const auto &layer : layers) {
+            std::optional<api::types::v1::ApplicationDBusPermissions> newPermissions;
+            if (layer.info.permissions && layer.info.permissions->dbus) {
+                newPermissions = layer.info.permissions->dbus;
+            }
+            auto validation = runtime::validateApplicationDBusPermissions(newPermissions);
+            if (!validation) {
+                return LINGLONG_ERR(validation);
+            }
+            if ((layer.info.kind != "app" && layer.info.kind != "extension")
+                || !runtime::hasAnyDBusPermission(newPermissions)) {
+                continue;
+            }
+
+            std::optional<api::types::v1::ApplicationDBusPermissions> oldPermissions;
+            if (operation->oldRef) {
+                auto oldItem =
+                  repo.getLayerItem(*operation->oldRef, layer.info.packageInfoV2Module);
+                if (oldItem && oldItem->info.permissions && oldItem->info.permissions->dbus) {
+                    oldPermissions = oldItem->info.permissions->dbus;
+                }
+            }
+
+            auto added = runtime::computeAddedDBusPermissions(oldPermissions, newPermissions);
+            if (added) {
+                if (!addedPermissions) {
+                    addedPermissions = api::types::v1::ApplicationDBusPermissions{};
+                }
+                runtime::mergeDBusPermissions(*addedPermissions, *added);
+            }
+        }
+        return LINGLONG_OK;
+    };
+
+    auto dbusRes = collectDBusPermissions(checkedLayers.first);
+    if (!dbusRes) {
+        return LINGLONG_ERR(dbusRes);
+    }
+    dbusRes = collectDBusPermissions(checkedLayers.second);
+    if (!dbusRes) {
+        return LINGLONG_ERR(dbusRes);
+    }
+
     if (operation->operation == ActionOperation::Upgrade && !options.skipInteraction) {
         auto additionalMessage = api::types::v1::PackageManager1RequestInteractionAdditionalMessage{
             .localRef = operation->oldRef->toString(),
@@ -269,6 +317,25 @@ utils::error::Result<void> UabInstallationAction::preInstall(PackageTask &task)
         };
         if (!task.requestInteraction(api::types::v1::InteractionMessageType::Upgrade,
                                      additionalMessage)) {
+            task.Cancel();
+            return LINGLONG_ERR("action canceled");
+        }
+    }
+
+    if (addedPermissions && runtime::hasAnyDBusPermission(addedPermissions)
+        && !options.skipInteraction) {
+        auto additionalMessage = api::types::v1::PackageManager1RequestInteractionAdditionalMessage{
+            .localRef = operation->oldRef ? operation->oldRef->toString() : std::string{},
+            .permissions =
+              api::types::v1::ApplicationPermissionsRequest{
+                .appID = operation->newRef->reference.id,
+                .dbus = std::move(addedPermissions),
+              },
+            .remoteRef = operation->newRef->reference.toString(),
+        };
+        if (!task.requestInteraction(api::types::v1::InteractionMessageType::Install,
+                                     additionalMessage)) {
+            LogI("user rejected D-Bus permissions for {}", operation->newRef->reference.toString());
             task.Cancel();
             return LINGLONG_ERR("action canceled");
         }

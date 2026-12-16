@@ -51,6 +51,7 @@ private:
 
     package::FuzzyReference fuzzyRef;
     std::vector<std::string> modules;
+    std::vector<std::string> resolvedModules;
     bool installingExtraModulesOnly{ false };
 
     ActionOperation operation;

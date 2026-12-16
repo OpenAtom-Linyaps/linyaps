@@ -741,6 +741,51 @@ Below is a sequential explanation of each field in info.json:
 
 `version`: Application version, whose format shall meet the requirements described in the Application Version Number section.
 
+#### `permissions` field (D-Bus permissions)
+
+`info.json` may contain an optional `permissions` object declaring extra permissions requested by the application. The top-level `permissions` in `linglong.yaml` is written into `info.json` during build, and D-Bus permissions live under `permissions.dbus`:
+
+```yaml
+permissions:
+  dbus:
+    session:
+      see:
+        - org.freedesktop.Notifications
+      talk:
+        - org.freedesktop.portal.Desktop
+      own:
+        - org.example.demo
+      call:
+        - org.freedesktop.DBus=org.freedesktop.DBus.Peer.Ping
+      broadcast:
+        - org.freedesktop.Notifications=member=ActionInvoked
+    system:
+      talk:
+        - org.freedesktop.NetworkManager
+```
+
+The corresponding `info.json` is written in JSON using the same field names, for example:
+
+```json
+{
+  "permissions": {
+    "dbus": {
+      "session": {
+        "talk": ["org.freedesktop.portal.Desktop"]
+      }
+    }
+  }
+}
+```
+
+`permissions.dbus` supports optional `session` and `system` objects. Each object may only contain the `see`, `talk`, `own`, `call`, and `broadcast` string arrays to declare grants. Application declarations cannot contain runtime configuration fields such as `enabled`, `strict`, `filter`, `verbose`, `address`, `deny`, or `extra_args`; the effective policy is later merged with system/user runtime configuration and command-line options. See [ll-cli runtime configuration](../extra/runtime_config.md) for details.
+
+Entries are validated during both build and installation: an entry must not be empty and must not contain whitespace or control characters; `call` and `broadcast` entries must be in `NAME=RULE` form with non-empty text on both sides of the first `=`. Invalid declarations cause the build or installation to be rejected.
+
+When installing an application that declares D-Bus permissions, the Linyaps package manager asks the user for confirmation before importing layer files. On first installation, all declared D-Bus grants are shown if any set is non-empty. On upgrade, the old and new permission sets are compared and only newly added entries are shown; removed or unchanged permissions produce no prompt. Declining cancels the installation or upgrade task without importing any layer files or running post-install hooks. Passing `-y` to `ll-cli install` and similar commands automatically accepts the permission prompt; `ll-cli upgrade` currently has no `-y` option and therefore prompts when new D-Bus permissions are added. Acceptances are not persisted, so later installations or upgrades recompute and prompt for newly added permissions again.
+
+D-Bus permission confirmation reuses the `Install` interaction message and distinguishes the request by its payload. An older `ll-cli` shows `unknown interaction type` for this confirmation, but yes/no choices still work; upgrading `ll-cli` is recommended so the permission details can be reviewed before confirming.
+
 #### entries directory
 
 This directory is used to share application configuration files with the host (desktop environment). This directory usually has the following subdirectories:

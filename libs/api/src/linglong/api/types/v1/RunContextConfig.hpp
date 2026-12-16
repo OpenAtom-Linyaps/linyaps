@@ -19,6 +19,7 @@
 #include "linglong/api/types/v1/helper.hpp"
 
 #include "linglong/api/types/v1/CdiDeviceEntry.hpp"
+#include "linglong/api/types/v1/DBusProxyConfig.hpp"
 #include "linglong/api/types/v1/Mount.hpp"
 
 namespace linglong {
@@ -31,6 +32,7 @@ struct RunContextConfig {
 std::optional<std::string> app;
 std::optional<std::string> base;
 std::optional<std::vector<CdiDeviceEntry>> cdiDevices;
+std::optional<DBusProxyConfig> dbus;
 std::optional<std::map<std::string, std::vector<std::string>>> extensions;
 std::optional<std::vector<Mount>> hostDynamic;
 std::optional<std::string> instance;

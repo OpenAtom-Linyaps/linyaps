@@ -37,6 +37,8 @@ utils::error::Result<std::vector<std::string>> buildIdMapArguments(
 utils::error::Result<void> writeMapFile(pid_t pid, bool isUid, const std::string &content);
 utils::error::Result<void> denySetGroups(pid_t pid);
 
+std::string resolveSelfExePath(std::string path);
+
 } // namespace detail
 
 utils::error::Result<std::string> getSelfExe();

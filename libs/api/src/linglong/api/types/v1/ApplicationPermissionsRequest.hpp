@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 #include "linglong/api/types/v1/helper.hpp"
 
+#include "linglong/api/types/v1/ApplicationDBusPermissions.hpp"
 #include "linglong/api/types/v1/XdgDirectoryPermission.hpp"
 
 namespace linglong {
@@ -28,7 +29,8 @@ using nlohmann::json;
 
 struct ApplicationPermissionsRequest {
 std::string appID;
-std::vector<XdgDirectoryPermission> xdgDirectories;
+std::optional<ApplicationDBusPermissions> dbus;
+std::optional<std::vector<XdgDirectoryPermission>> xdgDirectories;
 };
 }
 }

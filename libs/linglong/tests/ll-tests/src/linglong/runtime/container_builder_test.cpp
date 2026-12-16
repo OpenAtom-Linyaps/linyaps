@@ -21,7 +21,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
+
+#include <sys/stat.h>
 
 using namespace linglong;
 
@@ -278,6 +281,28 @@ TEST(ContainerBuilderUtil, GenContainerIDIsDeterministic)
     EXPECT_NE(runtime::genContainerID(cfg), runtime::genContainerID(different));
 }
 
+TEST(ContainerBuilderUtil, GenContainerIDIncludesDBusPolicy)
+{
+    api::types::v1::RunContextConfig cfg;
+    cfg.version = "1";
+    cfg.base = "stable:org.deepin.base/23/x86_64";
+
+    const auto original = runtime::genContainerID(cfg);
+
+    cfg.dbus = api::types::v1::DBusProxyConfig{};
+    cfg.dbus->session = api::types::v1::DBusProxyPolicy{};
+    cfg.dbus->session->enabled = true;
+    cfg.dbus->session->talk = std::vector<std::string>{ "org.example.Talk" };
+    const auto proxied = runtime::genContainerID(cfg);
+    EXPECT_NE(proxied, original);
+
+    cfg.dbus->session->talk = std::vector<std::string>{ "org.example.OtherTalk" };
+    EXPECT_NE(runtime::genContainerID(cfg), proxied);
+
+    cfg.dbus->session->talk = std::vector<std::string>{ "org.example.Talk" };
+    EXPECT_EQ(runtime::genContainerID(cfg), proxied);
+}
+
 TEST(ContainerBuilderUtil, GenContainerIDIgnoresChecksummedCdiSpecPaths)
 {
     api::types::v1::RunContextConfig cfg;
@@ -480,6 +505,86 @@ private:
     bool existed_{ false };
 };
 
+std::string currentPath()
+{
+    const auto *value = std::getenv("PATH");
+    return value != nullptr ? std::string{ value } : std::string{ "/usr/bin:/bin" };
+}
+
+void writeFakeDBusProxy(const std::filesystem::path &binDir, bool ready)
+{
+    std::filesystem::create_directories(binDir);
+    const auto script = binDir / "xdg-dbus-proxy";
+    std::ofstream out(script);
+    out << "#!/bin/sh\n";
+    if (ready) {
+        out << R"(
+fd=""
+for arg in "$@"; do
+  case "$arg" in
+    --fd=*) fd="${arg#--fd=}" ;;
+  esac
+done
+if [ -n "$2" ]; then
+  : > "$2"
+fi
+if [ -n "$fd" ]; then
+  printf x >&"$fd"
+fi
+exec sleep 30
+)";
+    } else {
+        out << "exit 1\n";
+    }
+    out.close();
+    ASSERT_TRUE(out);
+    ASSERT_EQ(::chmod(script.c_str(), 0755), 0);
+}
+
+nlohmann::json readContainerConfig(const std::filesystem::path &bundleDir)
+{
+    std::ifstream input(bundleDir / "config.json");
+    EXPECT_TRUE(input.is_open());
+    return input.is_open() ? nlohmann::json::parse(input) : nlohmann::json::object();
+}
+
+bool hasMount(const nlohmann::json &config,
+              const std::string &destination,
+              std::filesystem::path *source = nullptr)
+{
+    for (const auto &mount : config.at("mounts")) {
+        if (mount.at("destination").get<std::string>() != destination) {
+            continue;
+        }
+        if (source != nullptr) {
+            *source = mount.at("source").get<std::string>();
+        }
+        return true;
+    }
+    return false;
+}
+
+std::optional<std::string> containerEnvironment(const nlohmann::json &config,
+                                                const std::string &key)
+{
+    auto process = config.find("process");
+    if (process == config.end()) {
+        return std::nullopt;
+    }
+    auto environment = process->find("env");
+    if (environment == process->end()) {
+        return std::nullopt;
+    }
+    const auto prefix = key + "=";
+    for (const auto &entry : *environment) {
+        const auto value = entry.get<std::string>();
+        if (value.rfind(prefix, 0) == 0) {
+            return value.substr(prefix.size());
+        }
+    }
+    return std::nullopt;
+}
+
 class FakeResolveRepo : public repo::OSTreeRepo
 {
 public:
@@ -563,6 +668,23 @@ protected:
         config.base = ref.toString();
         auto resolved = context.resolve(config);
         ASSERT_TRUE(resolved) << resolved.error().message();
+    }
+
+    runtime::RunContainerOptions makeRunOptions()
+    {
+        runtime::RunContainerOptions options;
+        options.disableXdp = true;
+        options.common.containerCachePath = tempDir->path() / "cache";
+        std::filesystem::create_directories(*options.common.containerCachePath);
+        return options;
+    }
+
+    void materializeRunConfig(runtime::Container &container)
+    {
+        ocppi::runtime::config::types::Process process;
+        process.args = std::vector<std::string>{ "echo", "hello" };
+        auto run = container.run(process, {});
+        EXPECT_FALSE(run) << "the /bin/false runtime should report a failure";
     }
 
     std::unique_ptr<TempDir> tempDir;
@@ -830,6 +952,348 @@ TEST_F(ContainerBuilderCreateTest, CreateRunContainerExposesSshAndGnupgUnderHome
     }
     EXPECT_FALSE(hasSshMount) << "~/.ssh must be visible through the home bind";
     EXPECT_FALSE(hasGnupgMount) << "~/.gnupg must be visible through the home bind";
+}
+
+TEST_F(ContainerBuilderCreateTest, CreateRunContainerStartsDBusProxyAndCleansUp)
+{
+    const auto baseRef = addBaseLayer("40.0.0");
+    runtime::RunContext context(*repo);
+    resolveBase(context, baseRef);
+
+    const auto upstream = tempDir->path() / "session-bus";
+    std::ofstream{ upstream } << "bus";
+    const auto fakeBin = tempDir->path() / "fake-proxy-bin";
+    writeFakeDBusProxy(fakeBin, true);
+    linglong::utils::EnvironmentVariableGuard pathGuard("PATH",
+                                                        fakeBin.string() + ":" + currentPath());
+    ScopedUnsetEnv sessionAddress("DBUS_SESSION_BUS_ADDRESS");
+    ScopedUnsetEnv systemAddress("DBUS_SYSTEM_BUS_ADDRESS");
+
+    auto policyResult =
+      runtime::resolveDBusPolicy("org.example.App", std::nullopt, {}, std::nullopt, {});
+    ASSERT_TRUE(policyResult) << policyResult.error().message();
+    auto policy = std::move(policyResult).value();
+    policy.session.enabled = true;
+    policy.system.enabled = true;
+    policy.session.address = "unix:path=" + upstream.string();
+
+    auto options = makeRunOptions();
+    options.dbusPolicy = policy;
+
+    const auto sessionDest =
+      std::filesystem::path{ "/run/user" } / std::to_string(::geteuid()) / "bus";
+    std::filesystem::path proxySocket;
+    {
+        auto container = builder->createRunContainer(context, options);
+        ASSERT_TRUE(container) << container.error().message();
+        materializeRunConfig(**container);
+
+        const auto config = readContainerConfig((*container)->bundle());
+        ASSERT_TRUE(hasMount(config, sessionDest.string(), &proxySocket));
+        EXPECT_EQ(proxySocket.filename().string(), "session");
+        EXPECT_THAT(proxySocket.string(), testing::HasSubstr("linglong/dbus/"));
+        EXPECT_TRUE(std::filesystem::exists(proxySocket));
+
+        auto sessionEnv = containerEnvironment(config, "DBUS_SESSION_BUS_ADDRESS");
+        ASSERT_TRUE(sessionEnv);
+        EXPECT_EQ(*sessionEnv, "unix:path=" + sessionDest.string());
+        EXPECT_FALSE(containerEnvironment(config, "DBUS_SYSTEM_BUS_ADDRESS"));
+        EXPECT_FALSE(hasMount(config, "/run/dbus/system_bus_socket"));
+    }
+    EXPECT_FALSE(std::filesystem::exists(proxySocket));
+}
+
+TEST_F(ContainerBuilderCreateTest, CreateRunContainerFailsWhenStrictDBusProxyCannotStart)
+{
+    const auto baseRef = addBaseLayer("41.0.0");
+    runtime::RunContext context(*repo);
+    resolveBase(context, baseRef);
+
+    const auto upstream = tempDir->path() / "session-bus";
+    std::ofstream{ upstream } << "bus";
+    const auto fakeBin = tempDir->path() / "fake-failing-proxy-bin";
+    writeFakeDBusProxy(fakeBin, false);
+    linglong::utils::EnvironmentVariableGuard pathGuard("PATH",
+                                                        fakeBin.string() + ":" + currentPath());
+    ScopedUnsetEnv sessionAddress("DBUS_SESSION_BUS_ADDRESS");
+    ScopedUnsetEnv systemAddress("DBUS_SYSTEM_BUS_ADDRESS");
+
+    auto policyResult =
+      runtime::resolveDBusPolicy("org.example.App", std::nullopt, {}, std::nullopt, {});
+    ASSERT_TRUE(policyResult) << policyResult.error().message();
+    auto policy = std::move(policyResult).value();
+    policy.session.enabled = true;
+    policy.session.address = "unix:path=" + upstream.string();
+    policy.session.strict = true;
+
+    auto options = makeRunOptions();
+    options.dbusPolicy = policy;
+
+    auto container = builder->createRunContainer(context, options);
+    ASSERT_FALSE(container);
+    EXPECT_THAT(container.error().message(),
+                testing::HasSubstr("failed to start D-Bus session proxy"));
+    const auto proxyRoot = tempDir->path() / "linglong" / "dbus";
+    if (std::filesystem::exists(proxyRoot)) {
+        EXPECT_TRUE(std::filesystem::is_empty(proxyRoot));
+    }
+}
+
+TEST_F(ContainerBuilderCreateTest, CreateRunContainerFallsBackToDirectBusWhenProxyFails)
+{
+    const auto baseRef = addBaseLayer("42.0.0");
+    runtime::RunContext context(*repo);
+    resolveBase(context, baseRef);
+
+    const auto upstream = tempDir->path() / "session-bus";
+    std::ofstream{ upstream } << "bus";
+    const auto fakeBin = tempDir->path() / "fake-failing-proxy-bin";
+    writeFakeDBusProxy(fakeBin, false);
+    linglong::utils::EnvironmentVariableGuard pathGuard("PATH",
+                                                        fakeBin.string() + ":" + currentPath());
+    ScopedUnsetEnv sessionAddress("DBUS_SESSION_BUS_ADDRESS");
+    ScopedUnsetEnv systemAddress("DBUS_SYSTEM_BUS_ADDRESS");
+
+    auto policyResult =
+      runtime::resolveDBusPolicy("org.example.App", std::nullopt, {}, std::nullopt, {});
+    ASSERT_TRUE(policyResult) << policyResult.error().message();
+    auto policy = std::move(policyResult).value();
+    policy.session.enabled = true;
+    policy.system.enabled = true;
+    policy.session.address = "unix:path=" + upstream.string();
+
+    auto options = makeRunOptions();
+    options.dbusPolicy = policy;
+
+    const auto sessionDest =
+      std::filesystem::path{ "/run/user" } / std::to_string(::geteuid()) / "bus";
+    auto container = builder->createRunContainer(context, options);
+    ASSERT_TRUE(container) << container.error().message();
+    materializeRunConfig(**container);
+
+    const auto config = readContainerConfig((*container)->bundle());
+    std::filesystem::path mountSource;
+    ASSERT_TRUE(hasMount(config, sessionDest.string(), &mountSource));
+    EXPECT_EQ(mountSource, upstream);
+    auto sessionEnv = containerEnvironment(config, "DBUS_SESSION_BUS_ADDRESS");
+    ASSERT_TRUE(sessionEnv);
+    EXPECT_EQ(*sessionEnv, "unix:path=" + sessionDest.string());
+    EXPECT_FALSE(containerEnvironment(config, "DBUS_SYSTEM_BUS_ADDRESS"));
+    EXPECT_FALSE(hasMount(config, "/run/dbus/system_bus_socket"));
+}
+
+TEST_F(ContainerBuilderCreateTest, CreateRunContainerFailsWhenStrictDBusProxyHasEmptyUpstream)
+{
+    const auto baseRef = addBaseLayer("46.0.0");
+    runtime::RunContext context(*repo);
+    resolveBase(context, baseRef);
+
+    ScopedUnsetEnv sessionAddress("DBUS_SESSION_BUS_ADDRESS");
+    ScopedUnsetEnv systemAddress("DBUS_SYSTEM_BUS_ADDRESS");
+
+    auto policyResult =
+      runtime::resolveDBusPolicy("org.example.App", std::nullopt, {}, std::nullopt, {});
+    ASSERT_TRUE(policyResult) << policyResult.error().message();
+    auto policy = std::move(policyResult).value();
+    policy.session.enabled = true;
+    policy.session.strict = true;
+
+    auto options = makeRunOptions();
+    options.dbusPolicy = policy;
+
+    auto container = builder->createRunContainer(context, options);
+    ASSERT_FALSE(container);
+    EXPECT_THAT(container.error().message(), testing::HasSubstr("strict mode"));
+}
+
+TEST_F(ContainerBuilderCreateTest, CreateRunContainerFailsWhenStrictDBusProxyHasNoSocket)
+{
+    const auto baseRef = addBaseLayer("47.0.0");
+    runtime::RunContext context(*repo);
+    resolveBase(context, baseRef);
+
+    ScopedUnsetEnv sessionAddress("DBUS_SESSION_BUS_ADDRESS");
+    ScopedUnsetEnv systemAddress("DBUS_SYSTEM_BUS_ADDRESS");
+
+    auto policyResult =
+      runtime::resolveDBusPolicy("org.example.App", std::nullopt, {}, std::nullopt, {});
+    ASSERT_TRUE(policyResult) << policyResult.error().message();
+    auto policy = std::move(policyResult).value();
+    policy.session.enabled = true;
+    policy.session.address = "unix:path=" + (tempDir->path() / "missing-session-bus").string();
+    policy.session.strict = true;
+
+    auto options = makeRunOptions();
+    options.dbusPolicy = policy;
+
+    auto container = builder->createRunContainer(context, options);
+    ASSERT_FALSE(container);
+    EXPECT_THAT(container.error().message(), testing::HasSubstr("strict mode"));
+}
+
+TEST_F(ContainerBuilderCreateTest, CreateRunContainerMountsDirectBusWhenProxyIsDisabled)
+{
+    const auto baseRef = addBaseLayer("48.0.0");
+    runtime::RunContext context(*repo);
+    resolveBase(context, baseRef);
+
+    const auto upstream = tempDir->path() / "session-bus";
+    std::ofstream{ upstream } << "bus";
+    ScopedUnsetEnv sessionAddress("DBUS_SESSION_BUS_ADDRESS");
+    ScopedUnsetEnv systemAddress("DBUS_SYSTEM_BUS_ADDRESS");
+
+    auto policyResult =
+      runtime::resolveDBusPolicy("org.example.App", std::nullopt, {}, std::nullopt, {});
+    ASSERT_TRUE(policyResult) << policyResult.error().message();
+    auto policy = std::move(policyResult).value();
+    policy.session.enabled = false;
+    policy.system.enabled = true;
+    policy.session.address = "unix:path=" + upstream.string();
+
+    auto options = makeRunOptions();
+    options.dbusPolicy = policy;
+
+    const auto sessionDest =
+      std::filesystem::path{ "/run/user" } / std::to_string(::geteuid()) / "bus";
+    auto container = builder->createRunContainer(context, options);
+    ASSERT_TRUE(container) << container.error().message();
+    materializeRunConfig(**container);
+
+    const auto config = readContainerConfig((*container)->bundle());
+    std::filesystem::path mountSource;
+    ASSERT_TRUE(hasMount(config, sessionDest.string(), &mountSource));
+    EXPECT_EQ(mountSource, upstream);
+    auto sessionEnv = containerEnvironment(config, "DBUS_SESSION_BUS_ADDRESS");
+    ASSERT_TRUE(sessionEnv);
+    EXPECT_EQ(*sessionEnv, "unix:path=" + sessionDest.string());
+    EXPECT_FALSE(containerEnvironment(config, "DBUS_SYSTEM_BUS_ADDRESS"));
+    EXPECT_FALSE(hasMount(config, "/run/dbus/system_bus_socket"));
+}
+
+TEST_F(ContainerBuilderCreateTest, CreateRunContainerExposesSystemBusProxyWhenGranted)
+{
+    const auto baseRef = addBaseLayer("44.0.0");
+    runtime::RunContext context(*repo);
+    resolveBase(context, baseRef);
+
+    const auto upstream = tempDir->path() / "system-bus";
+    std::ofstream{ upstream } << "bus";
+    const auto fakeBin = tempDir->path() / "fake-proxy-bin";
+    writeFakeDBusProxy(fakeBin, true);
+    linglong::utils::EnvironmentVariableGuard pathGuard("PATH",
+                                                        fakeBin.string() + ":" + currentPath());
+    ScopedUnsetEnv sessionAddress("DBUS_SESSION_BUS_ADDRESS");
+    ScopedUnsetEnv systemAddress("DBUS_SYSTEM_BUS_ADDRESS");
+
+    auto policyResult =
+      runtime::resolveDBusPolicy("org.example.App", std::nullopt, {}, std::nullopt, {});
+    ASSERT_TRUE(policyResult) << policyResult.error().message();
+    auto policy = std::move(policyResult).value();
+    policy.session.enabled = false;
+    policy.system.enabled = true;
+    policy.system.talk = { "org.example.System" };
+    policy.system.address = "unix:path=" + upstream.string();
+
+    auto options = makeRunOptions();
+    options.dbusPolicy = policy;
+
+    const auto sessionDest =
+      std::filesystem::path{ "/run/user" } / std::to_string(::geteuid()) / "bus";
+    std::filesystem::path proxySocket;
+    {
+        auto container = builder->createRunContainer(context, options);
+        ASSERT_TRUE(container) << container.error().message();
+        materializeRunConfig(**container);
+
+        const auto config = readContainerConfig((*container)->bundle());
+        ASSERT_TRUE(hasMount(config, "/run/dbus/system_bus_socket", &proxySocket));
+        EXPECT_EQ(proxySocket.filename().string(), "system");
+        EXPECT_THAT(proxySocket.string(), testing::HasSubstr("linglong/dbus/"));
+        EXPECT_TRUE(std::filesystem::exists(proxySocket));
+
+        auto systemEnv = containerEnvironment(config, "DBUS_SYSTEM_BUS_ADDRESS");
+        ASSERT_TRUE(systemEnv);
+        EXPECT_EQ(*systemEnv, "unix:path=/run/dbus/system_bus_socket");
+        EXPECT_FALSE(containerEnvironment(config, "DBUS_SESSION_BUS_ADDRESS"));
+        EXPECT_FALSE(hasMount(config, sessionDest.string()));
+    }
+    EXPECT_FALSE(std::filesystem::exists(proxySocket));
+}
+
+TEST_F(ContainerBuilderCreateTest, CreateRunContainerOmitsSystemBusWithoutGrants)
+{
+    const auto baseRef = addBaseLayer("45.0.0");
+    runtime::RunContext context(*repo);
+    resolveBase(context, baseRef);
+
+    ScopedUnsetEnv sessionAddress("DBUS_SESSION_BUS_ADDRESS");
+    ScopedUnsetEnv systemAddress("DBUS_SYSTEM_BUS_ADDRESS");
+
+    auto policyResult =
+      runtime::resolveDBusPolicy("org.example.App", std::nullopt, {}, std::nullopt, {});
+    ASSERT_TRUE(policyResult) << policyResult.error().message();
+    auto policy = std::move(policyResult).value();
+    policy.system.enabled = true;
+    EXPECT_FALSE(policy.hasSystemGrants());
+
+    auto options = makeRunOptions();
+    options.dbusPolicy = policy;
+
+    auto container = builder->createRunContainer(context, options);
+    ASSERT_TRUE(container) << container.error().message();
+    materializeRunConfig(**container);
+
+    const auto config = readContainerConfig((*container)->bundle());
+    EXPECT_FALSE(containerEnvironment(config, "DBUS_SYSTEM_BUS_ADDRESS"));
+    EXPECT_FALSE(containerEnvironment(config, "DBUS_SESSION_BUS_ADDRESS"));
+    EXPECT_FALSE(hasMount(config, "/run/dbus/system_bus_socket"));
+}
+
+TEST_F(ContainerBuilderCreateTest, CreateRunContainerDirectMountsBusesWhenProxyIsDisabledByDefault)
+{
+    const auto baseRef = addBaseLayer("49.0.0");
+    runtime::RunContext context(*repo);
+    resolveBase(context, baseRef);
+
+    const auto sessionUpstream = tempDir->path() / "session-bus";
+    const auto systemUpstream = tempDir->path() / "system-bus";
+    std::ofstream{ sessionUpstream } << "session bus";
+    std::ofstream{ systemUpstream } << "system bus";
+    ScopedUnsetEnv sessionAddress("DBUS_SESSION_BUS_ADDRESS");
+    ScopedUnsetEnv systemAddress("DBUS_SYSTEM_BUS_ADDRESS");
+
+    auto policyResult =
+      runtime::resolveDBusPolicy("org.example.App", std::nullopt, {}, std::nullopt, {});
+    ASSERT_TRUE(policyResult) << policyResult.error().message();
+    auto policy = std::move(policyResult).value();
+    ASSERT_FALSE(policy.session.enabled);
+    ASSERT_FALSE(policy.system.enabled);
+    policy.session.address = "unix:path=" + sessionUpstream.string();
+    policy.system.address = "unix:path=" + systemUpstream.string();
+
+    auto options = makeRunOptions();
+    options.dbusPolicy = policy;
+
+    const auto sessionDest =
+      std::filesystem::path{ "/run/user" } / std::to_string(::geteuid()) / "bus";
+    auto container = builder->createRunContainer(context, options);
+    ASSERT_TRUE(container) << container.error().message();
+    materializeRunConfig(**container);
+
+    const auto config = readContainerConfig((*container)->bundle());
+    std::filesystem::path sessionSource;
+    ASSERT_TRUE(hasMount(config, sessionDest.string(), &sessionSource));
+    EXPECT_EQ(sessionSource, sessionUpstream);
+    auto sessionEnv = containerEnvironment(config, "DBUS_SESSION_BUS_ADDRESS");
+    ASSERT_TRUE(sessionEnv);
+    EXPECT_EQ(*sessionEnv, "unix:path=" + sessionDest.string());
+
+    std::filesystem::path systemSource;
+    ASSERT_TRUE(hasMount(config, "/run/dbus/system_bus_socket", &systemSource));
+    EXPECT_EQ(systemSource, systemUpstream);
+    auto systemEnv = containerEnvironment(config, "DBUS_SYSTEM_BUS_ADDRESS");
+    ASSERT_TRUE(systemEnv);
+    EXPECT_EQ(*systemEnv, "unix:path=/run/dbus/system_bus_socket");
 }
 
 TEST_F(ContainerBuilderCreateTest, CreateInitContainerBuildsBundle)

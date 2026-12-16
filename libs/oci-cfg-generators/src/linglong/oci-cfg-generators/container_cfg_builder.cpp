@@ -157,6 +157,27 @@ std::vector<DBusAddress> parseDBusAddressForMount(std::string_view address) noex
 
 } // namespace
 
+std::optional<std::filesystem::path> findDBusUnixSocketPath(std::string_view address) noexcept
+{
+    auto addresses = parseDBusAddressForMount(address);
+    for (const auto &addr : addresses) {
+        if (addr.transport != "unix") {
+            continue;
+        }
+
+        auto it = addr.options.find("path");
+        if (it == addr.options.cend() || it->second.empty()) {
+            continue;
+        }
+
+        std::error_code ec;
+        if (std::filesystem::exists(it->second, ec)) {
+            return std::filesystem::path{ it->second };
+        }
+    }
+    return std::nullopt;
+}
+
 ContainerCfgBuilder &ContainerCfgBuilder::setAnnotation(ANNOTATION key, std::string value) noexcept
 {
     if (!config.annotations) {
@@ -653,6 +674,14 @@ ContainerCfgBuilder &ContainerCfgBuilder::mapPrivate(std::string containerPath, 
 ContainerCfgBuilder &ContainerCfgBuilder::bindIPC() noexcept
 {
     ipcMount = std::vector<Mount>{};
+    return *this;
+}
+
+ContainerCfgBuilder &ContainerCfgBuilder::enableDBusIPC(DBusIPCMountOption option) noexcept
+{
+    if (ipcMount) {
+        dbusIPCOption = std::move(option);
+    }
     return *this;
 }
 
@@ -1298,14 +1327,9 @@ utils::error::Result<void> ContainerCfgBuilder::buildMountIPC() noexcept
         return LINGLONG_ERR("must enable xdg runtime mount first");
     }
 
-    auto bindDbusBus = [this](const std::string &envName,
-                              const std::filesystem::path &containerDest,
-                              const std::string_view defaultAddr = "") {
-        auto rawAddr = defaultAddr;
-        if (auto *cStr = ::getenv(envName.c_str()); cStr != nullptr) {
-            rawAddr = cStr;
-        }
-
+    auto bindDirectDbusBus = [this](const std::string &envName,
+                                    const std::filesystem::path &containerDest,
+                                    std::string_view rawAddr) {
         if (rawAddr.empty()) {
             return;
         }
@@ -1338,7 +1362,7 @@ utils::error::Result<void> ContainerCfgBuilder::buildMountIPC() noexcept
         }
 
         if (selectedSource.empty()) {
-            std::cerr << "No valid unix socket found for " << envName << std::endl;
+            LogW("no valid unix socket found for {} in address '{}'", envName, rawAddr);
             return;
         }
 
@@ -1358,19 +1382,70 @@ utils::error::Result<void> ContainerCfgBuilder::buildMountIPC() noexcept
         environment[envName] = std::move(newEnv);
     };
 
-    [this, &bindDbusBus]() {
-        // System Bus
-        bindDbusBus("DBUS_SYSTEM_BUS_ADDRESS",
-                    "/run/dbus/system_bus_socket",
-                    "unix:path=/var/run/dbus/system_bus_socket");
-
-        // Session Bus
-        if (!containerXDGRuntimeDir->empty()) {
-            bindDbusBus("DBUS_SESSION_BUS_ADDRESS", *containerXDGRuntimeDir / "bus");
-        } else {
-            std::cerr << "XDG_RUNTIME_DIR not set, skipping session bus mount." << std::endl;
+    auto bindProxyDbusBus = [this](const std::string &envName,
+                                   const std::filesystem::path &containerDest,
+                                   const std::filesystem::path &proxySocket) {
+        if (proxySocket.empty()) {
+            LogW("D-Bus proxy socket path is empty for {}", envName);
+            return;
         }
-    }();
+
+        ipcMount->emplace_back(Mount{ .destination = containerDest.string(),
+                                      .options = std::vector<std::string>{ "bind" },
+                                      .source = proxySocket.string(),
+                                      .type = "bind" });
+
+        environment[envName] = fmt::format("unix:path={}", containerDest.string());
+    };
+
+    const std::filesystem::path systemBusDest{ "/run/dbus/system_bus_socket" };
+
+    if (!dbusIPCOption) {
+        [this, &bindDirectDbusBus, &systemBusDest]() {
+            std::string_view systemAddr{ "unix:path=/var/run/dbus/system_bus_socket" };
+            if (auto *cStr = ::getenv("DBUS_SYSTEM_BUS_ADDRESS"); cStr != nullptr) {
+                systemAddr = cStr;
+            }
+            bindDirectDbusBus("DBUS_SYSTEM_BUS_ADDRESS", systemBusDest, systemAddr);
+
+            if (!containerXDGRuntimeDir->empty()) {
+                if (auto *cStr = ::getenv("DBUS_SESSION_BUS_ADDRESS"); cStr != nullptr) {
+                    bindDirectDbusBus("DBUS_SESSION_BUS_ADDRESS",
+                                      *containerXDGRuntimeDir / "bus",
+                                      cStr);
+                }
+            } else {
+                LogW("XDG_RUNTIME_DIR not set, skipping session bus mount");
+            }
+        }();
+    } else {
+        const auto &option = *dbusIPCOption;
+        auto applyBus = [&](const std::string &envName,
+                            const std::filesystem::path &containerDest,
+                            const DBusBusMountOption &busOption) {
+            switch (busOption.mode) {
+            case DBusBusMountMode::None:
+                return;
+            case DBusBusMountMode::Direct:
+                if (busOption.address.empty()) {
+                    LogW("D-Bus {} direct mount skipped: no bus address configured", envName);
+                    return;
+                }
+                bindDirectDbusBus(envName, containerDest, busOption.address);
+                return;
+            case DBusBusMountMode::Proxy:
+                bindProxyDbusBus(envName, containerDest, busOption.proxySocket);
+                return;
+            }
+        };
+
+        applyBus("DBUS_SYSTEM_BUS_ADDRESS", systemBusDest, option.system);
+        if (!containerXDGRuntimeDir->empty()) {
+            applyBus("DBUS_SESSION_BUS_ADDRESS", *containerXDGRuntimeDir / "bus", option.session);
+        } else {
+            LogW("XDG_RUNTIME_DIR not set, skipping session bus mount");
+        }
+    }
 
     auto hostXDGRuntimeDir = common::xdg::getXDGRuntimeDir();
 
@@ -1387,7 +1462,7 @@ utils::error::Result<void> ContainerCfgBuilder::buildMountIPC() noexcept
     [this, &hostXDGRuntimeDir]() {
         auto dconfPath = std::filesystem::path(hostXDGRuntimeDir) / "dconf";
         if (!std::filesystem::exists(dconfPath)) {
-            std::cerr << "dconf directory not found at " << dconfPath << "." << std::endl;
+            LogW("dconf directory not found at {}", dconfPath.string());
             return;
         }
 

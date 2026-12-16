@@ -182,6 +182,10 @@ private:
     ensureUtils(const std::string &id, const package::Architecture &arch) noexcept;
     auto runFromRepo(const package::Reference &ref, const std::vector<std::string> &args)
       -> utils::error::Result<void>;
+    auto resolveRunDBusPolicy(
+      runtime::RunContext &runContext,
+      const std::optional<api::types::v1::ApplicationDBusPermissions> &appPermissions)
+      -> utils::error::Result<runtime::ResolvedDBusPolicy>;
     auto generateEntryScript() noexcept -> utils::error::Result<void>;
     auto generateBuildDependsScript() noexcept -> utils::error::Result<bool>;
     auto generateDependsScript() noexcept -> utils::error::Result<bool>;

@@ -10,6 +10,7 @@
 #include "../../common/tempdir.h"
 #include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/api/types/v1/PackageInfoV2.hpp"
+#include "linglong/common/serialize/json.h"
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/package_manager/package_update.h"
 #include "linglong/repo/ostree_repo.h"
@@ -17,6 +18,7 @@
 #include "ocppi/cli/crun/Crun.hpp"
 
 #include <QMetaMethod>
+#include <QObject>
 
 namespace {
 
@@ -31,6 +33,14 @@ using ::testing::Return;
 using ::testing::SetArgReferee;
 
 namespace testdata {
+
+api::types::v1::ApplicationDBusPermissions makeDBusPermissions(std::vector<std::string> talk)
+{
+    api::types::v1::ApplicationDBusPermissions permissions;
+    permissions.session = api::types::v1::ApplicationDBusPolicy{};
+    permissions.session->talk = std::move(talk);
+    return permissions;
+}
 
 api::types::v1::PackageInfoV2 baseV100{
     .arch = std::vector<std::string>{ "x86_64" },
@@ -532,6 +542,280 @@ TEST_F(PackageUpdateActionTest, SendMessageWhenAppUpdateFails)
     res = action->doAction(task);
     ASSERT_FALSE(res.has_value());
     EXPECT_FALSE(task.monitorsDownloads());
+}
+
+TEST_F(PackageUpdateActionTest, UpgradePromptsForAddedDBusPermissionsAndRejects)
+{
+    auto action =
+      service::PackageUpdateAction::create(std::vector<api::types::v1::PackageManager1Package>(),
+                                           false,
+                                           false,
+                                           *pm,
+                                           *repo);
+
+    auto oldInfo = testdata::id2V100;
+    oldInfo.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .dbus = testdata::makeDBusPermissions({ "org.example.A" }),
+    };
+    auto newInfo = testdata::id2V110;
+    newInfo.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .dbus = testdata::makeDBusPermissions({ "org.example.A", "org.example.B" }),
+    };
+
+    EXPECT_CALL(*repo, listLocalApps())
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ oldInfo }));
+    ASSERT_TRUE(action->prepare());
+
+    EXPECT_CALL(*pm, needToUpgrade(_, _, false))
+      .WillOnce(Return(std::make_pair(
+        package::ReferenceWithRepo{ .repo = api::types::v1::Repo{ .name = "repo" },
+                                    .reference =
+                                      package::Reference::parse("main:id2/1.1.0/x86_64").value() },
+        std::vector<std::string>{ "binary" })));
+    EXPECT_CALL(*pm, needToUpgrade(_, _, true))
+      .WillOnce(Return(std::nullopt))
+      .WillOnce(Return(std::nullopt));
+    EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
+      .WillOnce(Return(repo::RefMetaData{ "rev1", nlohmann::json(newInfo).dump() }));
+    EXPECT_CALL(*repo, getLayerItem(_, "binary"))
+      .WillOnce(Return(utils::error::Result<api::types::v1::RepositoryCacheLayersItem>{
+        api::types::v1::RepositoryCacheLayersItem{ .info = oldInfo } }));
+    EXPECT_CALL(*repo, getRefStatistics(_)).Times(0);
+    EXPECT_CALL(*pm, installRefModule(_, _, _)).Times(0);
+    EXPECT_CALL(*repo, mergeModules()).Times(0);
+    EXPECT_CALL(*pm, switchAppVersion(_, _, true)).Times(0);
+    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*repo, prune()).Times(0);
+
+    service::PackageTask task({});
+    bool prompted = false;
+    api::types::v1::PackageManager1RequestInteractionAdditionalMessage captured;
+    QObject::connect(
+      &task,
+      &service::PackageTask::RequestInteraction,
+      [&](const QString &interactionId, int messageType, const QVariantMap &message) {
+          prompted = true;
+          EXPECT_EQ(messageType, static_cast<int>(api::types::v1::InteractionMessageType::Install));
+          auto parsed = common::serialize::fromQVariantMap<
+            api::types::v1::PackageManager1RequestInteractionAdditionalMessage>(message);
+          ASSERT_TRUE(parsed);
+          captured = *parsed;
+          task.ReplyInteraction(
+            interactionId,
+            common::serialize::toQVariantMap(api::types::v1::InteractionReply{ .action = "no" }));
+      });
+
+    auto result = action->doAction(task);
+    EXPECT_FALSE(result);
+    EXPECT_TRUE(prompted);
+    EXPECT_EQ(task.state(), api::types::v1::State::Canceled);
+    EXPECT_EQ(captured.localRef, "main:id2/1.0.0/x86_64");
+    EXPECT_EQ(captured.remoteRef, "main:id2/1.1.0/x86_64");
+    ASSERT_TRUE(captured.permissions);
+    EXPECT_EQ(captured.permissions->appID, "id2");
+    ASSERT_TRUE(captured.permissions->dbus);
+    ASSERT_TRUE(captured.permissions->dbus->session);
+    EXPECT_EQ(captured.permissions->dbus->session->talk,
+              (std::vector<std::string>{ "org.example.B" }));
+}
+
+TEST_F(PackageUpdateActionTest, UpgradePromptsPerModuleAddedDBusPermissions)
+{
+    auto action =
+      service::PackageUpdateAction::create(std::vector<api::types::v1::PackageManager1Package>(),
+                                           false,
+                                           false,
+                                           *pm,
+                                           *repo);
+
+    auto oldBinaryInfo = testdata::id2V100;
+    oldBinaryInfo.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .dbus = testdata::makeDBusPermissions({ "org.example.A" }),
+    };
+    auto newBinaryInfo = testdata::id2V110;
+    newBinaryInfo.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .dbus = testdata::makeDBusPermissions({ "org.example.A" }),
+    };
+
+    auto oldDevelopInfo = testdata::id2V100;
+    oldDevelopInfo.packageInfoV2Module = "develop";
+    oldDevelopInfo.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .dbus = testdata::makeDBusPermissions({ "org.example.B" }),
+    };
+    auto newDevelopInfo = testdata::id2V110;
+    newDevelopInfo.packageInfoV2Module = "develop";
+    newDevelopInfo.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .dbus = testdata::makeDBusPermissions({ "org.example.B", "org.example.C" }),
+    };
+
+    EXPECT_CALL(*repo, listLocalApps())
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ oldBinaryInfo }));
+    ASSERT_TRUE(action->prepare());
+
+    EXPECT_CALL(*pm, needToUpgrade(_, _, false))
+      .WillOnce(Return(std::make_pair(
+        package::ReferenceWithRepo{ .repo = api::types::v1::Repo{ .name = "repo" },
+                                    .reference =
+                                      package::Reference::parse("main:id2/1.1.0/x86_64").value() },
+        std::vector<std::string>{ "binary", "develop" })));
+    EXPECT_CALL(*pm, needToUpgrade(_, _, true))
+      .WillOnce(Return(std::nullopt))
+      .WillOnce(Return(std::nullopt));
+    EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
+      .WillOnce(Return(repo::RefMetaData{ "rev1", nlohmann::json(newBinaryInfo).dump() }));
+    EXPECT_CALL(*repo, fetchRefMetaData(_, "develop", false))
+      .WillOnce(Return(repo::RefMetaData{ "rev1", nlohmann::json(newDevelopInfo).dump() }));
+    EXPECT_CALL(*repo, getLayerItem(_, "binary"))
+      .WillOnce(Return(utils::error::Result<api::types::v1::RepositoryCacheLayersItem>{
+        api::types::v1::RepositoryCacheLayersItem{ .info = oldBinaryInfo } }));
+    EXPECT_CALL(*repo, getLayerItem(_, "develop"))
+      .WillOnce(Return(utils::error::Result<api::types::v1::RepositoryCacheLayersItem>{
+        api::types::v1::RepositoryCacheLayersItem{ .info = oldDevelopInfo } }));
+    EXPECT_CALL(*repo, getRefStatistics(_)).Times(0);
+    EXPECT_CALL(*pm, installRefModule(_, _, _)).Times(0);
+    EXPECT_CALL(*repo, mergeModules()).Times(0);
+    EXPECT_CALL(*pm, switchAppVersion(_, _, _)).Times(0);
+    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*repo, prune()).Times(0);
+
+    service::PackageTask task({});
+    bool prompted = false;
+    api::types::v1::PackageManager1RequestInteractionAdditionalMessage captured;
+    QObject::connect(
+      &task,
+      &service::PackageTask::RequestInteraction,
+      [&](const QString &interactionId, int messageType, const QVariantMap &message) {
+          prompted = true;
+          EXPECT_EQ(messageType, static_cast<int>(api::types::v1::InteractionMessageType::Install));
+          auto parsed = common::serialize::fromQVariantMap<
+            api::types::v1::PackageManager1RequestInteractionAdditionalMessage>(message);
+          ASSERT_TRUE(parsed);
+          captured = *parsed;
+          task.ReplyInteraction(
+            interactionId,
+            common::serialize::toQVariantMap(api::types::v1::InteractionReply{ .action = "no" }));
+      });
+
+    auto result = action->doAction(task);
+    EXPECT_FALSE(result);
+    EXPECT_TRUE(prompted);
+    EXPECT_EQ(task.state(), api::types::v1::State::Canceled);
+    EXPECT_EQ(captured.localRef, "main:id2/1.0.0/x86_64");
+    EXPECT_EQ(captured.remoteRef, "main:id2/1.1.0/x86_64");
+    ASSERT_TRUE(captured.permissions);
+    EXPECT_EQ(captured.permissions->appID, "id2");
+    ASSERT_TRUE(captured.permissions->dbus);
+    ASSERT_TRUE(captured.permissions->dbus->session);
+    EXPECT_EQ(captured.permissions->dbus->session->talk,
+              (std::vector<std::string>{ "org.example.C" }));
+}
+
+TEST_F(PackageUpdateActionTest, UpgradeWithUnchangedDBusPermissionsDoesNotPrompt)
+{
+    auto action =
+      service::PackageUpdateAction::create(std::vector<api::types::v1::PackageManager1Package>(),
+                                           false,
+                                           false,
+                                           *pm,
+                                           *repo);
+
+    auto oldInfo = testdata::id2V100;
+    oldInfo.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .dbus = testdata::makeDBusPermissions({ "org.example.A" }),
+    };
+    auto newInfo = testdata::id2V110;
+    newInfo.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .dbus = testdata::makeDBusPermissions({ "org.example.A" }),
+    };
+
+    EXPECT_CALL(*repo, listLocalApps())
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ oldInfo }));
+    ASSERT_TRUE(action->prepare());
+
+    EXPECT_CALL(*pm, needToUpgrade(_, _, false))
+      .WillOnce(Return(std::make_pair(
+        package::ReferenceWithRepo{ .repo = api::types::v1::Repo{ .name = "repo" },
+                                    .reference =
+                                      package::Reference::parse("main:id2/1.1.0/x86_64").value() },
+        std::vector<std::string>{ "binary" })));
+    EXPECT_CALL(*pm, needToUpgrade(_, _, true))
+      .WillOnce(Return(std::nullopt))
+      .WillOnce(Return(std::nullopt));
+    EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
+      .WillOnce(Return(repo::RefMetaData{ "rev1", nlohmann::json(newInfo).dump() }));
+    EXPECT_CALL(*repo, getLayerItem(_, "binary"))
+      .WillOnce(Return(utils::error::Result<api::types::v1::RepositoryCacheLayersItem>{
+        api::types::v1::RepositoryCacheLayersItem{ .info = oldInfo } }));
+    EXPECT_CALL(*repo, getRefStatistics(_))
+      .WillOnce(Return(utils::error::Result<repo::RefStatistics>{
+        repo::RefStatistics{ .archived = 1024, .needed_archived = 512 } }));
+    EXPECT_CALL(*pm, installRefModule(_, _, "binary"))
+      .WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*repo, mergeModules()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, switchAppVersion(_, _, true)).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*repo, prune()).Times(0);
+
+    service::PackageTask task({});
+    int prompts = 0;
+    QObject::connect(
+      &task,
+      &service::PackageTask::RequestInteraction,
+      [&](const QString &interactionId, int, const QVariantMap &) {
+          ++prompts;
+          task.ReplyInteraction(
+            interactionId,
+            common::serialize::toQVariantMap(api::types::v1::InteractionReply{ .action = "yes" }));
+      });
+
+    auto result = action->doAction(task);
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(prompts, 0);
+    EXPECT_EQ(task.state(), api::types::v1::State::Succeed);
+}
+
+TEST_F(PackageUpdateActionTest, RejectsInvalidDBusPermissionsBeforeUpgrade)
+{
+    auto action =
+      service::PackageUpdateAction::create(std::vector<api::types::v1::PackageManager1Package>(),
+                                           false,
+                                           false,
+                                           *pm,
+                                           *repo);
+
+    auto newInfo = testdata::id2V110;
+    newInfo.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .dbus = testdata::makeDBusPermissions({ "bad name" }),
+    };
+
+    EXPECT_CALL(*repo, listLocalApps())
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ testdata::id2V100 }));
+    ASSERT_TRUE(action->prepare());
+
+    EXPECT_CALL(*pm, needToUpgrade(_, _, false))
+      .WillOnce(Return(std::make_pair(
+        package::ReferenceWithRepo{ .repo = api::types::v1::Repo{ .name = "repo" },
+                                    .reference =
+                                      package::Reference::parse("main:id2/1.1.0/x86_64").value() },
+        std::vector<std::string>{ "binary" })));
+    EXPECT_CALL(*pm, needToUpgrade(_, _, true))
+      .WillOnce(Return(std::nullopt))
+      .WillOnce(Return(std::nullopt));
+    EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
+      .WillOnce(Return(repo::RefMetaData{ "rev1", nlohmann::json(newInfo).dump() }));
+    EXPECT_CALL(*repo, getLayerItem(_, _)).Times(0);
+    EXPECT_CALL(*repo, getRefStatistics(_)).Times(0);
+    EXPECT_CALL(*pm, installRefModule(_, _, _)).Times(0);
+    EXPECT_CALL(*repo, mergeModules()).Times(0);
+    EXPECT_CALL(*pm, switchAppVersion(_, _, _)).Times(0);
+    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*repo, prune()).Times(0);
+
+    service::PackageTask task({});
+    auto result = action->doAction(task);
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("D-Bus"));
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("invalid"));
 }
 
 } // namespace

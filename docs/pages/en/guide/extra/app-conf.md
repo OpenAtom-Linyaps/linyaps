@@ -3,6 +3,8 @@ description: "Application run conf: how the Linglong runtime module loads an app
 ---
 # Application Runtime Configuration
 
+> This page is outdated. For current application permission declarations (including `permissions.dbus`), see the [Linyaps package specification](../building/linyaps_package_spec.md); for runtime configuration, see [ll-cli runtime configuration](./runtime_config.md).
+
 Application runtime configuration is the file that describes how the Linyaps runtime module loads the application. The configuration is machine-specific, and the user can set mount paths and permission control files for the application.
 
 ## File Format

@@ -30,6 +30,7 @@
 #include "linglong/repo/config.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/container_builder.h"
+#include "linglong/runtime/dbus_policy.h"
 #include "linglong/runtime/run_context.h"
 #include "linglong/utils/cmd.h"
 #include "linglong/utils/error/error.h"
@@ -718,6 +719,41 @@ QVariantMap PackageManager::installFromLayer(const QDBusUnixFileDescriptor &fd,
         }
     }
 
+    std::optional<api::types::v1::ApplicationDBusPermissions> newDBusPermissions;
+    if (packageInfo.permissions && packageInfo.permissions->dbus) {
+        newDBusPermissions = packageInfo.permissions->dbus;
+    }
+    auto dbusValidation = runtime::validateApplicationDBusPermissions(newDBusPermissions);
+    if (!dbusValidation) {
+        return toDBusReply(dbusValidation);
+    }
+
+    std::optional<api::types::v1::PackageManager1RequestInteractionAdditionalMessage>
+      dbusInteraction;
+    if (packageInfo.kind == "app" || packageInfo.kind == "extension") {
+        std::optional<api::types::v1::ApplicationDBusPermissions> oldDBusPermissions;
+        if (runtime::hasAnyDBusPermission(newDBusPermissions) && !additionalMessage.localRef.empty()
+            && localRef) {
+            auto oldItem = this->repo->getLayerItem(*localRef, packageInfo.packageInfoV2Module);
+            if (oldItem && oldItem->info.permissions && oldItem->info.permissions->dbus) {
+                oldDBusPermissions = oldItem->info.permissions->dbus;
+            }
+        }
+
+        auto added = runtime::computeAddedDBusPermissions(oldDBusPermissions, newDBusPermissions);
+        if (added && runtime::hasAnyDBusPermission(added)) {
+            dbusInteraction = api::types::v1::PackageManager1RequestInteractionAdditionalMessage{
+                .localRef = additionalMessage.localRef,
+                .permissions =
+                  api::types::v1::ApplicationPermissionsRequest{
+                    .appID = packageRef.id,
+                    .dbus = std::move(added),
+                  },
+                .remoteRef = additionalMessage.remoteRef,
+            };
+        }
+    }
+
     auto installer =
       [this,
        fdDup = fd, // keep file descriptor don't close by the destructor of QDBusUnixFileDescriptor
@@ -727,11 +763,20 @@ QVariantMap PackageManager::installFromLayer(const QDBusUnixFileDescriptor &fd,
        options,
        msgType,
        additionalMessage,
+       dbusInteraction = std::move(dbusInteraction),
        localRef = localRef ? std::make_optional(*localRef) : std::nullopt](Task &task) {
           PackageTask &taskRef = dynamic_cast<PackageTask &>(task);
           if (msgType == api::types::v1::InteractionMessageType::Upgrade
               && !options.skipInteraction) {
               if (!taskRef.requestInteraction(msgType, additionalMessage)) {
+                  taskRef.Cancel();
+                  return;
+              }
+          }
+          if (dbusInteraction && !options.skipInteraction) {
+              if (!taskRef.requestInteraction(api::types::v1::InteractionMessageType::Install,
+                                              *dbusInteraction)) {
+                  LogI("user rejected D-Bus permissions for {}", packageRef.id);
                   taskRef.Cancel();
                   return;
               }

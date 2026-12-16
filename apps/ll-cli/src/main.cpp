@@ -60,6 +60,24 @@ CLI::Validator validatorString{
     ""
 };
 
+CLI::Validator validatorDBusBusList{ [](const std::string &parameter) {
+                                        auto result = parseDBusProxyBusList(parameter);
+                                        if (!result) {
+                                            return result.error().message();
+                                        }
+                                        return std::string();
+                                    },
+                                     "" };
+
+CLI::Validator validatorDBusBusPolicy{ [](const std::string &parameter) {
+                                          auto result = parseDBusBusPolicy(parameter);
+                                          if (!result) {
+                                              return result.error().message();
+                                          }
+                                          return std::string();
+                                      },
+                                       "" };
+
 // Function to add the run subcommand
 void addRunCommand(CLI::App &commandParser, RunOptions &runOptions, const std::string &group)
 {
@@ -162,6 +180,46 @@ ll-cli run org.deepin.demo -- bash -x /path/to/bash/script)"));
                    _("Specify the container instance name for reuse or identification"))
       ->type_name("NAME")
       ->check(validatorString);
+
+    cliRun
+      ->add_option("--enable-dbus-proxy",
+                   runOptions.dbus.enableProxy,
+                   _("Enable xdg-dbus-proxy for comma-separated buses (session,system)"))
+      ->type_name("system,session")
+      ->expected(1)
+      ->allow_extra_args(false)
+      ->check(validatorDBusBusList);
+    cliRun
+      ->add_option("--disable-dbus-proxy",
+                   runOptions.dbus.disableProxy,
+                   _("Disable xdg-dbus-proxy for comma-separated buses (session,system)"))
+      ->type_name("system,session")
+      ->expected(1)
+      ->allow_extra_args(false)
+      ->check(validatorDBusBusList);
+    cliRun
+      ->add_option("--session-bus-policy",
+                   runOptions.dbus.sessionPolicy,
+                   _("Configure session bus proxy policy using comma-separated ACTION:VALUE "
+                     "entries"))
+      ->type_name("ACTION:VALUE,...")
+      ->expected(1)
+      ->allow_extra_args(false)
+      ->check(validatorDBusBusPolicy);
+    cliRun
+      ->add_option("--system-bus-policy",
+                   runOptions.dbus.systemPolicy,
+                   _("Configure system bus proxy policy using comma-separated ACTION:VALUE "
+                     "entries"))
+      ->type_name("ACTION:VALUE,...")
+      ->expected(1)
+      ->allow_extra_args(false)
+      ->check(validatorDBusBusPolicy);
+    cliRun
+      ->add_flag("--dbus-verbose",
+                 runOptions.dbus.verbose,
+                 _("Enable xdg-dbus-proxy message logging for session and system buses"))
+      ->take_last();
     auto *debugOpt =
       cliRun->add_flag("--debug", runOptions.debug, _("Run the application under gdbserver"));
     cliRun

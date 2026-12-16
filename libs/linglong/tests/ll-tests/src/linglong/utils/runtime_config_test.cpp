@@ -495,3 +495,111 @@ TEST(RuntimeConfigTest, LoadRuntimeConfigWithConfigD)
     EXPECT_EQ(std::get<std::string>(loadedConfig.devices->at(1)), "vendor.com/device=10");
     EXPECT_EQ(std::get<std::string>(loadedConfig.devices->at(2)), "vendor.com/device=20");
 }
+
+TEST(RuntimeConfigTest, MergeDBusProxyConfigDeduplicatesAndAppends)
+{
+    RuntimeConfigure base;
+    base.dbus = DBusProxyConfig{};
+    base.dbus->session = DBusProxyPolicy{};
+    base.dbus->session->enabled = true;
+    base.dbus->session->filter = true;
+    base.dbus->session->verbose = true;
+    base.dbus->session->address = "unix:path=/base";
+    base.dbus->session->see = std::vector<std::string>{ "org.example.A" };
+    base.dbus->session->call = std::vector<std::string>{ "org.example.A=*" };
+    base.dbus->session->extraArgs = std::vector<std::string>{ "--one" };
+    base.dbus->session->deny = DBusProxyDenyPolicy{};
+    base.dbus->session->deny->see = std::vector<std::string>{ "org.example.DenyA" };
+    base.dbus->system = DBusProxyPolicy{};
+    base.dbus->system->enabled = false;
+
+    RuntimeConfigure override;
+    override.dbus = DBusProxyConfig{};
+    override.dbus->session = DBusProxyPolicy{};
+    override.dbus->session->filter = false;
+    override.dbus->session->strict = true;
+    override.dbus->session->verbose = false;
+    override.dbus->session->see = std::vector<std::string>{ "org.example.A", "org.example.B" };
+    override.dbus->session->talk = std::vector<std::string>{ "org.example.Talk" };
+    override.dbus->session->extraArgs = std::vector<std::string>{ "--two" };
+    override.dbus->session->deny = DBusProxyDenyPolicy{};
+    override.dbus->session->deny->see =
+      std::vector<std::string>{ "org.example.DenyA", "org.example.DenyB" };
+    override.dbus->system = DBusProxyPolicy{};
+    override.dbus->system->enabled = true;
+    override.dbus->system->talk = std::vector<std::string>{ "org.example.SysTalk" };
+
+    auto merged = MergeRuntimeConfig({ base, override });
+    ASSERT_TRUE(merged.dbus);
+    ASSERT_TRUE(merged.dbus->session);
+    EXPECT_TRUE(merged.dbus->session->enabled.value_or(false));
+    EXPECT_TRUE(merged.dbus->session->strict.value_or(false));
+    EXPECT_FALSE(merged.dbus->session->filter.value_or(true));
+    EXPECT_FALSE(merged.dbus->session->verbose.value_or(true));
+    EXPECT_EQ(merged.dbus->session->address.value_or(""), "unix:path=/base");
+    EXPECT_EQ(merged.dbus->session->see,
+              (std::vector<std::string>{ "org.example.A", "org.example.B" }));
+    EXPECT_EQ(merged.dbus->session->talk, (std::vector<std::string>{ "org.example.Talk" }));
+    EXPECT_EQ(merged.dbus->session->call, (std::vector<std::string>{ "org.example.A=*" }));
+    EXPECT_EQ(merged.dbus->session->extraArgs, (std::vector<std::string>{ "--one", "--two" }));
+    ASSERT_TRUE(merged.dbus->session->deny);
+    EXPECT_EQ(merged.dbus->session->deny->see,
+              (std::vector<std::string>{ "org.example.DenyA", "org.example.DenyB" }));
+    ASSERT_TRUE(merged.dbus->system);
+    EXPECT_TRUE(merged.dbus->system->enabled.value_or(false));
+    EXPECT_EQ(merged.dbus->system->talk, (std::vector<std::string>{ "org.example.SysTalk" }));
+}
+
+TEST(RuntimeConfigTest, LoadRuntimeConfigAppliesDBusFromInstance)
+{
+    TempDir tempDir;
+
+    RuntimeConfigure config;
+    config.dbus = DBusProxyConfig{};
+    config.dbus->session = DBusProxyPolicy{};
+    config.dbus->session->talk = std::vector<std::string>{ "org.example.BaseTalk" };
+    config.dbus->session->filter = true;
+
+    RuntimeConfigure instance;
+    instance.dbus = DBusProxyConfig{};
+    instance.dbus->session = DBusProxyPolicy{};
+    instance.dbus->session->talk = std::vector<std::string>{ "org.example.DevTalk" };
+    instance.dbus->session->filter = false;
+    instance.dbus->system = DBusProxyPolicy{};
+    instance.dbus->system->enabled = false;
+
+    config.instances = std::map<std::string, RuntimeConfigure>{ { "dev", instance } };
+
+    fs::path configDir = tempDir.path() / "linglong" / "apps" / "dbus-app";
+    fs::create_directories(configDir);
+    {
+        std::ofstream file(configDir / "config.json");
+        nlohmann::json j;
+        linglong::api::types::v1::to_json(j, config);
+        file << j.dump();
+    }
+
+    std::vector<fs::path> configDirs = { tempDir.path() / "linglong" };
+
+    auto defaultLoaded = loadRuntimeConfig(configDirs, "dbus-app", "");
+    ASSERT_TRUE(defaultLoaded);
+    ASSERT_TRUE(*defaultLoaded);
+    ASSERT_TRUE((*defaultLoaded)->dbus);
+    ASSERT_TRUE((*defaultLoaded)->dbus->session);
+    EXPECT_EQ((*defaultLoaded)->dbus->session->talk,
+              (std::vector<std::string>{ "org.example.BaseTalk" }));
+    EXPECT_TRUE((*defaultLoaded)->dbus->session->filter.value_or(false));
+    EXPECT_FALSE((*defaultLoaded)->instances);
+
+    auto devLoaded = loadRuntimeConfig(configDirs, "dbus-app", "dev");
+    ASSERT_TRUE(devLoaded);
+    ASSERT_TRUE(*devLoaded);
+    ASSERT_TRUE((*devLoaded)->dbus);
+    ASSERT_TRUE((*devLoaded)->dbus->session);
+    EXPECT_EQ((*devLoaded)->dbus->session->talk,
+              (std::vector<std::string>{ "org.example.BaseTalk", "org.example.DevTalk" }));
+    EXPECT_FALSE((*devLoaded)->dbus->session->filter.value_or(true));
+    ASSERT_TRUE((*devLoaded)->dbus->system);
+    EXPECT_FALSE((*devLoaded)->dbus->system->enabled.value_or(true));
+    EXPECT_FALSE((*devLoaded)->instances);
+}

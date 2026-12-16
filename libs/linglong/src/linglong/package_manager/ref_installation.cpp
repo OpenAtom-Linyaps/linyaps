@@ -7,6 +7,7 @@
 #include "linglong/package_manager/data_monitor.h"
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/repo/ostree_repo.h"
+#include "linglong/runtime/dbus_policy.h"
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 
@@ -177,40 +178,17 @@ utils::error::Result<void> RefInstallationAction::preInstall(Task &task)
                             utils::error::ErrorCode::AppInstallNeedDowngrade);
     }
 
-    if (operation->operation == ActionOperation::Policy::Upgrade && !options.skipInteraction) {
-        auto additionalMessage = api::types::v1::PackageManager1RequestInteractionAdditionalMessage{
-            .localRef = operation->oldRef->toString(),
-            .remoteRef = operation->newRef->reference.toString()
-        };
-        if (!mainTask->requestInteraction(api::types::v1::InteractionMessageType::Upgrade,
-                                          additionalMessage)) {
-            mainTask->Cancel();
-            return LINGLONG_ERR("action canceled");
-        }
-    }
-
-    this->operation = std::move(operation).value();
-    this->candidates = std::move(candidates).value();
-
-    return LINGLONG_OK;
-}
-
-utils::error::Result<void> RefInstallationAction::install(Task &task)
-{
-    LINGLONG_TRACE("ref installation install");
-
-    const auto &newRef = operation.newRef->reference;
-
-    auto remoteModules = candidates.getReferenceModules(newRef);
+    const auto &newRef = operation->newRef->reference;
+    auto remoteModules = candidates->getReferenceModules(newRef);
     if (remoteModules.empty()) {
         return LINGLONG_ERR("no modules found");
     }
 
     auto requestedModules = modules;
-    if ((operation.operation == ActionOperation::Upgrade
-         || operation.operation == ActionOperation::Downgrade)
-        && operation.oldRef) {
-        auto localModules = repo.getModuleList(*operation.oldRef);
+    if ((operation->operation == ActionOperation::Upgrade
+         || operation->operation == ActionOperation::Downgrade)
+        && operation->oldRef) {
+        auto localModules = repo.getModuleList(*operation->oldRef);
         for (const auto &module : localModules) {
             if (std::find(requestedModules.begin(), requestedModules.end(), module)
                 == requestedModules.end()) {
@@ -226,24 +204,126 @@ utils::error::Result<void> RefInstallationAction::install(Task &task)
             installModules.emplace_back(module);
         }
     };
-
     for (const auto &module : requestedModules) {
         if (std::find(remoteModules.begin(), remoteModules.end(), module) != remoteModules.end()) {
             appendInstallModule(module);
             continue;
         }
-
-        // install runtime module if binary module is not found
         if (module == "binary"
             && std::find(remoteModules.begin(), remoteModules.end(), "runtime")
               != remoteModules.end()) {
             appendInstallModule("runtime");
-            continue;
         }
     }
     if (installModules.empty()) {
         return LINGLONG_ERR("no modules found");
     }
+
+    const bool hasDBusPolicy = operation->kind == "app" || operation->kind == "extension";
+    std::optional<api::types::v1::ApplicationDBusPermissions> addedPermissions;
+    for (const auto &module : installModules) {
+        std::optional<api::types::v1::PackageInfoV2> targetInfo;
+        for (const auto &packagesWithRepo : candidates->getRepoPackages()) {
+            for (const auto &info : packagesWithRepo.second) {
+                if (info.id == newRef.id && info.channel == newRef.channel
+                    && info.version == newRef.version.toString() && !info.arch.empty()
+                    && info.arch.front() == newRef.arch.toString()
+                    && info.packageInfoV2Module == module) {
+                    targetInfo = info;
+                    break;
+                }
+            }
+            if (targetInfo) {
+                break;
+            }
+        }
+        if (!targetInfo) {
+            auto targetMeta = repo.fetchRefMetaData(*operation->newRef, module, true);
+            if (!targetMeta) {
+                return LINGLONG_ERR(targetMeta);
+            }
+            auto info = targetMeta->getPackageInfo();
+            if (!info) {
+                return LINGLONG_ERR(info);
+            }
+            targetInfo = std::move(*info);
+        }
+
+        std::optional<api::types::v1::ApplicationDBusPermissions> newPermissions;
+        if (targetInfo->permissions && targetInfo->permissions->dbus) {
+            newPermissions = targetInfo->permissions->dbus;
+        }
+        auto validation = runtime::validateApplicationDBusPermissions(newPermissions);
+        if (!validation) {
+            return LINGLONG_ERR(validation);
+        }
+        if (!hasDBusPolicy || !runtime::hasAnyDBusPermission(newPermissions)) {
+            continue;
+        }
+
+        std::optional<api::types::v1::ApplicationDBusPermissions> oldPermissions;
+        if (operation->oldRef) {
+            auto oldItem = repo.getLayerItem(*operation->oldRef, module);
+            if (oldItem && oldItem->info.permissions && oldItem->info.permissions->dbus) {
+                oldPermissions = oldItem->info.permissions->dbus;
+            }
+        }
+
+        auto added = runtime::computeAddedDBusPermissions(oldPermissions, newPermissions);
+        if (added) {
+            if (!addedPermissions) {
+                addedPermissions = api::types::v1::ApplicationDBusPermissions{};
+            }
+            runtime::mergeDBusPermissions(*addedPermissions, *added);
+        }
+    }
+
+    if (operation->operation == ActionOperation::Policy::Upgrade && !options.skipInteraction) {
+        auto additionalMessage = api::types::v1::PackageManager1RequestInteractionAdditionalMessage{
+            .localRef = operation->oldRef->toString(),
+            .remoteRef = operation->newRef->reference.toString()
+        };
+        if (!mainTask->requestInteraction(api::types::v1::InteractionMessageType::Upgrade,
+                                          additionalMessage)) {
+            mainTask->Cancel();
+            return LINGLONG_ERR("action canceled");
+        }
+    }
+
+    if (addedPermissions && runtime::hasAnyDBusPermission(addedPermissions)
+        && !options.skipInteraction) {
+        auto additionalMessage = api::types::v1::PackageManager1RequestInteractionAdditionalMessage{
+            .localRef = operation->oldRef ? operation->oldRef->toString() : std::string{},
+            .permissions =
+              api::types::v1::ApplicationPermissionsRequest{
+                .appID = newRef.id,
+                .dbus = std::move(addedPermissions),
+              },
+            .remoteRef = newRef.toString(),
+        };
+        if (!mainTask->requestInteraction(api::types::v1::InteractionMessageType::Install,
+                                          additionalMessage)) {
+            LogI("user rejected D-Bus permissions for {}", newRef.toString());
+            mainTask->Cancel();
+            return LINGLONG_ERR("action canceled");
+        }
+    }
+
+    this->resolvedModules = std::move(installModules);
+    this->operation = std::move(operation).value();
+    this->candidates = std::move(candidates).value();
+
+    return LINGLONG_OK;
+}
+
+utils::error::Result<void> RefInstallationAction::install(Task &task)
+{
+    LINGLONG_TRACE("ref installation install");
+
+    if (resolvedModules.empty()) {
+        return LINGLONG_ERR("no modules found");
+    }
+    const auto &installModules = resolvedModules;
 
     auto meta = repo.fetchRefMetaData(*operation.newRef, installModules.front(), true);
     if (!meta) {

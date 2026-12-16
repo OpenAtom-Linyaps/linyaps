@@ -17,6 +17,9 @@
 
 using RuntimeConfigure = linglong::api::types::v1::RuntimeConfigure;
 using linglong::api::types::v1::CdiDeviceRequest;
+using linglong::api::types::v1::DBusProxyConfig;
+using linglong::api::types::v1::DBusProxyDenyPolicy;
+using linglong::api::types::v1::DBusProxyPolicy;
 using linglong::api::types::v1::Device;
 
 namespace {
@@ -96,6 +99,101 @@ void resolveCdiSpecPaths(RuntimeConfigure &config, const std::filesystem::path &
     }
 }
 
+void mergeUniqueStrings(std::optional<std::vector<std::string>> &dst,
+                        const std::optional<std::vector<std::string>> &src)
+{
+    if (!src) {
+        return;
+    }
+    if (!dst) {
+        dst = std::vector<std::string>{};
+    }
+    for (const auto &item : *src) {
+        if (std::find(dst->begin(), dst->end(), item) == dst->end()) {
+            dst->push_back(item);
+        }
+    }
+}
+
+void appendStrings(std::optional<std::vector<std::string>> &dst,
+                   const std::optional<std::vector<std::string>> &src)
+{
+    if (!src) {
+        return;
+    }
+    if (!dst) {
+        dst = std::vector<std::string>{};
+    }
+    dst->insert(dst->end(), src->begin(), src->end());
+}
+
+void mergeDBusDenyPolicy(std::optional<DBusProxyDenyPolicy> &dst,
+                         const std::optional<DBusProxyDenyPolicy> &src)
+{
+    if (!src) {
+        return;
+    }
+    if (!dst) {
+        dst = *src;
+        return;
+    }
+    mergeUniqueStrings(dst->see, src->see);
+    mergeUniqueStrings(dst->talk, src->talk);
+    mergeUniqueStrings(dst->own, src->own);
+    mergeUniqueStrings(dst->call, src->call);
+    mergeUniqueStrings(dst->broadcast, src->broadcast);
+}
+
+void mergeDBusProxyPolicy(std::optional<DBusProxyPolicy> &dst,
+                          const std::optional<DBusProxyPolicy> &src)
+{
+    if (!src) {
+        return;
+    }
+    if (!dst) {
+        dst = *src;
+        return;
+    }
+
+    if (src->enabled) {
+        dst->enabled = src->enabled;
+    }
+    if (src->strict) {
+        dst->strict = src->strict;
+    }
+    if (src->filter) {
+        dst->filter = src->filter;
+    }
+    if (src->verbose) {
+        dst->verbose = src->verbose;
+    }
+    if (src->address) {
+        dst->address = src->address;
+    }
+
+    mergeUniqueStrings(dst->see, src->see);
+    mergeUniqueStrings(dst->talk, src->talk);
+    mergeUniqueStrings(dst->own, src->own);
+    mergeUniqueStrings(dst->call, src->call);
+    mergeUniqueStrings(dst->broadcast, src->broadcast);
+    mergeDBusDenyPolicy(dst->deny, src->deny);
+    appendStrings(dst->extraArgs, src->extraArgs);
+}
+
+void mergeDBusProxyConfig(std::optional<DBusProxyConfig> &dst,
+                          const std::optional<DBusProxyConfig> &src)
+{
+    if (!src) {
+        return;
+    }
+    if (!dst) {
+        dst = *src;
+        return;
+    }
+    mergeDBusProxyPolicy(dst->session, src->session);
+    mergeDBusProxyPolicy(dst->system, src->system);
+}
+
 linglong::utils::error::Result<std::optional<RuntimeConfigure>>
 loadRuntimeConfigFromDir(const std::filesystem::path &configDir, const std::string &appId)
 {
@@ -146,6 +244,8 @@ RuntimeConfigure MergeRuntimeConfig(const std::vector<RuntimeConfigure> &configs
         if (config.disableXdp.has_value()) {
             result.disableXdp = config.disableXdp;
         }
+
+        mergeDBusProxyConfig(result.dbus, config.dbus);
 
         if (config.enablePipewire.has_value()) {
             result.enablePipewire = config.enablePipewire;

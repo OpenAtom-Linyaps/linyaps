@@ -219,7 +219,7 @@ inline void to_json(json & j, const Node & x) {
 switch (x) {
 case Node::Primary: j = "primary"; break;
 case Node::Render: j = "render"; break;
-default: throw std::runtime_error("Unexpected value in enumeration \"Node\": " + std::to_string(static_cast<int>(x)));
+default: throw std::runtime_error("Unexpected value in enumeration \"[object Object]\": " + std::to_string(static_cast<int>(x)));
 }
 }
 
@@ -233,7 +233,7 @@ inline void to_json(json & j, const Generator & x) {
 switch (x) {
 case Generator::Command: j = "command"; break;
 case Generator::Linglong: j = "linglong"; break;
-default: throw std::runtime_error("Unexpected value in enumeration \"Generator\": " + std::to_string(static_cast<int>(x)));
+default: throw std::runtime_error("Unexpected value in enumeration \"[object Object]\": " + std::to_string(static_cast<int>(x)));
 }
 }
 
@@ -245,7 +245,7 @@ else { throw std::runtime_error("Input JSON does not conform to schema!"); }
 inline void to_json(json & j, const Version & x) {
 switch (x) {
 case Version::The1: j = "1"; break;
-default: throw std::runtime_error("Unexpected value in enumeration \"Version\": " + std::to_string(static_cast<int>(x)));
+default: throw std::runtime_error("Unexpected value in enumeration \"[object Object]\": " + std::to_string(static_cast<int>(x)));
 }
 }
 }

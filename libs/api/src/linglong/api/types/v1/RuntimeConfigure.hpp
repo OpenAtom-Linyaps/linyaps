@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 #include "linglong/api/types/v1/helper.hpp"
 
+#include "linglong/api/types/v1/DBusProxyConfig.hpp"
 #include "linglong/api/types/v1/Device.hpp"
 #include "linglong/api/types/v1/CdiDeviceRequest.hpp"
 #include "linglong/api/types/v1/ExtensionDefine.hpp"
@@ -40,6 +41,7 @@ namespace v1 {
 using nlohmann::json;
 
 struct RuntimeConfigure {
+std::optional<DBusProxyConfig> dbus;
 std::optional<std::vector<DeviceOption>> deviceMode;
 std::optional<std::vector<Device>> devices;
 std::optional<bool> disableXdp;

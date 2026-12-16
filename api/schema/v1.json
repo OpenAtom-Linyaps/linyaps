@@ -2,6 +2,162 @@
   "$schema": "http://json-schema.org/draft-04/schema#",
   "description": "Types used as v1 API of linglong D-Bus service, configuration files and CLI output. The top level type is a place holder to make quicktype work.",
   "$defs": {
+    "DBusProxyDenyPolicy": {
+      "title": "DBusProxyDenyPolicy",
+      "type": "object",
+      "properties": {
+        "see": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "talk": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "own": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "call": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "broadcast": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "DBusProxyPolicy": {
+      "title": "DBusProxyPolicy",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "filter": {
+          "type": "boolean"
+        },
+        "verbose": {
+          "type": "boolean"
+        },
+        "address": {
+          "type": "string"
+        },
+        "see": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "talk": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "own": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "call": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "broadcast": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "$ref": "#/$defs/DBusProxyDenyPolicy"
+        },
+        "extra_args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "DBusProxyConfig": {
+      "title": "DBusProxyConfig",
+      "type": "object",
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/DBusProxyPolicy"
+        },
+        "system": {
+          "$ref": "#/$defs/DBusProxyPolicy"
+        }
+      }
+    },
+    "ApplicationDBusPolicy": {
+      "title": "ApplicationDBusPolicy",
+      "type": "object",
+      "properties": {
+        "see": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "talk": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "own": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "call": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "broadcast": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ApplicationDBusPermissions": {
+      "title": "ApplicationDBusPermissions",
+      "type": "object",
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/ApplicationDBusPolicy"
+        },
+        "system": {
+          "$ref": "#/$defs/ApplicationDBusPolicy"
+        }
+      }
+    },
     "InspectResult": {
       "description": "the result of inspecting a container",
       "type": "object",
@@ -102,6 +258,9 @@
               }
             }
           }
+        },
+        "dbus": {
+          "$ref": "#/$defs/ApplicationDBusPermissions"
         }
       }
     },
@@ -968,8 +1127,7 @@
     "ApplicationPermissionsRequest": {
       "type": "object",
       "required": [
-        "appID",
-        "xdgDirectories"
+        "appID"
       ],
       "properties": {
         "appID": {
@@ -977,6 +1135,9 @@
         },
         "xdgDirectories": {
           "$ref": "#/$defs/XDGDirectoryPermissions"
+        },
+        "dbus": {
+          "$ref": "#/$defs/ApplicationDBusPermissions"
         }
       }
     },
@@ -1050,6 +1211,9 @@
         },
         "RemoteRef": {
           "type": "string"
+        },
+        "permissions": {
+          "$ref": "#/$defs/ApplicationPermissionsRequest"
         }
       }
     },
@@ -1601,6 +1765,9 @@
               }
             ]
           }
+        },
+        "dbus": {
+          "$ref": "#/$defs/DBusProxyConfig"
         }
       }
     },
@@ -1666,6 +1833,9 @@
         },
         "instance": {
           "type": "string"
+        },
+        "dbus": {
+          "$ref": "#/$defs/DBusProxyConfig"
         },
         "mounts": {
           "type": "array",
@@ -1756,6 +1926,21 @@
   },
   "type": "object",
   "properties": {
+    "DBusProxyDenyPolicy": {
+      "$ref": "#/$defs/DBusProxyDenyPolicy"
+    },
+    "DBusProxyPolicy": {
+      "$ref": "#/$defs/DBusProxyPolicy"
+    },
+    "DBusProxyConfig": {
+      "$ref": "#/$defs/DBusProxyConfig"
+    },
+    "ApplicationDBusPolicy": {
+      "$ref": "#/$defs/ApplicationDBusPolicy"
+    },
+    "ApplicationDBusPermissions": {
+      "$ref": "#/$defs/ApplicationDBusPermissions"
+    },
     "InspectResult": {
       "$ref": "#/$defs/InspectResult"
     },

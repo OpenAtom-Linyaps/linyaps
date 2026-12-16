@@ -21,6 +21,110 @@ description: Types used as v1 API of linglong
   D-Bus service, configuration files and CLI output.
   The top level type is a place holder to make quicktype work.
 $defs:
+  DBusProxyDenyPolicy:
+    title: DBusProxyDenyPolicy
+    type: object
+    properties:
+      see:
+        type: array
+        items:
+          type: string
+      talk:
+        type: array
+        items:
+          type: string
+      own:
+        type: array
+        items:
+          type: string
+      call:
+        type: array
+        items:
+          type: string
+      broadcast:
+        type: array
+        items:
+          type: string
+  DBusProxyPolicy:
+    title: DBusProxyPolicy
+    type: object
+    properties:
+      enabled:
+        type: boolean
+      strict:
+        type: boolean
+      filter:
+        type: boolean
+      verbose:
+        type: boolean
+      address:
+        type: string
+      see:
+        type: array
+        items:
+          type: string
+      talk:
+        type: array
+        items:
+          type: string
+      own:
+        type: array
+        items:
+          type: string
+      call:
+        type: array
+        items:
+          type: string
+      broadcast:
+        type: array
+        items:
+          type: string
+      deny:
+        $ref: '#/$defs/DBusProxyDenyPolicy'
+      extra_args:
+        type: array
+        items:
+          type: string
+  DBusProxyConfig:
+    title: DBusProxyConfig
+    type: object
+    properties:
+      session:
+        $ref: '#/$defs/DBusProxyPolicy'
+      system:
+        $ref: '#/$defs/DBusProxyPolicy'
+  ApplicationDBusPolicy:
+    title: ApplicationDBusPolicy
+    type: object
+    properties:
+      see:
+        type: array
+        items:
+          type: string
+      talk:
+        type: array
+        items:
+          type: string
+      own:
+        type: array
+        items:
+          type: string
+      call:
+        type: array
+        items:
+          type: string
+      broadcast:
+        type: array
+        items:
+          type: string
+  ApplicationDBusPermissions:
+    title: ApplicationDBusPermissions
+    type: object
+    properties:
+      session:
+        $ref: '#/$defs/ApplicationDBusPolicy'
+      system:
+        $ref: '#/$defs/ApplicationDBusPolicy'
   InspectResult:
     description: the result of inspecting a container
     type: object
@@ -95,6 +199,8 @@ $defs:
             destination:
               type: string
               description: mount source file to another position of the container
+      dbus:
+        $ref: '#/$defs/ApplicationDBusPermissions'
   ContainerProcessStateInfo:
     description: |
       information about process which in container that start by ll-cli, all content
@@ -734,12 +840,13 @@ $defs:
     type: object
     required:
       - appID
-      - xdgDirectories
     properties:
       appID:
         type: string
       xdgDirectories:
         $ref: '#/$defs/XDGDirectoryPermissions'
+      dbus:
+        $ref: '#/$defs/ApplicationDBusPermissions'
   CommonOptions:
     title: CommonOptions
     description: this is common option for Install and InstallFromFile
@@ -791,6 +898,8 @@ $defs:
         type: string
       RemoteRef:
         type: string
+      permissions:
+        $ref: '#/$defs/ApplicationPermissionsRequest'
   State:
     description: main state of current task,
     enum:
@@ -1191,6 +1300,8 @@ $defs:
           oneOf:
             - type: string
             - $ref: '#/$defs/CdiDeviceRequest'
+      dbus:
+        $ref: '#/$defs/DBusProxyConfig'
   CdiDeviceRequest:
     type: object
     required:
@@ -1235,6 +1346,8 @@ $defs:
           $ref: '#/$defs/CDIDeviceEntry'
       instance:
         type: string
+      dbus:
+        $ref: '#/$defs/DBusProxyConfig'
       mounts:
         type: array
         items:

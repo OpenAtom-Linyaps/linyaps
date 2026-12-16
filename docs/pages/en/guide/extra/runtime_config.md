@@ -13,6 +13,8 @@ The `ll-cli` runtime configuration adjusts application behavior and the containe
 
 A runtime configuration can expose host files, directories, or devices to a container. Before writing one, verify that the source is trusted and grant only the access the application requires. Changes affect only programs launched afterward; exit existing application instances before testing a change.
 
+This page describes runtime configuration loaded only by `ll-cli run`. `ll-builder run` and the helper containers used internally by `ll-builder` do not read these configurations; they use only the built-in default D-Bus policy plus project and extension `permissions.dbus`. See [ll-builder-run(1)](../reference/commands/ll-builder/run.md) for details.
+
 ## Configuration Locations
 
 `ll-cli run <appid>` reads system-level and user-level configurations. A standard installation uses these paths:
@@ -105,6 +107,34 @@ Configuration files must be JSON. Every top-level field is optional. This exampl
         }
       }
     ]
+  },
+  "dbus": {
+    "session": {
+      "enabled": true,
+      "strict": false,
+      "filter": true,
+      "verbose": false,
+      "see": [
+        "org.freedesktop.Notifications"
+      ],
+      "talk": [
+        "org.freedesktop.portal.Desktop"
+      ],
+      "own": [
+        "org.example.demo"
+      ],
+      "deny": {
+        "talk": [
+          "org.freedesktop.portal.Settings"
+        ]
+      }
+    },
+    "system": {
+      "enabled": true,
+      "talk": [
+        "org.freedesktop.NetworkManager"
+      ]
+    }
   },
   "instances": {
     "development": {
@@ -237,6 +267,44 @@ Each extension definition supports:
 If `allow_env` is absent, every environment variable declared by the extension can take effect. If present, it also serves as an allowlist: variables not listed are ignored. When the original environment variable is empty, the mapped value acts as the extension's default when replacing `$ORIGIN`.
 
 Different target keys are merged. If the same target key appears in multiple configurations, its extension definitions are appended in loading order, not overridden or deduplicated by `name`. An empty array, `[]`, does not clear definitions added earlier. To remove a definition, change or remove the earlier configuration. Extensions specified with command-line `--extensions` are added at runtime and do not remove matching definitions from `ext_defs`. Optional extensions that are not installed are skipped.
+
+### `dbus`
+
+Type: object. Configures the `xdg-dbus-proxy`-based D-Bus access policy for this run. It may contain a `session` (session bus) and/or a `system` (system bus) object.
+
+Each bus object supports the following fields:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `enabled` | Boolean | Defaults to `false`. Set to `true` to enable `xdg-dbus-proxy` and apply this bus policy; when `false`, the proxy is not started and the host's real bus is mounted directly. |
+| `strict` | Boolean | Defaults to `false`. Whether a proxy startup failure is an error; when `false`, a warning is logged and the bus falls back to a direct mount. |
+| `filter` | Boolean | Defaults to `true`. When `false`, `--filter` is not passed to the proxy and a warning is logged; name filtering does not happen and `verbose` does not produce message-level filter logs. |
+| `verbose` | Boolean | Defaults to `false`. When `true`, `--log` is passed to the proxy and the proxy's stdout/stderr is redirected to a log file. |
+| `address` | String | Upstream bus address in `unix:path=...` form. When empty, the host environment variable is used; the system bus then falls back to `unix:path=/var/run/dbus/system_bus_socket`. |
+| `see` / `talk` / `own` | Array of strings | Bus names the application may see, talk to, or own. |
+| `call` / `broadcast` | Array of strings | Call or broadcast rules in `NAME=RULE` form. |
+| `deny` | Object | Contains `see`/`talk`/`own`/`call`/`broadcast` arrays whose entries are removed by name-level or rule-level semantics after all grants are merged (see below). |
+| `extra_args` | Array of strings | Extra arguments appended to the `xdg-dbus-proxy` command line in order, without deduplication. |
+
+`enabled` defaults to `false` for both `session` and `system`, so no `xdg-dbus-proxy` is started by default. Instead, the host's real session and system buses are mounted directly when the corresponding bus sockets are available; proxy grants, `deny`, `verbose`, and other proxy fields have no effect in this mode. The proxy is disabled by default. Persistent configuration can explicitly enable a bus with `"enabled": true`, and `--enable-dbus-proxy=session,system` / `--disable-dbus-proxy=session,system` can temporarily override the switch for the current run; `--session-bus-policy` / `--system-bus-policy` and `--dbus-verbose` do not change this switch. When the proxy is disabled, other D-Bus command-line options are ignored with a warning, and specifying them does not change the container identity or create a new container.
+
+When the proxy is enabled, the built-in defaults are based on the target application ID `<appid>`: the session bus grants `own` for `<appid>`, `<appid>.*`, and `org.mpris.MediaPlayer2.<appid>`, and `talk` for `<appid>`, `<appid>.*`, and `org.freedesktop.portal.*`; `see`, `call`, and `broadcast` are empty by default. The system bus has no default grants, so even with the system proxy enabled nothing is mounted for it and `DBUS_SYSTEM_BUS_ADDRESS` is not set unless system grants are explicitly configured; setting a system `address` without grants still does not expose the bus. Permissions declared by an application package under `permissions.dbus` are grants only; they cannot set `enabled`, `strict`, `filter`, `verbose`, `address`, `deny`, or `extra_args`. See the [Linyaps package specification](../building/linyaps_package_spec.md) for details.
+
+Configuration, application permissions, and command-line options are merged in this fixed order (later entries have higher priority):
+
+1. Built-in default policy (grants based on `<appid>`)
+2. `permissions.dbus` from the target application layer's `info.json`
+3. `permissions.dbus` from extension layers
+4. The four runtime configuration levels and the instance selected by `--instance` (system-wide → system application → user-wide → user application → instance)
+5. Command-line `--enable-dbus-proxy`/`--disable-dbus-proxy` → policy entries in `--session-bus-policy`/`--system-bus-policy` → `--dbus-verbose`
+
+Scalar fields (`enabled`, `strict`, `filter`, `verbose`, `address`) are overridden by later configurations. Grants for the same bus and category are unioned and deduplicated in first-seen order, while `extra_args` are appended in order. `deny` entries (including command-line `--no-*`) are applied after all grants are merged. `see`, `talk`, and `own` are bus name lists: a deny entry removes exact matching names and also performs base-name wildcard deletion in both directions; denying `org.example.App` also removes the `org.example.App.*` grant, and denying `org.example.App.*` also removes the exact `org.example.App` grant. If a deny entry is a child of a wildcard grant (for example denying `org.example.Demo` while granting `org.example.*`), the wildcard grant is kept and a warning is logged that the deny cannot be applied precisely, because `xdg-dbus-proxy` has no negation rules. `call` and `broadcast` are `NAME=RULE` rule lists: a deny entry removes only grants whose complete `NAME=RULE` string is exactly equal, without base-name or partial matching. For example, denying `org.example=org.example.Interface.Method@/org/example` does not remove the wildcard rule grant `org.example.*=*`; if a remaining grant shares a name or wildcard overlap with the deny, a warning is logged and the grant is kept.
+
+The proxy socket is located at `$XDG_RUNTIME_DIR/linglong/dbus/<first 16 bytes of containerID>/<session|system>` with directory mode `0700`; when `XDG_RUNTIME_DIR` is missing or empty, the fallback directory `/tmp/linglong-runtime-$UID` from `common::xdg::getXDGRuntimeDir()` is used. Only the single socket file is mounted into the container, and `DBUS_SESSION_BUS_ADDRESS` or `DBUS_SYSTEM_BUS_ADDRESS` is set to the in-container path. The socket path must be shorter than 108 bytes; longer paths fail with an error instead of being truncated or falling back.
+
+When `verbose` is `true`, proxy logs are written to `$XDG_RUNTIME_DIR/linglong/dbus/<first 16 bytes of containerID>/<session|system>.log` (mode `0600`), and the path is logged via an info message after the proxy becomes ready. Socket directories and log paths are isolated per container ID. The command-line `--dbus-verbose` sets `verbose` to `true` for both session and system buses, overriding the runtime configuration.
+
+The final merged D-Bus policy is written into `RunContextConfig` and participates in container ID calculation. When persistent configuration, application/extension permissions, or effective command-line D-Bus options change the final policy, the container ID changes and a new container is created; the same policy reuses an existing container. `--instance` always remains the instance identifier and is no longer replaced by D-Bus options. When the proxy is not enabled, other D-Bus options are ignored with a warning and do not affect container identity. See [ll-cli-run(1)](../reference/commands/ll-cli/run.md) for the options.
 
 ### `instances`
 

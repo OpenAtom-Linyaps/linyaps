@@ -35,6 +35,8 @@ utils::error::Result<std::vector<SubuidRange>> getSubuidRange(uid_t uid, bool is
 utils::error::Result<std::vector<std::string>> buildIdMapArguments(
   pid_t pid, uid_t hostID, uid_t namespaceID, const std::vector<SubuidRange> &ranges);
 
+std::string resolveSelfExePath(std::string path);
+
 } // namespace detail
 
 utils::error::Result<std::string> getSelfExe();

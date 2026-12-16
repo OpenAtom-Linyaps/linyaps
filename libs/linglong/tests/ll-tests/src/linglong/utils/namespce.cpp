@@ -14,6 +14,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -157,6 +158,37 @@ TEST(NamespaceTest, GetSelfExeReturnsCurrentExecutable)
     auto procSelfExe = std::filesystem::read_symlink("/proc/self/exe", ec);
     ASSERT_FALSE(ec) << "failed to read /proc/self/exe: " << ec.message();
     EXPECT_EQ(std::filesystem::path(*self), procSelfExe);
+}
+
+TEST(NamespaceTest, ResolveDeletedSelfExePath)
+{
+    auto tempDir = std::filesystem::temp_directory_path()
+      / ("linglong-selfexe-test-" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::create_directories(tempDir, ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    auto binary = tempDir / "binary";
+    {
+        std::ofstream out(binary);
+        ASSERT_TRUE(out.is_open());
+    }
+    ASSERT_TRUE(std::filesystem::exists(binary));
+
+    EXPECT_EQ(linglong::utils::detail::resolveSelfExePath(binary.string()), binary.string());
+    EXPECT_EQ(linglong::utils::detail::resolveSelfExePath(binary.string() + " (deleted)"),
+              "/proc/self/exe");
+
+    std::filesystem::permissions(binary,
+                                 std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::add,
+                                 ec);
+    ASSERT_FALSE(ec) << ec.message();
+    EXPECT_EQ(linglong::utils::detail::resolveSelfExePath(binary.string() + " (deleted)"),
+              binary.string());
+
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_FALSE(ec) << ec.message();
 }
 
 TEST(NamespaceTest, NeedRunInNamespaceReportsCapabilityState)

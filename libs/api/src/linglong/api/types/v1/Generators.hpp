@@ -64,6 +64,9 @@
 #include "linglong/api/types/v1/DialogMessage.hpp"
 #include "linglong/api/types/v1/DialogHandShakePayload.hpp"
 #include "linglong/api/types/v1/DeviceOption.hpp"
+#include "linglong/api/types/v1/DBusProxyConfig.hpp"
+#include "linglong/api/types/v1/DBusProxyPolicy.hpp"
+#include "linglong/api/types/v1/DBusProxyDenyPolicy.hpp"
 #include "linglong/api/types/v1/ContainerProcessStateInfo.hpp"
 #include "linglong/api/types/v1/CommonResult.hpp"
 #include "linglong/api/types/v1/CommonOptions.hpp"
@@ -89,6 +92,8 @@
 #include "linglong/api/types/v1/ApplicationConfigurationPermissions.hpp"
 #include "linglong/api/types/v1/XdgDirectoryPermission.hpp"
 #include "linglong/api/types/v1/ApplicationConfigurationPermissionsInnerBind.hpp"
+#include "linglong/api/types/v1/ApplicationDBusPermissions.hpp"
+#include "linglong/api/types/v1/ApplicationDBusPolicy.hpp"
 #include "linglong/api/types/v1/ApplicationConfigurationPermissionsBind.hpp"
 
 namespace linglong {
@@ -97,6 +102,12 @@ namespace types {
 namespace v1 {
 void from_json(const json & j, ApplicationConfigurationPermissionsBind & x);
 void to_json(json & j, const ApplicationConfigurationPermissionsBind & x);
+
+void from_json(const json & j, ApplicationDBusPolicy & x);
+void to_json(json & j, const ApplicationDBusPolicy & x);
+
+void from_json(const json & j, ApplicationDBusPermissions & x);
+void to_json(json & j, const ApplicationDBusPermissions & x);
 
 void from_json(const json & j, ApplicationConfigurationPermissionsInnerBind & x);
 void to_json(json & j, const ApplicationConfigurationPermissionsInnerBind & x);
@@ -172,6 +183,15 @@ void to_json(json & j, const CommonResult & x);
 
 void from_json(const json & j, ContainerProcessStateInfo & x);
 void to_json(json & j, const ContainerProcessStateInfo & x);
+
+void from_json(const json & j, DBusProxyDenyPolicy & x);
+void to_json(json & j, const DBusProxyDenyPolicy & x);
+
+void from_json(const json & j, DBusProxyPolicy & x);
+void to_json(json & j, const DBusProxyPolicy & x);
+
+void from_json(const json & j, DBusProxyConfig & x);
+void to_json(json & j, const DBusProxyConfig & x);
 
 void from_json(const json & j, DialogHandShakePayload & x);
 void to_json(json & j, const DialogHandShakePayload & x);
@@ -333,6 +353,48 @@ j["destination"] = x.destination;
 j["source"] = x.source;
 }
 
+inline void from_json(const json & j, ApplicationDBusPolicy& x) {
+x.broadcast = get_stack_optional<std::vector<std::string>>(j, "broadcast");
+x.call = get_stack_optional<std::vector<std::string>>(j, "call");
+x.own = get_stack_optional<std::vector<std::string>>(j, "own");
+x.see = get_stack_optional<std::vector<std::string>>(j, "see");
+x.talk = get_stack_optional<std::vector<std::string>>(j, "talk");
+}
+
+inline void to_json(json & j, const ApplicationDBusPolicy & x) {
+j = json::object();
+if (x.broadcast) {
+j["broadcast"] = x.broadcast;
+}
+if (x.call) {
+j["call"] = x.call;
+}
+if (x.own) {
+j["own"] = x.own;
+}
+if (x.see) {
+j["see"] = x.see;
+}
+if (x.talk) {
+j["talk"] = x.talk;
+}
+}
+
+inline void from_json(const json & j, ApplicationDBusPermissions& x) {
+x.session = get_stack_optional<ApplicationDBusPolicy>(j, "session");
+x.system = get_stack_optional<ApplicationDBusPolicy>(j, "system");
+}
+
+inline void to_json(json & j, const ApplicationDBusPermissions & x) {
+j = json::object();
+if (x.session) {
+j["session"] = x.session;
+}
+if (x.system) {
+j["system"] = x.system;
+}
+}
+
 inline void from_json(const json & j, ApplicationConfigurationPermissionsInnerBind& x) {
 x.destination = j.at("destination").get<std::string>();
 x.source = j.at("source").get<std::string>();
@@ -357,6 +419,7 @@ j["dirType"] = x.dirType;
 
 inline void from_json(const json & j, ApplicationConfigurationPermissions& x) {
 x.binds = get_stack_optional<std::vector<ApplicationConfigurationPermissionsBind>>(j, "binds");
+x.dbus = get_stack_optional<ApplicationDBusPermissions>(j, "dbus");
 x.innerBinds = get_stack_optional<std::vector<ApplicationConfigurationPermissionsInnerBind>>(j, "innerBinds");
 x.xdgDirectories = get_stack_optional<std::vector<XdgDirectoryPermission>>(j, "xdgDirectories");
 }
@@ -365,6 +428,9 @@ inline void to_json(json & j, const ApplicationConfigurationPermissions & x) {
 j = json::object();
 if (x.binds) {
 j["binds"] = x.binds;
+}
+if (x.dbus) {
+j["dbus"] = x.dbus;
 }
 if (x.innerBinds) {
 j["innerBinds"] = x.innerBinds;
@@ -389,13 +455,19 @@ j["version"] = x.version;
 
 inline void from_json(const json & j, ApplicationPermissionsRequest& x) {
 x.appID = j.at("appID").get<std::string>();
-x.xdgDirectories = j.at("xdgDirectories").get<std::vector<XdgDirectoryPermission>>();
+x.dbus = get_stack_optional<ApplicationDBusPermissions>(j, "dbus");
+x.xdgDirectories = get_stack_optional<std::vector<XdgDirectoryPermission>>(j, "xdgDirectories");
 }
 
 inline void to_json(json & j, const ApplicationPermissionsRequest & x) {
 j = json::object();
 j["appID"] = x.appID;
+if (x.dbus) {
+j["dbus"] = x.dbus;
+}
+if (x.xdgDirectories) {
 j["xdgDirectories"] = x.xdgDirectories;
+}
 }
 
 inline void from_json(const json & j, BuilderConfig& x) {
@@ -749,6 +821,103 @@ j["extensions"] = x.extensions;
 }
 if (x.runtime) {
 j["runtime"] = x.runtime;
+}
+}
+
+inline void from_json(const json & j, DBusProxyDenyPolicy& x) {
+x.broadcast = get_stack_optional<std::vector<std::string>>(j, "broadcast");
+x.call = get_stack_optional<std::vector<std::string>>(j, "call");
+x.own = get_stack_optional<std::vector<std::string>>(j, "own");
+x.see = get_stack_optional<std::vector<std::string>>(j, "see");
+x.talk = get_stack_optional<std::vector<std::string>>(j, "talk");
+}
+
+inline void to_json(json & j, const DBusProxyDenyPolicy & x) {
+j = json::object();
+if (x.broadcast) {
+j["broadcast"] = x.broadcast;
+}
+if (x.call) {
+j["call"] = x.call;
+}
+if (x.own) {
+j["own"] = x.own;
+}
+if (x.see) {
+j["see"] = x.see;
+}
+if (x.talk) {
+j["talk"] = x.talk;
+}
+}
+
+inline void from_json(const json & j, DBusProxyPolicy& x) {
+x.address = get_stack_optional<std::string>(j, "address");
+x.broadcast = get_stack_optional<std::vector<std::string>>(j, "broadcast");
+x.call = get_stack_optional<std::vector<std::string>>(j, "call");
+x.deny = get_stack_optional<DBusProxyDenyPolicy>(j, "deny");
+x.enabled = get_stack_optional<bool>(j, "enabled");
+x.extraArgs = get_stack_optional<std::vector<std::string>>(j, "extra_args");
+x.filter = get_stack_optional<bool>(j, "filter");
+x.own = get_stack_optional<std::vector<std::string>>(j, "own");
+x.see = get_stack_optional<std::vector<std::string>>(j, "see");
+x.strict = get_stack_optional<bool>(j, "strict");
+x.talk = get_stack_optional<std::vector<std::string>>(j, "talk");
+x.verbose = get_stack_optional<bool>(j, "verbose");
+}
+
+inline void to_json(json & j, const DBusProxyPolicy & x) {
+j = json::object();
+if (x.address) {
+j["address"] = x.address;
+}
+if (x.broadcast) {
+j["broadcast"] = x.broadcast;
+}
+if (x.call) {
+j["call"] = x.call;
+}
+if (x.deny) {
+j["deny"] = x.deny;
+}
+if (x.enabled) {
+j["enabled"] = x.enabled;
+}
+if (x.extraArgs) {
+j["extra_args"] = x.extraArgs;
+}
+if (x.filter) {
+j["filter"] = x.filter;
+}
+if (x.own) {
+j["own"] = x.own;
+}
+if (x.see) {
+j["see"] = x.see;
+}
+if (x.strict) {
+j["strict"] = x.strict;
+}
+if (x.talk) {
+j["talk"] = x.talk;
+}
+if (x.verbose) {
+j["verbose"] = x.verbose;
+}
+}
+
+inline void from_json(const json & j, DBusProxyConfig& x) {
+x.session = get_stack_optional<DBusProxyPolicy>(j, "session");
+x.system = get_stack_optional<DBusProxyPolicy>(j, "system");
+}
+
+inline void to_json(json & j, const DBusProxyConfig & x) {
+j = json::object();
+if (x.session) {
+j["session"] = x.session;
+}
+if (x.system) {
+j["system"] = x.system;
 }
 }
 
@@ -1198,12 +1367,16 @@ j["type"] = x.type;
 
 inline void from_json(const json & j, PackageManager1RequestInteractionAdditionalMessage& x) {
 x.localRef = j.at("LocalRef").get<std::string>();
+x.permissions = get_stack_optional<ApplicationPermissionsRequest>(j, "permissions");
 x.remoteRef = j.at("RemoteRef").get<std::string>();
 }
 
 inline void to_json(json & j, const PackageManager1RequestInteractionAdditionalMessage & x) {
 j = json::object();
 j["LocalRef"] = x.localRef;
+if (x.permissions) {
+j["permissions"] = x.permissions;
+}
 j["RemoteRef"] = x.remoteRef;
 }
 
@@ -1373,6 +1546,7 @@ inline void from_json(const json & j, RunContextConfig& x) {
 x.app = get_stack_optional<std::string>(j, "app");
 x.base = get_stack_optional<std::string>(j, "base");
 x.cdiDevices = get_stack_optional<std::vector<CdiDeviceEntry>>(j, "cdiDevices");
+x.dbus = get_stack_optional<DBusProxyConfig>(j, "dbus");
 x.extensions = get_stack_optional<std::map<std::string, std::vector<std::string>>>(j, "extensions");
 x.hostDynamic = get_stack_optional<std::vector<Mount>>(j, "hostDynamic");
 x.instance = get_stack_optional<std::string>(j, "instance");
@@ -1394,6 +1568,9 @@ j["base"] = x.base;
 }
 if (x.cdiDevices) {
 j["cdiDevices"] = x.cdiDevices;
+}
+if (x.dbus) {
+j["dbus"] = x.dbus;
 }
 if (x.extensions) {
 j["extensions"] = x.extensions;
@@ -1423,6 +1600,7 @@ j["version"] = x.version;
 }
 
 inline void from_json(const json & j, RuntimeConfigure& x) {
+x.dbus = get_stack_optional<DBusProxyConfig>(j, "dbus");
 x.deviceMode = get_stack_optional<std::vector<DeviceOption>>(j, "device_mode");
 x.devices = get_stack_optional<std::vector<Device>>(j, "devices");
 x.disableXdp = get_stack_optional<bool>(j, "disable_xdp");
@@ -1436,6 +1614,9 @@ x.mounts = get_stack_optional<std::vector<Mount>>(j, "mounts");
 
 inline void to_json(json & j, const RuntimeConfigure & x) {
 j = json::object();
+if (x.dbus) {
+j["dbus"] = x.dbus;
+}
 if (x.deviceMode) {
 j["device_mode"] = x.deviceMode;
 }
@@ -1539,6 +1720,8 @@ j["old_version"] = x.oldVersion;
 inline void from_json(const json & j, LinglongAPIV1& x) {
 x.applicationConfiguration = get_stack_optional<ApplicationConfiguration>(j, "ApplicationConfiguration");
 x.applicationConfigurationPermissions = get_stack_optional<ApplicationConfigurationPermissions>(j, "ApplicationConfigurationPermissions");
+x.applicationDBusPermissions = get_stack_optional<ApplicationDBusPermissions>(j, "ApplicationDBusPermissions");
+x.applicationDBusPolicy = get_stack_optional<ApplicationDBusPolicy>(j, "ApplicationDBusPolicy");
 x.applicationPermissionsRequest = get_stack_optional<ApplicationPermissionsRequest>(j, "ApplicationPermissionsRequest");
 x.builderConfig = get_stack_optional<BuilderConfig>(j, "BuilderConfig");
 x.builderProject = get_stack_optional<BuilderProject>(j, "BuilderProject");
@@ -1554,6 +1737,9 @@ x.cliContainer = get_stack_optional<CliContainer>(j, "CLIContainer");
 x.commonOptions = get_stack_optional<CommonOptions>(j, "CommonOptions");
 x.commonResult = get_stack_optional<CommonResult>(j, "CommonResult");
 x.containerProcessStateInfo = get_stack_optional<ContainerProcessStateInfo>(j, "ContainerProcessStateInfo");
+x.dBusProxyConfig = get_stack_optional<DBusProxyConfig>(j, "DBusProxyConfig");
+x.dBusProxyDenyPolicy = get_stack_optional<DBusProxyDenyPolicy>(j, "DBusProxyDenyPolicy");
+x.dBusProxyPolicy = get_stack_optional<DBusProxyPolicy>(j, "DBusProxyPolicy");
 x.deviceNode = get_stack_optional<DeviceNode>(j, "DeviceNode");
 x.deviceOption = get_stack_optional<DeviceOption>(j, "DeviceOption");
 x.dialogHandShakePayload = get_stack_optional<DialogHandShakePayload>(j, "DialogHandShakePayload");
@@ -1605,6 +1791,12 @@ j["ApplicationConfiguration"] = x.applicationConfiguration;
 if (x.applicationConfigurationPermissions) {
 j["ApplicationConfigurationPermissions"] = x.applicationConfigurationPermissions;
 }
+if (x.applicationDBusPermissions) {
+j["ApplicationDBusPermissions"] = x.applicationDBusPermissions;
+}
+if (x.applicationDBusPolicy) {
+j["ApplicationDBusPolicy"] = x.applicationDBusPolicy;
+}
 if (x.applicationPermissionsRequest) {
 j["ApplicationPermissionsRequest"] = x.applicationPermissionsRequest;
 }
@@ -1649,6 +1841,15 @@ j["CommonResult"] = x.commonResult;
 }
 if (x.containerProcessStateInfo) {
 j["ContainerProcessStateInfo"] = x.containerProcessStateInfo;
+}
+if (x.dBusProxyConfig) {
+j["DBusProxyConfig"] = x.dBusProxyConfig;
+}
+if (x.dBusProxyDenyPolicy) {
+j["DBusProxyDenyPolicy"] = x.dBusProxyDenyPolicy;
+}
+if (x.dBusProxyPolicy) {
+j["DBusProxyPolicy"] = x.dBusProxyPolicy;
 }
 if (x.deviceNode) {
 j["DeviceNode"] = x.deviceNode;
@@ -1783,7 +1984,7 @@ else { throw std::runtime_error("Input JSON does not conform to schema!"); }
 inline void to_json(json & j, const DeviceOption & x) {
 switch (x) {
 case DeviceOption::Passthru: j = "passthru"; break;
-default: throw std::runtime_error("Unexpected value in enumeration \"DeviceOption\": " + std::to_string(static_cast<int>(x)));
+default: throw std::runtime_error("Unexpected value in enumeration \"[object Object]\": " + std::to_string(static_cast<int>(x)));
 }
 }
 
@@ -1803,7 +2004,7 @@ case InteractionMessageType::Install: j = "Install"; break;
 case InteractionMessageType::Uninstall: j = "Uninstall"; break;
 case InteractionMessageType::Unknown: j = "Unknown"; break;
 case InteractionMessageType::Upgrade: j = "Upgrade"; break;
-default: throw std::runtime_error("Unexpected value in enumeration \"InteractionMessageType\": " + std::to_string(static_cast<int>(x)));
+default: throw std::runtime_error("Unexpected value in enumeration \"[object Object]\": " + std::to_string(static_cast<int>(x)));
 }
 }
 
@@ -1827,7 +2028,7 @@ case State::Processing: j = "Processing"; break;
 case State::Queued: j = "Queued"; break;
 case State::Succeed: j = "Succeed"; break;
 case State::Unknown: j = "Unknown"; break;
-default: throw std::runtime_error("Unexpected value in enumeration \"State\": " + std::to_string(static_cast<int>(x)));
+default: throw std::runtime_error("Unexpected value in enumeration \"[object Object]\": " + std::to_string(static_cast<int>(x)));
 }
 }
 
@@ -1839,7 +2040,7 @@ else { throw std::runtime_error("Input JSON does not conform to schema!"); }
 inline void to_json(json & j, const Version & x) {
 switch (x) {
 case Version::The1: j = "1"; break;
-default: throw std::runtime_error("Unexpected value in enumeration \"Version\": " + std::to_string(static_cast<int>(x)));
+default: throw std::runtime_error("Unexpected value in enumeration \"[object Object]\": " + std::to_string(static_cast<int>(x)));
 }
 }
 }

@@ -1907,3 +1907,170 @@ TEST_F(ContainerCfgBuilderTest, ApplyCDIPatchWithEmptyEditsKeepsConfigurationUsa
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_EQ(builder.getConfig().ociVersion, "1.0.1");
 }
+
+TEST_F(ContainerCfgBuilderTest, FindDBusUnixSocketPathHandlesAddresses)
+{
+    auto busSocket = baseDir.path() / "bus.sock";
+    std::ofstream{ busSocket } << "";
+
+    auto fromSingle = findDBusUnixSocketPath("unix:path=" + busSocket.string());
+    ASSERT_TRUE(fromSingle);
+    EXPECT_EQ(*fromSingle, busSocket);
+
+    auto fromWithGuid =
+      findDBusUnixSocketPath("unix:path=" + busSocket.string() + ",guid=deadbeef");
+    ASSERT_TRUE(fromWithGuid);
+    EXPECT_EQ(*fromWithGuid, busSocket);
+
+    auto fromMultiple =
+      findDBusUnixSocketPath("unix:path=/no/such/socket;unix:path=" + busSocket.string());
+    ASSERT_TRUE(fromMultiple);
+    EXPECT_EQ(*fromMultiple, busSocket);
+
+    EXPECT_FALSE(findDBusUnixSocketPath("tcp:host=127.0.0.1,port=9999"));
+    EXPECT_FALSE(findDBusUnixSocketPath("unix:path=/no/such/socket"));
+    EXPECT_FALSE(findDBusUnixSocketPath(""));
+}
+
+TEST_F(ContainerCfgBuilderTest, EnableDBusIPCProxyMountsSingleSocketAndSetsEnv)
+{
+    auto proxySocket = baseDir.path() / "proxy-session";
+    std::ofstream{ proxySocket } << "";
+
+    auto runtime = std::filesystem::path{ "/run/user" } / std::to_string(::geteuid());
+
+    DBusIPCMountOption option;
+    option.session.mode = DBusBusMountMode::Proxy;
+    option.session.proxySocket = proxySocket;
+    option.system.mode = DBusBusMountMode::None;
+
+    ContainerCfgBuilder builder;
+    builder.setAppId("org.deepin.demo")
+      .setBasePath(baseDir.path())
+      .setBundlePath(bundleDir.path())
+      .bindRun()
+      .bindXDGRuntime()
+      .bindIPC()
+      .enableDBusIPC(option);
+
+    auto result = builder.build();
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    const auto &config = builder.getConfig();
+    ASSERT_TRUE(config.mounts.has_value());
+
+    int sessionBusMounts = 0;
+    int systemBusMounts = 0;
+    for (const auto &m : *config.mounts) {
+        if (m.destination == (runtime / "bus").string()) {
+            ++sessionBusMounts;
+            EXPECT_EQ(m.source.value_or(""), proxySocket.string());
+        }
+        if (m.destination == "/run/dbus/system_bus_socket") {
+            ++systemBusMounts;
+        }
+    }
+    EXPECT_EQ(sessionBusMounts, 1);
+    EXPECT_EQ(systemBusMounts, 0);
+
+    ASSERT_TRUE(config.process.has_value());
+    ASSERT_TRUE(config.process->env.has_value());
+    const auto &env = *config.process->env;
+    EXPECT_THAT(
+      env,
+      ::testing::Contains("DBUS_SESSION_BUS_ADDRESS=unix:path=" + (runtime / "bus").string()));
+    for (const auto &entry : env) {
+        EXPECT_FALSE(entry.rfind("DBUS_SYSTEM_BUS_ADDRESS=", 0) == 0);
+    }
+}
+
+TEST_F(ContainerCfgBuilderTest, EnableDBusIPCDirectMountsSocketAndRewritesEnv)
+{
+    auto sessionSocket = baseDir.path() / "direct-session.sock";
+    auto systemSocket = baseDir.path() / "direct-system.sock";
+    std::ofstream{ sessionSocket } << "";
+    std::ofstream{ systemSocket } << "";
+
+    auto runtime = std::filesystem::path{ "/run/user" } / std::to_string(::geteuid());
+
+    DBusIPCMountOption option;
+    option.session.mode = DBusBusMountMode::Direct;
+    option.session.address = "unix:path=" + sessionSocket.string() + ",guid=deadbeef";
+    option.system.mode = DBusBusMountMode::Direct;
+    option.system.address = "unix:path=" + systemSocket.string();
+
+    ContainerCfgBuilder builder;
+    builder.setAppId("org.deepin.demo")
+      .setBasePath(baseDir.path())
+      .setBundlePath(bundleDir.path())
+      .bindRun()
+      .bindXDGRuntime()
+      .bindIPC()
+      .enableDBusIPC(option);
+
+    auto result = builder.build();
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    const auto &config = builder.getConfig();
+    ASSERT_TRUE(config.mounts.has_value());
+
+    bool hasSessionMount = false;
+    bool hasSystemMount = false;
+    for (const auto &m : *config.mounts) {
+        if (m.destination == (runtime / "bus").string()) {
+            hasSessionMount = true;
+            EXPECT_EQ(m.source.value_or(""), sessionSocket.string());
+        }
+        if (m.destination == "/run/dbus/system_bus_socket") {
+            hasSystemMount = true;
+            EXPECT_EQ(m.source.value_or(""), systemSocket.string());
+        }
+    }
+    EXPECT_TRUE(hasSessionMount);
+    EXPECT_TRUE(hasSystemMount);
+
+    ASSERT_TRUE(config.process.has_value());
+    ASSERT_TRUE(config.process->env.has_value());
+    const auto &env = *config.process->env;
+    EXPECT_THAT(env,
+                ::testing::Contains("DBUS_SESSION_BUS_ADDRESS=unix:path="
+                                    + (runtime / "bus").string() + ",guid=deadbeef"));
+    EXPECT_THAT(
+      env,
+      ::testing::Contains("DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"));
+}
+
+TEST_F(ContainerCfgBuilderTest, EnableDBusIPCNoneHidesBothBuses)
+{
+    DBusIPCMountOption option;
+    option.session.mode = DBusBusMountMode::None;
+    option.system.mode = DBusBusMountMode::None;
+
+    ContainerCfgBuilder builder;
+    builder.setAppId("org.deepin.demo")
+      .setBasePath(baseDir.path())
+      .setBundlePath(bundleDir.path())
+      .bindRun()
+      .bindXDGRuntime()
+      .bindIPC()
+      .enableDBusIPC(option);
+
+    auto result = builder.build();
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    const auto &config = builder.getConfig();
+    ASSERT_TRUE(config.mounts.has_value());
+    for (const auto &m : *config.mounts) {
+        EXPECT_NE(m.destination, "/run/dbus/system_bus_socket");
+        const bool endsWithBus = m.destination.size() >= 4
+          && m.destination.compare(m.destination.size() - 4, 4, "/bus") == 0;
+        EXPECT_FALSE(endsWithBus);
+    }
+
+    ASSERT_TRUE(config.process.has_value());
+    ASSERT_TRUE(config.process->env.has_value());
+    for (const auto &entry : *config.process->env) {
+        EXPECT_FALSE(entry.rfind("DBUS_SESSION_BUS_ADDRESS=", 0) == 0);
+        EXPECT_FALSE(entry.rfind("DBUS_SYSTEM_BUS_ADDRESS=", 0) == 0);
+    }
+}

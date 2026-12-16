@@ -67,6 +67,28 @@ Advanced users can use the [`ll-cli` runtime configuration](../../../extra/runti
 **--instance** _NAME_
 : Specify a container instance name to identify or reuse an instance
 
+The D-Bus proxy is disabled by default (`dbus.session.enabled` and `dbus.system.enabled` in persistent configuration both default to `false`), in which case the host's real buses are mounted directly.
+
+**--enable-dbus-proxy** _system,session_
+: Enable `xdg-dbus-proxy` for the specified buses for this run. Buses are comma-separated and may be `session` and/or `system`. Overrides persistent configuration and `--disable-dbus-proxy`.
+
+**--disable-dbus-proxy** _system,session_
+: Disable `xdg-dbus-proxy` for the specified buses for this run and directly mount the host's real buses. Buses are comma-separated and may be `session` and/or `system`. A bus cannot appear in both the enable and disable lists.
+
+**--session-bus-policy** _ACTION:VALUE,..._
+: Set the session bus proxy policy for this run using comma-separated entries. Supported actions:
+  - `see:NAME`, `talk:NAME`, `own:NAME`: grant see, talk, or own access to a name
+  - `call:NAME=RULE`, `broadcast:NAME=RULE`: grant call or broadcast rules
+  - `deny:NAME`: deny see/talk/own access to the name
+  - `deny:see:NAME`, `deny:talk:NAME`, `deny:own:NAME`, `deny:call:NAME=RULE`, `deny:broadcast:NAME=RULE`: deny a specific category
+  Effective only when the session bus proxy is enabled; otherwise entries are ignored with a warning.
+
+**--system-bus-policy** _ACTION:VALUE,..._
+: Set the system bus proxy policy for this run using the same syntax as `--session-bus-policy`. Effective only when the system bus proxy is enabled; otherwise entries are ignored with a warning.
+
+**--dbus-verbose**
+: Enable xdg-dbus-proxy message logging (`--log`) for both session and system buses; logs are written to `$XDG_RUNTIME_DIR/linglong/dbus/<first 16 bytes of containerID>/<session|system>.log` and the path is logged after startup. Overrides `verbose` in runtime configuration (effective only when the corresponding bus proxy is enabled).
+
 **--debug**
 : Start the application with gdbserver
 
@@ -102,6 +124,22 @@ ll-cli run org.deepin.demo bash
 ll-cli run org.deepin.demo -- bash
 ll-cli run org.deepin.demo -- bash -x /path/to/bash/script
 ```
+
+Enable the session bus proxy for this run only and grant access to the specified name:
+
+```bash
+ll-cli run --enable-dbus-proxy=session \
+  --session-bus-policy=see:org.freedesktop.Notifications org.deepin.demo
+```
+
+Enable the system bus proxy for this run only and grant access to the specified name:
+
+```bash
+ll-cli run --enable-dbus-proxy=system \
+  --system-bus-policy=talk:org.freedesktop.NetworkManager org.deepin.demo
+```
+
+Note: the final merged D-Bus policy is written into `RunContextConfig` and participates in container ID calculation. `--enable-dbus-proxy`/`--disable-dbus-proxy`, policy options, and `--dbus-verbose` produce a container ID based on the final policy, creating a new container; the same final policy reuses an existing container, and `--instance` remains the original instance identifier. When the corresponding bus proxy is disabled, policy options are ignored with a warning and do not change container identity. D-Bus options do not modify persistent runtime configuration. The new container appears as an extra row for the same application in `ll-cli ps`; use its `containerID` (or the first 12 characters) with `enter` / `kill`.
 
 ## SEE ALSO
 

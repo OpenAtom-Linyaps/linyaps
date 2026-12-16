@@ -74,6 +74,8 @@ public:
 
     [[nodiscard]] const api::types::v1::RunContextConfig &getConfig() const { return contextCfg; }
 
+    void setDBusPolicy(api::types::v1::DBusProxyConfig dbus);
+
     utils::error::Result<void> fillContextCfg(generator::ContainerCfgBuilder &builder,
                                               const std::filesystem::path &bundlePath);
     utils::error::Result<void> setupCDIDevices(generator::ContainerCfgBuilder &builder,

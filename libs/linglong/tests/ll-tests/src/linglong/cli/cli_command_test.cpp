@@ -592,6 +592,81 @@ protected:
 
 std::atomic<int> CliCommandTest::instanceCounter{ 0 };
 
+TEST(CliDBusOptionsTest, HasPolicyOptionsDetectsEveryField)
+{
+    cli::DBusRunOptions options;
+    EXPECT_FALSE(options.hasPolicyOptions());
+
+    options.verbose = true;
+    EXPECT_TRUE(options.hasPolicyOptions());
+    options.verbose.reset();
+
+    options.verbose = false;
+    EXPECT_TRUE(options.hasPolicyOptions());
+    options.verbose.reset();
+
+    options.enableProxy = "session,system";
+    EXPECT_TRUE(options.hasPolicyOptions());
+    options.enableProxy.reset();
+
+    options.disableProxy = "system";
+    EXPECT_TRUE(options.hasPolicyOptions());
+    options.disableProxy.reset();
+
+    options.sessionPolicy = "own:org.example.Own";
+    EXPECT_TRUE(options.hasPolicyOptions());
+    options.sessionPolicy.reset();
+
+    options.systemPolicy = "talk:org.example.System";
+    EXPECT_TRUE(options.hasPolicyOptions());
+    options.systemPolicy.reset();
+    EXPECT_FALSE(options.hasPolicyOptions());
+}
+
+TEST(CliDBusOptionsTest, ParseProxyBusList)
+{
+    auto both = cli::parseDBusProxyBusList("session,system");
+    ASSERT_TRUE(both) << both.error().message();
+    EXPECT_TRUE(both->session);
+    EXPECT_TRUE(both->system);
+
+    auto system = cli::parseDBusProxyBusList("system");
+    ASSERT_TRUE(system) << system.error().message();
+    EXPECT_FALSE(system->session);
+    EXPECT_TRUE(system->system);
+
+    EXPECT_FALSE(cli::parseDBusProxyBusList(""));
+    EXPECT_FALSE(cli::parseDBusProxyBusList("session,"));
+    EXPECT_FALSE(cli::parseDBusProxyBusList("user"));
+}
+
+TEST(CliDBusOptionsTest, ParseBusPolicyString)
+{
+    auto policy = cli::parseDBusBusPolicy(
+      "deny:org.example.Denied,deny:talk:org.example.NoTalk,own:org.example.Own,"
+      "see:org.example.Seen,talk:org.example.Talk,call:org.example=org.example.App.Ping,"
+      "broadcast:org.example=org.example.App.Signal");
+    ASSERT_TRUE(policy) << policy.error().message();
+    EXPECT_EQ(policy->see, (std::vector<std::string>{ "org.example.Seen" }));
+    EXPECT_EQ(policy->talk, (std::vector<std::string>{ "org.example.Talk" }));
+    EXPECT_EQ(policy->own, (std::vector<std::string>{ "org.example.Own" }));
+    EXPECT_EQ(policy->call, (std::vector<std::string>{ "org.example=org.example.App.Ping" }));
+    EXPECT_EQ(policy->broadcast,
+              (std::vector<std::string>{ "org.example=org.example.App.Signal" }));
+    EXPECT_THAT(policy->denySee, ::testing::Contains("org.example.Denied"));
+    EXPECT_THAT(policy->denyTalk,
+                ::testing::AllOf(::testing::Contains("org.example.Denied"),
+                                 ::testing::Contains("org.example.NoTalk")));
+    EXPECT_THAT(policy->denyOwn, ::testing::Contains("org.example.Denied"));
+
+    EXPECT_FALSE(cli::parseDBusBusPolicy(""));
+    EXPECT_FALSE(cli::parseDBusBusPolicy("own"));
+    EXPECT_FALSE(cli::parseDBusBusPolicy("own:"));
+    EXPECT_FALSE(cli::parseDBusBusPolicy("unknown:org.example.Name"));
+    EXPECT_FALSE(cli::parseDBusBusPolicy("own:bad name"));
+    EXPECT_FALSE(cli::parseDBusBusPolicy("call:badrule"));
+}
+
 TEST_F(CliCommandTest, InstallRunsTaskAndPrintsSuccess)
 {
     publishTask(commonResult("installed"));
@@ -1105,6 +1180,74 @@ TEST_F(CliCommandTest, InteractionRepliesToTaskWithNotifierDecision)
     EXPECT_CALL(*notifier, request(testing::_)).WillOnce([](const v1::InteractionRequest &request) {
         EXPECT_THAT(request.body.value_or(""), testing::HasSubstr("1.0.0"));
         EXPECT_THAT(request.body.value_or(""), testing::HasSubstr("2.0.0"));
+        return v1::InteractionReply{ .action = "yes" };
+    });
+    EXPECT_CALL(*printer, printMessage("installed"));
+
+    EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = "org.example.App" }), 0);
+    EXPECT_TRUE(taskOwner->interactionReplied);
+    EXPECT_EQ(taskOwner->lastInteractionReply.value("action").toString(), QStringLiteral("yes"));
+}
+
+TEST_F(CliCommandTest, InteractionKeepsUpgradePromptWhenMessageHasPermissions)
+{
+    publishTask(commonResult("installed"), true);
+    taskOwner->interactionMessageId = static_cast<int>(v1::InteractionMessageType::Upgrade);
+
+    v1::ApplicationDBusPermissions permissions;
+    permissions.session = v1::ApplicationDBusPolicy{};
+    permissions.session->talk = { "org.example.Talk" };
+
+    taskOwner->interactionMessage =
+      common::serialize::toQVariantMap(v1::PackageManager1RequestInteractionAdditionalMessage{
+        .localRef = "stable:org.example.App/1.0.0/x86_64",
+        .permissions =
+          v1::ApplicationPermissionsRequest{
+            .appID = "org.example.App",
+            .dbus = permissions,
+          },
+        .remoteRef = "stable:org.example.App/2.0.0/x86_64",
+      });
+
+    EXPECT_CALL(*notifier, request(testing::_)).WillOnce([](const v1::InteractionRequest &request) {
+        EXPECT_EQ(request.summary, "Package Manager needs to confirm request.");
+        EXPECT_THAT(request.body.value_or(""), testing::HasSubstr("1.0.0"));
+        EXPECT_THAT(request.body.value_or(""), testing::HasSubstr("2.0.0"));
+        return v1::InteractionReply{ .action = "yes" };
+    });
+    EXPECT_CALL(*printer, printMessage("installed"));
+
+    EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = "org.example.App" }), 0);
+    EXPECT_TRUE(taskOwner->interactionReplied);
+    EXPECT_EQ(taskOwner->lastInteractionReply.value("action").toString(), QStringLiteral("yes"));
+}
+
+TEST_F(CliCommandTest, InteractionRendersDBusPermissions)
+{
+    publishTask(commonResult("installed"), true);
+    taskOwner->interactionMessageId = static_cast<int>(v1::InteractionMessageType::Install);
+
+    v1::ApplicationDBusPermissions permissions;
+    permissions.session = v1::ApplicationDBusPolicy{};
+    permissions.session->talk = { "org.example.Talk" };
+    permissions.system = v1::ApplicationDBusPolicy{};
+    permissions.system->see = { "org.example.SystemSeen" };
+
+    taskOwner->interactionMessage =
+      common::serialize::toQVariantMap(v1::PackageManager1RequestInteractionAdditionalMessage{
+        .localRef = "",
+        .permissions =
+          v1::ApplicationPermissionsRequest{
+            .appID = "org.example.App",
+            .dbus = permissions,
+          },
+        .remoteRef = "stable:org.example.App/1.0.0/x86_64",
+      });
+
+    EXPECT_CALL(*notifier, request(testing::_)).WillOnce([](const v1::InteractionRequest &request) {
+        EXPECT_EQ(request.summary, "Application requests D-Bus permissions");
+        EXPECT_THAT(request.body.value_or(""), testing::HasSubstr("org.example.Talk"));
+        EXPECT_THAT(request.body.value_or(""), testing::HasSubstr("org.example.SystemSeen"));
         return v1::InteractionReply{ .action = "yes" };
     });
     EXPECT_CALL(*printer, printMessage("installed"));
@@ -1753,6 +1896,146 @@ TEST_F(CliCommandTest, RunPreparesImportedApplicationAndReportsCacheFailure)
     EXPECT_EQ(pkgManService->lastMethod, QStringLiteral("InitRunContext"));
 }
 
+TEST_F(CliCommandTest, RunDBusOptionsAffectContainerIdentityOnlyWhenProxyEnabled)
+{
+    test::ScopedRepoLockFile repoLockFile;
+    if (!repoLockFile.ok()) {
+        GTEST_SKIP() << repoLockFile.error();
+    }
+
+    linglong::utils::EnvironmentVariableGuard runtimeDirGuard("XDG_RUNTIME_DIR",
+                                                              tempDir->path().string());
+    linglong::utils::EnvironmentVariableGuard homeGuard("HOME", tempDir->path().string());
+    linglong::utils::EnvironmentVariableGuard configHomeGuard(
+      "XDG_CONFIG_HOME",
+      (tempDir->path() / "config").string());
+
+    const auto repoRoot = tempDir->path() / "run-instance-repo";
+    std::filesystem::create_directories(repoRoot);
+    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto realRepo = std::move(*created);
+
+    auto importInfo = [&](const v1::PackageInfoV2 &info) -> bool {
+        const auto layerDir = tempDir->path() / ("run-instance-" + info.id);
+        std::filesystem::create_directories(layerDir / "files");
+        std::ofstream(layerDir / "files" / "payload") << "content";
+        std::ofstream(layerDir / "info.json") << nlohmann::json(info).dump();
+        package::LayerDir dir{ layerDir };
+        return dir.valid() && realRepo->importLayerDir(dir).has_value();
+    };
+
+    auto baseInfo = makePackage("org.deepin.base", "23.0.0", "base", "binary");
+    baseInfo.channel = "stable";
+    auto runtimeInfo = makePackage("org.deepin.runtime", "23.0.0", "runtime", "binary");
+    runtimeInfo.channel = "stable";
+    runtimeInfo.base = "org.deepin.base/23.0.0";
+    auto appInfo = makePackage("org.example.instance", "1.0.0", "app", "binary");
+    appInfo.channel = "stable";
+    appInfo.base = "org.deepin.base/23.0.0";
+    appInfo.runtime = "org.deepin.runtime/23.0.0";
+    appInfo.command = std::vector<std::string>{ "echo", "hi" };
+
+    ASSERT_TRUE(importInfo(baseInfo));
+    ASSERT_TRUE(importInfo(runtimeInfo));
+    ASSERT_TRUE(importInfo(appInfo));
+
+    auto merged = realRepo->mergeModules();
+    ASSERT_TRUE(merged.has_value()) << merged.error().message();
+    cli->setRepo(realRepo.get());
+
+    const auto appConfigDir =
+      tempDir->path() / "config" / "linglong" / "apps" / "org.example.instance";
+    std::filesystem::create_directories(appConfigDir);
+    {
+        std::ofstream file(appConfigDir / "config.json");
+        file << R"({
+            "instances": {
+                "dev": {
+                    "env": { "INSTANCE_MODE": "dev" },
+                    "mounts": [
+                        {
+                            "source": "/tmp/instance-source",
+                            "destination": "/instance-data",
+                            "type": "bind"
+                        }
+                    ],
+                    "dbus": {
+                        "session": {
+                            "enabled": true,
+                            "talk": [ "org.example.InstanceTalk" ]
+                        }
+                    }
+                }
+            }
+        })";
+    }
+
+    useError(static_cast<int>(utils::error::ErrorCode::AppInstallFailed), "cache unavailable");
+    EXPECT_CALL(*printer, printErr(testing::_)).Times(testing::AtLeast(1));
+
+    cli::RunOptions options;
+    options.appid = "org.example.instance";
+    options.instance = "dev";
+    options.dbus.sessionPolicy = "talk:org.example.CliTalk";
+    options.disableXdp = true;
+
+    EXPECT_EQ(cli->run(options), -1);
+    EXPECT_EQ(pkgManService->lastMethod, QStringLiteral("InitRunContext"));
+
+    const auto configValue = pkgManService->lastParams.value("config").toString().toStdString();
+    const auto configJson = nlohmann::json::parse(configValue);
+    ASSERT_TRUE(configJson.contains("instance"));
+    EXPECT_EQ(configJson.at("instance").get<std::string>(), "dev");
+    ASSERT_TRUE(configJson.contains("dbus"));
+    EXPECT_TRUE(configJson.at("dbus").at("session").at("enabled").get<bool>());
+    ASSERT_TRUE(configJson.contains("mounts"));
+    EXPECT_THAT(configJson.at("mounts").dump(), ::testing::HasSubstr("/instance-data"));
+    const auto enabledContainerID = pkgManService->lastParams.value("containerID").toString();
+
+    {
+        std::ofstream file(appConfigDir / "config.json");
+        file << R"({
+            "dbus": {
+                "session": {
+                    "enabled": false
+                }
+            }
+        })";
+    }
+
+    const auto beforeWarning = pkgManService->lastMethod;
+    testing::internal::CaptureStderr();
+    EXPECT_EQ(cli->run(options), -1);
+    const auto warning = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(pkgManService->lastMethod, QStringLiteral("InitRunContext"));
+    EXPECT_THAT(
+      warning,
+      ::testing::HasSubstr("D-Bus proxy is disabled; ignoring specified D-Bus options"));
+    EXPECT_EQ(beforeWarning, QStringLiteral("InitRunContext"));
+
+    const auto disabledConfigValue =
+      pkgManService->lastParams.value("config").toString().toStdString();
+    const auto disabledConfigJson = nlohmann::json::parse(disabledConfigValue);
+    ASSERT_TRUE(disabledConfigJson.contains("instance"));
+    EXPECT_EQ(disabledConfigJson.at("instance").get<std::string>(), "dev");
+    ASSERT_TRUE(disabledConfigJson.contains("dbus"));
+    EXPECT_FALSE(disabledConfigJson.at("dbus").at("session").at("enabled").get<bool>());
+    const auto disabledContainerID = pkgManService->lastParams.value("containerID").toString();
+    EXPECT_NE(disabledContainerID, enabledContainerID);
+
+    options.dbus.enableProxy = "session";
+    options.dbus.sessionPolicy = "see:org.example.Seen";
+    EXPECT_EQ(cli->run(options), -1);
+    const auto enabledByCliConfigValue =
+      pkgManService->lastParams.value("config").toString().toStdString();
+    const auto enabledByCliConfig = nlohmann::json::parse(enabledByCliConfigValue);
+    EXPECT_TRUE(enabledByCliConfig.at("dbus").at("session").at("enabled").get<bool>());
+    EXPECT_THAT(enabledByCliConfig.at("dbus").at("session").at("see").dump(),
+                ::testing::HasSubstr("org.example.Seen"));
+    EXPECT_NE(pkgManService->lastParams.value("containerID").toString(), disabledContainerID);
+}
+
 TEST_F(CliCommandTest, InstallWithoutExplicitModuleBuildsLanguageModules)
 {
     publishTask(commonResult("installed"));
@@ -1873,17 +2156,22 @@ public:
         }
     }
 
-    bool writeState(const std::string &name, const v1::ContainerProcessStateInfo &info)
+    bool writeRawState(const std::string &name, const nlohmann::json &content)
     {
         auto path = dir / name;
         std::ofstream out(path);
-        out << nlohmann::json(info).dump();
+        out << content.dump();
         out.close();
         if (!out) {
             return false;
         }
         created.push_back(path);
         return true;
+    }
+
+    bool writeState(const std::string &name, const v1::ContainerProcessStateInfo &info)
+    {
+        return writeRawState(name, nlohmann::json(info));
     }
 
     bool good() const { return ok; }
@@ -2011,6 +2299,38 @@ TEST_F(CliCommandTest, PsSkipsStaleAndMalformedContainerState)
 
     std::error_code ec;
     std::filesystem::remove(stateDir.path() / "424242", ec);
+}
+
+TEST_F(CliCommandTest, PsIgnoresLegacyInstanceStateField)
+{
+    if (!linglong::test::isIsolatedRuntime()) {
+        GTEST_SKIP() << linglong::test::isolatedRuntimeRequirement();
+    }
+
+    RuntimeStateDir stateDir;
+    ASSERT_TRUE(stateDir.good()) << stateDir.errorMessage();
+
+    const std::string containerId = "abcdef0123456789";
+    nlohmann::json legacyState{ { "app", "main:org.example.legacy/1.0.0/x86_64" },
+                                { "base", "main:org.example.base/1.0.0/x86_64" },
+                                { "containerID", containerId },
+                                { "instance", "dbus-legacy" } };
+    ASSERT_TRUE(stateDir.writeRawState(std::to_string(::getpid()), legacyState));
+
+    auto crun = makeFakeCrun(tempDir->path(), makeContainerListJson({ { containerId, 4322 } }));
+    auto containerCli = makeContainerCli(crun);
+
+    std::vector<v1::CliContainer> captured;
+    EXPECT_CALL(*containerCli.printer, printContainers(::testing::_))
+      .WillOnce(::testing::Invoke([&captured](const std::vector<v1::CliContainer> &containers) {
+          captured = containers;
+      }));
+
+    ASSERT_EQ(containerCli.cli->ps(cli::PsOptions{ .noTruncate = true }), 0);
+    ASSERT_EQ(captured.size(), 1U);
+    EXPECT_EQ(captured.front().id, containerId);
+    EXPECT_EQ(captured.front().pid, 4322);
+    EXPECT_EQ(nlohmann::json(captured.front()).count("instance"), 0U);
 }
 
 TEST_F(CliCommandTest, KillTerminatesContainerMatchedByPackageId)

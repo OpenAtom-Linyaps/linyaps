@@ -16,6 +16,7 @@ class FuzzyReference;
 
 namespace linglong::service {
 
+class PackageTask;
 class Task;
 
 class PackageUpdateAction : public Action
@@ -48,7 +49,7 @@ private:
                         PackageManager &pm,
                         repo::OSTreeRepo &repo);
 
-    utils::error::Result<void> updateApp(Task &task,
+    utils::error::Result<void> updateApp(PackageTask &task,
                                          const api::types::v1::PackageInfoV2 &app,
                                          bool depsOnly);
     utils::error::Result<void> postUpdateApp(Task &task,

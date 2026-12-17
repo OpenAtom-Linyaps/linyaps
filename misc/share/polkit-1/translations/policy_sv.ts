@@ -44,7 +44,7 @@
 		<message>
 			<location filename="org.deepin.linglong.PackageManager1.prune!message" line="0"/>
 			<source>Authentication is required to prune package cache</source>
-			<translation>Autentisering krävs för att rensa paketcache</translation>
+			<translation>Autentisering krävs för att rensa paketcachen</translation>
 		</message>
 		<message>
 			<location filename="org.deepin.linglong.PackageManager1.prune!description" line="0"/>

@@ -141,10 +141,12 @@ pfl_add_executable(
 include(GoogleTest)
 get_real_target_name(tests linglong::linglong::ll-tests)
 add_dependencies(${tests} linglong::ll-cdi-drv)
+# Keep the path relative to the test binary so the compile command does not
+# embed a worktree-specific absolute path, which would break ccache sharing.
 set_property(
   SOURCE src/apps/ll-cdi-drv/refresh_test.cpp
   APPEND PROPERTY COMPILE_DEFINITIONS
-                  "LL_CDI_DRV_BINARY=\"$<TARGET_FILE:linglong::ll-cdi-drv>\"")
+                  "LL_CDI_DRV_BINARY=\"$<PATH:RELATIVE_PATH,$<TARGET_FILE:linglong::ll-cdi-drv>,$<TARGET_FILE_DIR:${tests}>>\"")
 gtest_discover_tests(${tests} WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
 # FIXME: we should'n include header directly

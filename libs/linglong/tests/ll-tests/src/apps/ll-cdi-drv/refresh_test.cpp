@@ -45,10 +45,19 @@ struct CliResult
     std::string error;
 };
 
+const std::string &cdiDrvBinary()
+{
+    static const auto binary = [] {
+        const auto executable = fs::read_symlink("/proc/self/exe");
+        return (executable.parent_path() / LL_CDI_DRV_BINARY).lexically_normal().string();
+    }();
+    return binary;
+}
+
 CliResult runCli(const std::vector<std::string> &arguments,
                  const std::map<std::string, std::string> &environment = {})
 {
-    linglong::test::TestProcess child(LL_CDI_DRV_BINARY, arguments, environment);
+    linglong::test::TestProcess child(cdiDrvBinary(), arguments, environment);
     const auto status = child.wait();
     if (status < 0) {
         ADD_FAILURE() << "ll-cdi-drv timed out or exited abnormally";
@@ -307,7 +316,7 @@ TEST_F(CdiDrvRefreshTest, ConsumesNewRequestsWhileFullRefreshIsGenerating)
     ASSERT_TRUE(succeeded(run("refresh", { "--request-all" })));
     ASSERT_TRUE(succeeded(run("refresh", { "--request", "command" })));
 
-    linglong::test::TestProcess worker(LL_CDI_DRV_BINARY, pendingArguments());
+    linglong::test::TestProcess worker(cdiDrvBinary(), pendingArguments());
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!fs::exists(ready) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -317,7 +326,7 @@ TEST_F(CdiDrvRefreshTest, ConsumesNewRequestsWhileFullRefreshIsGenerating)
     EXPECT_FALSE(entryExists(singleRequests));
 
     linglong::test::TestProcess writer(
-      LL_CDI_DRV_BINARY,
+      cdiDrvBinary(),
       { "refresh", "--runtime-dir", runtimeDir.string(), "--request", "command" });
     EXPECT_EQ(writer.wait(std::chrono::seconds(5)), 0) << writer.stderrOutput();
     ASSERT_TRUE(succeeded(writeFile(release, "release")));
@@ -334,7 +343,7 @@ TEST_F(CdiDrvRefreshTest, ConsumesRequestsWhileIdleAndResetsIdleTimeout)
 {
     ASSERT_TRUE(writeBuiltin());
     ASSERT_TRUE(succeeded(run("refresh", { "--request-all" })));
-    linglong::test::TestProcess worker(LL_CDI_DRV_BINARY, pendingArguments(2));
+    linglong::test::TestProcess worker(cdiDrvBinary(), pendingArguments(2));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!fs::exists(specDir / "builtin.json") && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -342,7 +351,7 @@ TEST_F(CdiDrvRefreshTest, ConsumesRequestsWhileIdleAndResetsIdleTimeout)
     ASSERT_TRUE(fs::exists(specDir / "builtin.json")) << worker.stderrOutput();
 
     // An idle consumer must release refresh.lock so a manual refresh can complete.
-    linglong::test::TestProcess manual(LL_CDI_DRV_BINARY,
+    linglong::test::TestProcess manual(cdiDrvBinary(),
                                        { "refresh",
                                          "builtin",
                                          "--runtime-dir",
@@ -410,6 +419,7 @@ TEST_F(CdiDrvRefreshTest, SkipsInvalidQueuedNamesAndProcessesValidRequests)
 TEST_F(CdiDrvRefreshTest, DrainsInvalidOnlyRequestBatchWithoutPublishing)
 {
     ASSERT_TRUE(fs::create_directories(singleRequests));
+    ASSERT_NO_THROW(fs::permissions(runtimeDir, fs::perms::owner_all));
     ASSERT_TRUE(succeeded(writeFile(singleRequests / "legacy$gpu", "")));
     ASSERT_TRUE(succeeded(writeFile(singleRequests / "gpu name", "")));
 

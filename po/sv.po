@@ -681,8 +681,8 @@ msgid ""
 "If you found any problems during use,\n"
 "You can report bugs to the linyaps team under this project: https://github.com/OpenAtom-Linyaps/linyaps/issues"
 msgstr ""
-"Om du stöter på problem när du använder programmet kan du rapportera fel i "
-"projektet på https://github.com/OpenAtom-Linyaps/linyaps/issues"
+"Om du stöter på problem när du använder programmet,\n"
+"kan du rapportera fel till Linyaps-teamet i projektets felhanterare: https://github.com/OpenAtom-Linyaps/linyaps/issues"
 
 #. version flag
 #: ../apps/ll-cli/src/main.cpp:595 ../apps/ll-builder/src/main.cpp:504
@@ -924,7 +924,7 @@ msgstr "Hoppa över hämtning av beroenden"
 
 #: ../apps/ll-builder/src/main.cpp:544
 msgid "Skip run container"
-msgstr "Hoppa över att köra containern"
+msgstr "Hoppa över att starta containern"
 
 #: ../apps/ll-builder/src/main.cpp:547
 msgid "Skip commit build output"
@@ -953,12 +953,13 @@ msgstr "Användning: ll-builder run [ALTERNATIV] [KOMMANDO...]"
 
 #: ../apps/ll-builder/src/main.cpp:567
 msgid "Run specified module. eg: --modules binary,develop"
-msgstr "Kör angiven modul, till exempel --modules binary,develop"
+msgstr "Kör en angiven modul. Exempel: --modules binary,develop"
 
 #: ../apps/ll-builder/src/main.cpp:579
 msgid "Enter the container to execute command instead of running application"
 msgstr ""
-"Gå in i containern för att köra kommando i stället för att köra programmet"
+"Gå in i containern för att köra kommandon i stället för att starta "
+"programmet"
 
 #: ../apps/ll-builder/src/main.cpp:582
 msgid "Run in debug mode (enable develop module)"
@@ -970,7 +971,7 @@ msgstr "Ange tilläggsmoduler som programmet använder"
 
 #: ../apps/ll-builder/src/main.cpp:592
 msgid "List built linyaps app"
-msgstr "Lista byggda linyaps-program"
+msgstr "Lista byggda Linyaps-program"
 
 #: ../apps/ll-builder/src/main.cpp:593
 msgid "Usage: ll-builder list [OPTIONS]"
@@ -978,7 +979,7 @@ msgstr "Användning: ll-builder list [ALTERNATIV]"
 
 #: ../apps/ll-builder/src/main.cpp:594
 msgid "Remove built linyaps app"
-msgstr "Ta bort byggda linyaps-program"
+msgstr "Ta bort byggda Linyaps-program"
 
 #: ../apps/ll-builder/src/main.cpp:595
 msgid "Usage: ll-builder remove [OPTIONS] [APP...]"
@@ -991,7 +992,7 @@ msgstr "Rensa inte objektfiler innan program tas bort"
 #. build export
 #: ../apps/ll-builder/src/main.cpp:602
 msgid "Export to linyaps layer or UAB"
-msgstr "Exportera till linyaps-layer eller UAB"
+msgstr "Exportera till ett Linyaps-lager eller UAB"
 
 #: ../apps/ll-builder/src/main.cpp:603
 msgid "Usage: ll-builder export [OPTIONS]"
@@ -999,11 +1000,11 @@ msgstr "Användning: ll-builder export [ALTERNATIV]"
 
 #: ../apps/ll-builder/src/main.cpp:615
 msgid "Uab icon (optional)"
-msgstr "UAB-ikon (valfritt)"
+msgstr "UAB-ikon (valfri)"
 
 #: ../apps/ll-builder/src/main.cpp:620
 msgid "Export to linyaps layer file (deprecated)"
-msgstr "Exportera till linyaps-layerfil (föråldrat)"
+msgstr "Exportera till en Linyaps-lagerfil (föråldrat)"
 
 #: ../apps/ll-builder/src/main.cpp:623
 msgid "Export an executable UABX file"
@@ -1031,7 +1032,7 @@ msgstr "Moduler att exportera"
 
 #: ../apps/ll-builder/src/main.cpp:654
 msgid "Push linyaps app to remote repo"
-msgstr "Skicka linyaps-program till fjärrförråd"
+msgstr "Skicka upp Linyaps-program till fjärrförråd"
 
 #: ../apps/ll-builder/src/main.cpp:655
 msgid "Usage: ll-builder push [OPTIONS]"
@@ -1047,11 +1048,11 @@ msgstr "Namn på fjärrförråd"
 
 #: ../apps/ll-builder/src/main.cpp:665
 msgid "Push single module"
-msgstr "Skicka en enskild modul"
+msgstr "Skicka upp en enskild modul"
 
 #: ../apps/ll-builder/src/main.cpp:669
 msgid "Import linyaps layer to build repo"
-msgstr "Importera linyaps-layer till byggförråd"
+msgstr "Importera Linyaps-lager till byggförrådet"
 
 #: ../apps/ll-builder/src/main.cpp:670
 msgid "Usage: ll-builder import [OPTIONS] LAYER"
@@ -1059,11 +1060,11 @@ msgstr "Användning: ll-builder import [ALTERNATIV] LAYER"
 
 #: ../apps/ll-builder/src/main.cpp:671 ../apps/ll-builder/src/main.cpp:688
 msgid "Layer file path"
-msgstr "Sökväg till layerfil"
+msgstr "Sökväg till lagerfil"
 
 #: ../apps/ll-builder/src/main.cpp:678
 msgid "Import linyaps layer dir to build repo"
-msgstr "Importera linyaps-layerkatalog till byggförråd"
+msgstr "Importera Linyaps-lagerkatalog till byggförrådet"
 
 #: ../apps/ll-builder/src/main.cpp:680
 msgid "Usage: ll-builder import-dir PATH"
@@ -1071,16 +1072,16 @@ msgstr "Användning: ll-builder import-dir SÖKVÄG"
 
 #: ../apps/ll-builder/src/main.cpp:681
 msgid "Layer dir path"
-msgstr "Sökväg till layerkatalog"
+msgstr "Sökväg till lagerkatalog"
 
 #. add build extract
 #: ../apps/ll-builder/src/main.cpp:686
 msgid "Extract linyaps layer to dir"
-msgstr "Extrahera linyaps-layer till katalog"
+msgstr "Extrahera Linyaps-lager till katalog"
 
 #: ../apps/ll-builder/src/main.cpp:687
 msgid "Usage: ll-builder extract [OPTIONS] LAYER DIR"
-msgstr "Användning: ll-builder extract [ALTERNATIV] LAYER KATALOG"
+msgstr "Användning: ll-builder extract [ALTERNATIV] LAGER KATALOG"
 
 #: ../apps/ll-builder/src/main.cpp:691
 msgid "Destination directory"
@@ -1106,7 +1107,8 @@ msgstr "Tvinga installation även om en påminnelse visats nyligen"
 
 #: ../apps/ll-driver-detect/src/main.cpp:107
 msgid "Check for drivers only without installing or notifying"
-msgstr "Sök endast efter drivrutiner utan att installera eller visa avisering"
+msgstr ""
+"Sök endast efter drivrutiner utan att installera eller visa aviseringar"
 
 #: ../apps/ll-driver-detect/src/main.cpp:110
 msgid "Only install drivers without notifications"
@@ -1114,7 +1116,7 @@ msgstr "Installera endast drivrutiner utan aviseringar"
 
 #: ../apps/ll-driver-detect/src/main.cpp:216
 msgid "Graphics Driver Available"
-msgstr "Grafikdrivrutin tillgänglig"
+msgstr "Grafikdrivrutin finns tillgänglig"
 
 #: ../apps/ll-driver-detect/src/main.cpp:217
 msgid ""
@@ -1150,7 +1152,7 @@ msgstr "Användning: "
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:50
 msgid "Display or modify information of the repository currently using"
-msgstr "Visa eller ändra information om det förråd som används"
+msgstr "Visa eller ändra information om det aktiva förrådet"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:55
 msgid "Add a new repository"
@@ -1207,7 +1209,7 @@ msgstr "Förrådets prioritet"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:111
 msgid "Enable mirror for the repo"
-msgstr "Aktivera spegel för förrådet"
+msgstr "Aktivera spegling för förrådet"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:119
 msgid "Region code for mirror selection, e.g. CN, US"
@@ -1215,4 +1217,4 @@ msgstr "Regionkod för val av spegel, till exempel CN, US"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:124
 msgid "Disable mirror for the repo"
-msgstr "Inaktivera spegel för förrådet"
+msgstr "Inaktivera spegling för förrådet"

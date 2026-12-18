@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/api/types/v1/RunContextConfig.hpp"
 #include "linglong/api/types/v1/RuntimeConfigure.hpp"
 #include "linglong/oci-cfg-generators/container_cfg_builder.h"
@@ -17,6 +16,7 @@
 
 #include <QCryptographicHash>
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>

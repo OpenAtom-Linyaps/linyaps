@@ -8,6 +8,7 @@
 #include "../mocks/linglong_builder_mock.h"
 #include "common/test_process.h"
 #include "configure.h"
+#include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/builder/builder_directory.h"
 #include "linglong/builder/linglong_builder.h"
 #include "linglong/builder/source_cache.h"

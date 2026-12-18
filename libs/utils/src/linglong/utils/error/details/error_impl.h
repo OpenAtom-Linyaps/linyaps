@@ -6,8 +6,7 @@
 
 #pragma once
 
-#include <fmt/format.h>
-
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,51 +35,7 @@ public:
 
     [[nodiscard]] auto code() const -> int { return _code; };
 
-    [[nodiscard]] auto message() const -> std::string
-    {
-        if (backtrace) {
-            std::string msg;
-            for (const ErrorImpl *err = this; err != nullptr; err = err->cause.get()) {
-                if (!msg.empty()) {
-                    msg += "\n";
-                }
-
-                auto trace_msg = err->_trace_msg;
-                if (err->_msg) {
-                    trace_msg += ": " + *err->_msg;
-                }
-
-                msg += fmt::format("{}:{} {}", err->_file, err->_line, trace_msg);
-            }
-            return msg;
-        }
-
-        // Without LINYAPS_BACKTRACE keep the message short but not opaque: the outermost
-        // message names the operation that failed, the innermost one explains why.
-        const ErrorImpl *outer = nullptr;
-        const ErrorImpl *inner = nullptr;
-        for (const ErrorImpl *err = this; err != nullptr; err = err->cause.get()) {
-            if (!err->_msg) {
-                continue;
-            }
-
-            if (outer == nullptr) {
-                outer = err;
-            }
-            inner = err;
-        }
-
-        if (outer == nullptr) {
-            return {};
-        }
-
-        std::string msg = *outer->_msg;
-        if (inner != outer && *inner->_msg != *outer->_msg) {
-            msg += ": " + *inner->_msg;
-        }
-
-        return msg;
-    }
+    [[nodiscard]] auto message() const -> std::string;
 
 private:
     int _code;

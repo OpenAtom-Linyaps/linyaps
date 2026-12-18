@@ -17,7 +17,6 @@
 #include "linglong/runtime/layer.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/overlayfs.h"
-#include "ocppi/runtime/config/types/Generators.hpp"
 
 #include <filesystem>
 #include <functional>

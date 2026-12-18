@@ -7,6 +7,8 @@
 #include "linglong/common/strings.h"
 #include "linglong/common/xdg.h"
 
+#include <fmt/format.h>
+
 namespace linglong::common::display {
 
 tl::expected<std::filesystem::path, std::string>

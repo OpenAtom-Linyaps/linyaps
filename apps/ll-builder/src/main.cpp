@@ -6,6 +6,7 @@
 
 #include "command_options.h"
 #include "configure.h"
+#include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/builder/builder_directory.h"
 #include "linglong/builder/builder_script.h"
 #include "linglong/builder/config.h"

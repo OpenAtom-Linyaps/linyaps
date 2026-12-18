@@ -4,6 +4,8 @@
 
 #include "packageinfo_handler.h"
 
+#include "linglong/api/types/v1/Generators.hpp"
+
 namespace linglong::utils::serialize {
 
 api::types::v1::PackageInfoV2 toPackageInfoV2(const api::types::v1::PackageInfo &oldInfo)

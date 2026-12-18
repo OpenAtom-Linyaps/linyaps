@@ -6,6 +6,7 @@
 
 #include "runtime_config.h"
 
+#include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/common/dir.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/serialize/json.h"

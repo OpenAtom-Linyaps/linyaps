@@ -6,6 +6,7 @@
 
 #include "linglong/runtime/container_builder.h"
 
+#include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/cli/cli.h"
 #include "linglong/common/dir.h"
 #include "linglong/common/strings.h"

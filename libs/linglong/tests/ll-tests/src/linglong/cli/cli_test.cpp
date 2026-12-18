@@ -14,6 +14,7 @@
 #include "linglong/cli/dummy_notifier.h"
 #include "linglong/cli/printer.h"
 #include "linglong/package/layer_dir.h"
+#include "linglong/runtime/container_builder.h"
 #include "ocppi/cli/crun/Crun.hpp"
 
 #include <fmt/format.h>

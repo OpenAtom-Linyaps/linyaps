@@ -253,6 +253,25 @@ TEST(ValidateUabLayer, AcceptsCompleteMetadata)
     EXPECT_TRUE(result.has_value()) << result.error().message();
 }
 
+TEST(ValidateUabLayer, RejectsPathComponents)
+{
+    for (const auto &value : { std::string("."), std::string(".."), std::string("../x"),
+                               std::string("/absolute"), std::string("a/b"),
+                               std::string("name\0suffix", 11) }) {
+        auto layer = create_layer("org.example.app", "1.0.0", "main", "app");
+        layer.info.id = value;
+        auto result = UabInstallationAction::validateUabLayer(layer);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_THAT(result.error().message(), HasSubstr("invalid uab layer id"));
+
+        layer.info.id = "org.example.app";
+        layer.info.packageInfoV2Module = value;
+        auto moduleResult = UabInstallationAction::validateUabLayer(layer);
+        ASSERT_FALSE(moduleResult.has_value());
+        EXPECT_THAT(moduleResult.error().message(), HasSubstr("invalid uab layer module"));
+    }
+}
+
 TEST(ValidateUabLayer, RejectsEmptyArchitecture)
 {
     // The original crash path indexed arch[0] before checking whether the

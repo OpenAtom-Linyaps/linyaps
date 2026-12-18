@@ -103,6 +103,15 @@ UabInstallationAction::validateUabLayer(const api::types::v1::UabLayer &layer)
     if (info.id.empty()) {
         return LINGLONG_ERR("uab layer is missing id");
     }
+    // These values become individual path components below the bundle mount.
+    // Keep legacy package names valid while rejecting separators and dot entries.
+    const auto isComponent = [](const std::string &name) {
+        return name != "." && name != ".." && name.find('/') == std::string::npos
+          && name.find('\0') == std::string::npos;
+    };
+    if (!isComponent(info.id)) {
+        return LINGLONG_ERR("invalid uab layer id");
+    }
     if (info.channel.empty()) {
         return LINGLONG_ERR("uab layer is missing channel");
     }
@@ -120,6 +129,10 @@ UabInstallationAction::validateUabLayer(const api::types::v1::UabLayer &layer)
     }
     if (info.packageInfoV2Module.empty()) {
         return LINGLONG_ERR("uab layer is missing module");
+    }
+
+    if (!isComponent(info.packageInfoV2Module)) {
+        return LINGLONG_ERR("invalid uab layer module");
     }
 
     return LINGLONG_OK;

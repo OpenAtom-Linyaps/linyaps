@@ -977,11 +977,13 @@ utils::error::Result<void> OSTreeRepo::pushToRemote(const std::string &remoteRep
     auth.password = envPassword.data();
     auto signRes = client->signIn(&auth);
     if (!signRes) {
-        return LINGLONG_ERR("sign error");
+        return LINGLONG_ERR(
+          fmt::format("sign error(repository {}): cannot send request to remote server",
+                      remoteRepo));
     }
     if (signRes->code != 200) {
         const auto *msg = signRes->msg ? signRes->msg : "cannot send request to remote server";
-        return LINGLONG_ERR(fmt::format("sign error({}): {}", auth.username, msg));
+        return LINGLONG_ERR(fmt::format("sign error(repository {}): {}", remoteRepo, msg));
     }
     auto *token = signRes->data->token;
     // 创建上传任务

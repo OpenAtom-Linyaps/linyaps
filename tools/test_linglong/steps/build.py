@@ -24,6 +24,7 @@ from ..constants import (
     DEMO_APP_ID,
     DEMO_ARCH,
     DEMO_PROJECT_DIR,
+    DEMO_VERSION,
     DEMO_CUSTOM_YAML_APP_ID,
     DEMO_ARCH_YAML_APP_ID,
 )
@@ -648,7 +649,7 @@ class BuildSteps:
 
             # ── 2) 四个失败分支：服务端按需返回错误码 / failed 状态 ──
             for mode, needle in (
-                ("signin-500", "sign error"),
+                ("signin-500", "sign error(repository smokemock)"),
                 ("task-500", "create task error"),
                 ("upload-500", "upload file error"),
                 ("status-failed", "An error occurred on the remote server"),
@@ -663,6 +664,56 @@ class BuildSteps:
                 if needle not in out:
                     raise AssertionError(
                         f"{mode} 时没有给出预期提示 {needle!r}: {out[-400:]!r}")
+                if mode == "signin-500":
+                    if "invalid username or password" not in out:
+                        raise AssertionError(
+                            f"signin-500 时缺少服务端错误信息: {out[-400:]!r}")
+                    if push_env["LINGLONG_PASSWORD"] in out or issued in out:
+                        raise AssertionError(f"signin-500 输出泄漏了凭据: {out[-400:]!r}")
+
+            # ── 3) 默认回退：未指定仓库时打印规范仓库名 ──
+            layer_file = (Path.cwd() /
+                          f"{DEMO_APP_ID}_{DEMO_VERSION}_{DEMO_ARCH}_binary.layer")
+            if not layer_file.is_file():
+                r = self._ll_builder("export", "--layer",
+                                     timeout=300, check=False)
+                if r.returncode != 0:
+                    raise AssertionError(
+                        f"默认回退场景导出 demo layer 失败: rc={r.returncode} "
+                        f"{(r.stdout + r.stderr)[-400:]!r}")
+
+            default_env = dict(push_env)
+            with tempfile.TemporaryDirectory(prefix="ll-push-default-") as tmp:
+                default_env["XDG_CONFIG_HOME"] = str(Path(tmp) / "config")
+                default_env["XDG_CACHE_HOME"] = str(Path(tmp) / "cache")
+                for args in (
+                    ("repo", "add", "mockdefault", base, "--alias", "mockalias"),
+                    ("repo", "set-default", "mockalias"),
+                    ("import", str(layer_file)),
+                ):
+                    r = self._ll_builder(*args, env=default_env,
+                                         timeout=300, check=False)
+                    if r.returncode != 0:
+                        raise AssertionError(
+                            f"默认回退场景准备命令 {args} 失败: rc={r.returncode} "
+                            f"{(r.stdout + r.stderr)[-400:]!r}")
+
+                self._mock_repo_http(base, "/__mode", {"mode": "signin-500"})
+                r = self._ll_builder("push", "--module", "binary",
+                                     env=default_env, timeout=300, check=False)
+                out = r.stdout + r.stderr
+                if r.returncode == 0:
+                    raise AssertionError("默认回退到 mockdefault 的 push 竟然成功了")
+                if r.returncode < 0:
+                    raise AssertionError("默认回退到 mockdefault 的 push 崩溃了")
+                if "sign error(repository mockdefault)" not in out:
+                    raise AssertionError(
+                        f"默认回退场景没有打印规范仓库名 mockdefault: {out[-400:]!r}")
+                if "sign error(repository mockalias)" in out:
+                    raise AssertionError(
+                        f"默认回退场景误打印了仓库别名: {out[-400:]!r}")
+                if push_env["LINGLONG_PASSWORD"] in out or issued in out:
+                    raise AssertionError(f"默认回退场景输出泄漏了凭据: {out[-400:]!r}")
         finally:
             os.chdir(old_cwd)
             if proc is not None:

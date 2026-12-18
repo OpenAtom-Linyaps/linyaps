@@ -681,6 +681,44 @@ TEST_F(RepoTest, createPrefersRepoLocalConfigOverFallbackConfig)
     EXPECT_EQ(repo->get()->getConfig().repos.front().url, "https://example.com/repo-local");
 }
 
+TEST_F(RepoTest, getRepoByAliasUsesAliasOrName)
+{
+    TempDir tempDir;
+
+    auto repoRoot = tempDir.path() / "repo-root";
+    ASSERT_TRUE(fs::create_directories(repoRoot));
+
+    auto config = api::types::v1::RepoConfigV2{
+        .defaultRepo = "stable",
+        .repos = {
+            api::types::v1::Repo{ .alias = "hub",
+                                  .name = "myhub",
+                                  .priority = 100,
+                                  .url = "https://example.com/hub" },
+            api::types::v1::Repo{ .alias = std::nullopt,
+                                  .name = "stable",
+                                  .priority = 0,
+                                  .url = "https://example.com/stable" },
+        },
+        .version = 2,
+    };
+    auto repo = OSTreeRepo::create(repoRoot, config);
+    ASSERT_TRUE(repo.has_value()) << repo.error().message();
+
+    auto stable = repo->get()->getRepoByAlias("stable");
+    ASSERT_TRUE(stable.has_value()) << stable.error().message();
+    EXPECT_EQ(stable->name, "stable");
+    EXPECT_EQ(stable->url, "https://example.com/stable");
+
+    auto hub = repo->get()->getRepoByAlias("hub");
+    ASSERT_TRUE(hub.has_value()) << hub.error().message();
+    EXPECT_EQ(hub->name, "myhub");
+    EXPECT_EQ(hub->url, "https://example.com/hub");
+
+    EXPECT_FALSE(repo->get()->getRepoByAlias("myhub").has_value());
+    EXPECT_FALSE(repo->get()->getRepoByAlias("missing").has_value());
+}
+
 TEST_F(RepoTest, createFailsWhenRepoLocalConfigIsInvalid)
 {
     TempDir tempDir;

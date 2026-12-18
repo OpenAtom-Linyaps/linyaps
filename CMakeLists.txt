@@ -161,7 +161,15 @@ set(LINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT
 include(CheckPIESupported)
 check_pie_supported()
 
-if(CMAKE_CXX_LINK_PIE_SUPPORTED)
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" SYSTEM_PROC_LOWER)
+if(BUILD_LINGLONG_BUILDER_UTILS_IN_BOX AND SYSTEM_PROC_LOWER MATCHES "^sw_?64$")
+    # PIE inflates per-object GOTs and prevents SW64's static linker from merging
+    # them, which breaks BRSGP relocations in the static libc.
+    message(STATUS "disable PIE for static SW64 builder utilities")
+    set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
+    add_compile_options(-fno-pie)
+    add_link_options(-no-pie)
+elseif(CMAKE_CXX_LINK_PIE_SUPPORTED)
     message(STATUS "enable position independent code")
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
@@ -186,7 +194,6 @@ int main() { return 0; }"
   endif()
 endif()
 
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" SYSTEM_PROC_LOWER)
 if(SYSTEM_PROC_LOWER MATCHES "^mips")
   message(STATUS "MIPS architecture detected. Adding -mxgot to C/CXX flags.")
   add_compile_options(-mxgot)

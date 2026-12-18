@@ -153,9 +153,8 @@ bool isCompleteLayer(const std::filesystem::path &path,
     auto info = layer.info();
     // Entry export uses the cached kind, so the checkout must agree on whether this is an app.
     return info && info->kind == expected.kind && info->id == expected.id
-      && info->version == expected.version
-      && info->channel == expected.channel && info->arch == expected.arch
-      && info->packageInfoV2Module == expected.packageInfoV2Module;
+      && info->version == expected.version && info->channel == expected.channel
+      && info->arch == expected.arch && info->packageInfoV2Module == expected.packageInfoV2Module;
 }
 
 struct ostreeUserData

@@ -6,11 +6,8 @@
 
 #pragma once
 
-// NOTE: DO NOT REMOVE THIS HEADER, nlohmann::json need this header to lookup function 'from_json'
-#include "linglong/api/types/v1/Generators.hpp" // IWYU pragma: keep
 #include "linglong/utils/error/error.h"
 #include "nlohmann/json.hpp"
-#include "ocppi/runtime/config/types/Generators.hpp" // IWYU pragma: keep
 
 #include <fmt/format.h>
 

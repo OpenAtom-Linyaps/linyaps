@@ -13,6 +13,7 @@
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/cdi_config.h"
+#include "linglong/runtime/container_builder.h"
 #include "linglong/runtime/run_context.h"
 #include "linglong/utils/env.h"
 #include "linglong/utils/finally/finally.h"

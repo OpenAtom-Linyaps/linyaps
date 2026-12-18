@@ -7,6 +7,7 @@
 #include "linglong/builder/config.h"
 
 #include "linglong/api/types/v1/BuilderConfig.hpp"
+#include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/common/dir.h"
 #include "linglong/common/xdg.h"
 #include "linglong/utils/error/error.h"

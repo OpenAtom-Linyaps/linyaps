@@ -11,23 +11,28 @@
 #include "linglong/api/types/v1/CdiDeviceRequest.hpp"
 #include "linglong/api/types/v1/CommonOptions.hpp"
 #include "linglong/api/types/v1/Device.hpp"
+#include "linglong/api/types/v1/DeviceOption.hpp"
 #include "linglong/api/types/v1/PackageInfoDisplay.hpp"
+#include "linglong/api/types/v1/RuntimeConfigure.hpp"
 #include "linglong/cli/interactive_notifier.h"
 #include "linglong/cli/printer.h"
 #include "linglong/common/cli/repo.h"
 #include "linglong/common/serialize/json.h"
 #include "linglong/repo/ostree_repo.h"
-#include "linglong/runtime/container_builder.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/log/log.h"
+#include "ocppi/cli/CLI.hpp"
 
 #include <CLI/CLI.hpp>
 
 #include <QDBusError>
 
+#include <filesystem>
+
 namespace linglong::runtime {
+class ContainerBuilder;
 class RunContext;
-}
+} // namespace linglong::runtime
 
 namespace linglong::generator {
 class ContainerCfgBuilder;

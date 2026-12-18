@@ -18,6 +18,7 @@
 #include "linglong/package/layer_dir.h"
 #include "linglong/package/reference.h"
 #include "linglong/repo/ostree_repo.h"
+#include "linglong/runtime/container_builder.h"
 #include "linglong/runtime/run_context.h"
 #include "linglong/utils/env.h"
 #include "ocppi/cli/crun/Crun.hpp"

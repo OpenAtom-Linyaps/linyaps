@@ -7,6 +7,7 @@
 #include "repo_cache.h"
 
 #include "configure.h"
+#include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/common/formatter.h"
 #include "linglong/package/version.h"
 #include "linglong/utils/file.h"

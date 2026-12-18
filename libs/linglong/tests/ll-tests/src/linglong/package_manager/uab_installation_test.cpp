@@ -255,8 +255,11 @@ TEST(ValidateUabLayer, AcceptsCompleteMetadata)
 
 TEST(ValidateUabLayer, RejectsPathComponents)
 {
-    for (const auto &value : { std::string("."), std::string(".."), std::string("../x"),
-                               std::string("/absolute"), std::string("a/b"),
+    for (const auto &value : { std::string("."),
+                               std::string(".."),
+                               std::string("../x"),
+                               std::string("/absolute"),
+                               std::string("a/b"),
                                std::string("name\0suffix", 11) }) {
         auto layer = create_layer("org.example.app", "1.0.0", "main", "app");
         layer.info.id = value;

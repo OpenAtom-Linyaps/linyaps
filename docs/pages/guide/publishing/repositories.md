@@ -19,11 +19,13 @@ ll-cli repo show
 | --- | --- |
 | 名称（Name） | 远程仓库的名称，即执行 `repo add` 时提供的第一个参数。 |
 | URL | 仓库服务地址。修改 URL 不会改变仓库名称或别名。 |
-| 别名（Alias） | 仓库在当前系统中的本地标识。未设置别名时使用仓库名称。`remove`、`update`、`set-default`、`set-priority` 和 `--repo` 均通过别名指定仓库。 |
+| 别名（Alias） | 仓库在当前系统中的本地标识。本地选择仓库时使用 `alias.value_or(name)`：设置了别名时使用别名，未设置别名时使用仓库名称。`remove`、`update`、`set-default`、`set-priority`、`--repo` 以及未指定 `--repo-url` 的 `ll-builder push --repo-name` 均按此规则选择仓库。 |
 | 优先级（Priority） | 多仓库解析时的顺序。数值越大，优先级越高；可以使用负数。搜索和安装的具体选择规则见[多仓库使用逻辑](#多仓库使用逻辑)。 |
 | 默认仓库（Default） | 配置中标记的默认仓库（现已弃用，推荐使用仓库优先级）。切换默认仓库时，该仓库的优先级也会提升到当前最高优先级之上。 |
 
 别名在本机必须唯一。建议使用简短且含义明确的别名，例如 `stable`、`testing` 或 `company`，后续操作均使用同一个别名。
+
+本地仓库选择键为 `alias.value_or(name)`。仓库设置了别名后，只能通过别名在本地选择该仓库，原仓库名称不再用于本地选择；`ll-builder push --repo-name` 在未指定 `--repo-url` 时按该规则解析配置，并向远端推送解析出的仓库名称（Name），而不是别名。
 
 ## 管理仓库
 

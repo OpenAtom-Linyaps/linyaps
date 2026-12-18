@@ -2215,10 +2215,11 @@ linglong::utils::error::Result<void> Builder::push(const std::string &module,
         return LINGLONG_ERR("--repo-name is required when --repo-url is specified");
     }
 
-    // 只给了仓库名时，从仓库配置里解析出对应的 URL，而不是静默回落到默认仓库
+    // 只给了仓库名时，从仓库配置里解析出对应的仓库，而不是静默回落到默认仓库
     auto remoteUrl = repoUrl;
+    std::string remoteName = repoName;
     if (remoteUrl.empty()) {
-        auto remote = repo::getRepoByName(repo.getConfig(), repoName);
+        auto remote = repo.getRepoByAlias(repoName);
         if (!remote) {
             return LINGLONG_ERR(fmt::format(
               "repository {} is not found in repo config, specify --repo-url or add it with "
@@ -2226,9 +2227,10 @@ linglong::utils::error::Result<void> Builder::push(const std::string &module,
               repoName));
         }
         remoteUrl = remote->url;
+        remoteName = remote->name;
     }
 
-    return repo.pushToRemote(repoName, remoteUrl, *ref, module);
+    return repo.pushToRemote(remoteName, remoteUrl, *ref, module);
 }
 
 utils::error::Result<void> Builder::importLayer(repo::OSTreeRepo &ostree,

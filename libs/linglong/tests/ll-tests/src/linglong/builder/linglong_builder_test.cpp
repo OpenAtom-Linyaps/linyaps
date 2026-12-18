@@ -17,6 +17,7 @@
 #include "linglong/utils/file.h"
 
 #include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -846,6 +847,94 @@ std::string readTextFile(const std::filesystem::path &path)
     return { std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>() };
 }
 
+using ::testing::_;
+using ::testing::Invoke;
+using ::testing::Return;
+
+using NewTaskPtr = std::unique_ptr<new_upload_task_id_200_response_t,
+                                   decltype(&new_upload_task_id_200_response_free)>;
+using SignInPtr = std::unique_ptr<sign_in_200_response_t, decltype(&sign_in_200_response_free)>;
+
+class BuilderPushRepoMock : public linglong::repo::OSTreeRepo
+{
+public:
+    BuilderPushRepoMock(const std::filesystem::path &path,
+                        linglong::api::types::v1::RepoConfigV2 config)
+        : linglong::repo::OSTreeRepo(path, std::move(config))
+    {
+    }
+
+    MOCK_METHOD(linglong::utils::error::Result<linglong::package::LayerDir>,
+                getLayerDir,
+                (const linglong::package::Reference &ref, const std::string &module),
+                (override, const, noexcept));
+    MOCK_METHOD(std::unique_ptr<linglong::repo::ClientAPIWrapper>,
+                createClientV2,
+                (const std::string &url),
+                (override, const));
+};
+
+class BuilderPushClientMock : public linglong::repo::ClientAPIWrapper
+{
+public:
+    BuilderPushClientMock(apiClient_t *client)
+        : linglong::repo::ClientAPIWrapper(client)
+    {
+    }
+
+    MOCK_METHOD(SignInPtr, signIn, (request_auth_t * req), (override));
+    MOCK_METHOD(NewTaskPtr,
+                newUploadTaskID,
+                (char *token, schema_new_upload_task_req_t *req),
+                (override));
+};
+
+linglong::api::types::v1::RepoConfigV2 makeBuilderPushRepoConfig()
+{
+    return linglong::api::types::v1::RepoConfigV2{
+        .defaultRepo = "stable",
+        .repos = {
+            linglong::api::types::v1::Repo{ .alias = "corp",
+                                             .name = "company",
+                                             .priority = 100,
+                                             .url = "https://example.com/company" },
+            linglong::api::types::v1::Repo{ .alias = std::nullopt,
+                                             .name = "stable",
+                                             .priority = 0,
+                                             .url = "https://example.com/stable" },
+        },
+        .version = 2,
+    };
+}
+
+linglong::utils::error::Result<linglong::package::LayerDir>
+makeLayerResult(const std::filesystem::path &path)
+{
+    return linglong::package::LayerDir{ path };
+}
+
+void expectPushToUrl(BuilderPushRepoMock &mockRepo,
+                     const std::string &expectedUrl,
+                     std::string &receivedRepoName)
+{
+    auto *client = new BuilderPushClientMock(
+      apiClient_create_with_base_path("http://localhost", nullptr, nullptr));
+    EXPECT_CALL(*client, signIn(_))
+      .WillOnce(
+        Return(SignInPtr{ sign_in_200_response_create(200,
+                                                      response_sign_in_create(strdup("token")),
+                                                      nullptr,
+                                                      nullptr),
+                          &sign_in_200_response_free }));
+    EXPECT_CALL(*client, newUploadTaskID(_, _))
+      .WillOnce(Invoke([&receivedRepoName](char *, schema_new_upload_task_req_t *req) {
+          receivedRepoName = req->repo_name == nullptr ? "" : req->repo_name;
+          return NewTaskPtr{ nullptr, &new_upload_task_id_200_response_free };
+      }));
+    EXPECT_CALL(mockRepo, createClientV2(expectedUrl))
+      .WillOnce(Return(std::unique_ptr<linglong::repo::ClientAPIWrapper>(client)));
+}
+
 } // namespace
 
 TEST(LinglongBuilder, ExportUABRejectsMissingProjectWithoutRef)
@@ -972,6 +1061,127 @@ TEST(LinglongBuilder, PushRejectsUnknownRepoName)
     auto result = builder.push("binary", "", "missing-repo");
     ASSERT_FALSE(result);
     EXPECT_THAT(result.error().message(), ::testing::HasSubstr("is not found in repo config"));
+}
+
+TEST(LinglongBuilder, PushResolvesAliasAndPassesCanonicalRepoName)
+{
+    TempDir workingDir;
+    TempDir repoDir;
+    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    auto project = makeProjectForBuilderBehavior();
+    auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
+    ASSERT_TRUE(ociCLI);
+    linglong::runtime::ContainerBuilder containerBuilder(**ociCLI);
+    linglong::api::types::v1::BuilderConfig cfg{ .repo = "", .version = 1 };
+    linglong::builder::Builder builder(std::move(project),
+                                       workingDir.path(),
+                                       mockRepo,
+                                       containerBuilder,
+                                       cfg);
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).WillOnce(Invoke([&workingDir]() {
+        return makeLayerResult(workingDir.path());
+    }));
+    std::string receivedRepoName;
+    expectPushToUrl(mockRepo, "https://example.com/company", receivedRepoName);
+
+    auto result = builder.push("binary", "", "corp");
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("create task error"));
+    EXPECT_EQ(receivedRepoName, "company");
+}
+
+TEST(LinglongBuilder, PushResolvesUnaliasedRepoByName)
+{
+    TempDir workingDir;
+    TempDir repoDir;
+    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    auto project = makeProjectForBuilderBehavior();
+    auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
+    ASSERT_TRUE(ociCLI);
+    linglong::runtime::ContainerBuilder containerBuilder(**ociCLI);
+    linglong::api::types::v1::BuilderConfig cfg{ .repo = "", .version = 1 };
+    linglong::builder::Builder builder(std::move(project),
+                                       workingDir.path(),
+                                       mockRepo,
+                                       containerBuilder,
+                                       cfg);
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).WillOnce(Invoke([&workingDir]() {
+        return makeLayerResult(workingDir.path());
+    }));
+    std::string receivedRepoName;
+    expectPushToUrl(mockRepo, "https://example.com/stable", receivedRepoName);
+
+    auto result = builder.push("binary", "", "stable");
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("create task error"));
+    EXPECT_EQ(receivedRepoName, "stable");
+}
+
+TEST(LinglongBuilder, PushRejectsCanonicalNameWhenRepoHasAlias)
+{
+    TempDir workingDir;
+    TempDir repoDir;
+    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    auto project = makeProjectForBuilderBehavior();
+    auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
+    ASSERT_TRUE(ociCLI);
+    linglong::runtime::ContainerBuilder containerBuilder(**ociCLI);
+    linglong::api::types::v1::BuilderConfig cfg{ .repo = "", .version = 1 };
+    linglong::builder::Builder builder(std::move(project),
+                                       workingDir.path(),
+                                       mockRepo,
+                                       containerBuilder,
+                                       cfg);
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).Times(0);
+    EXPECT_CALL(mockRepo, createClientV2(_)).Times(0);
+
+    auto result = builder.push("binary", "", "company");
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("is not found in repo config"));
+}
+
+TEST(LinglongBuilder, PushWithExplicitRepoUrlSkipsConfigLookup)
+{
+    TempDir workingDir;
+    TempDir repoDir;
+    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    auto project = makeProjectForBuilderBehavior();
+    auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
+    ASSERT_TRUE(ociCLI);
+    linglong::runtime::ContainerBuilder containerBuilder(**ociCLI);
+    linglong::api::types::v1::BuilderConfig cfg{ .repo = "", .version = 1 };
+    linglong::builder::Builder builder(std::move(project),
+                                       workingDir.path(),
+                                       mockRepo,
+                                       containerBuilder,
+                                       cfg);
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).Times(2).WillRepeatedly(Invoke([&workingDir]() {
+        return makeLayerResult(workingDir.path());
+    }));
+
+    {
+        std::string receivedRepoName;
+        expectPushToUrl(mockRepo, "https://override.example.com/repo", receivedRepoName);
+
+        auto result = builder.push("binary", "https://override.example.com/repo", "corp");
+        ASSERT_FALSE(result);
+        EXPECT_THAT(result.error().message(), ::testing::HasSubstr("create task error"));
+        EXPECT_EQ(receivedRepoName, "corp");
+    }
+
+    {
+        std::string receivedRepoName;
+        expectPushToUrl(mockRepo, "https://override.example.com/repo", receivedRepoName);
+
+        auto result = builder.push("binary", "https://override.example.com/repo", "unconfigured");
+        ASSERT_FALSE(result);
+        EXPECT_THAT(result.error().message(), ::testing::HasSubstr("create task error"));
+        EXPECT_EQ(receivedRepoName, "unconfigured");
+    }
 }
 
 TEST(LinglongBuilder, ExtractLayerRejectsMissingFile)

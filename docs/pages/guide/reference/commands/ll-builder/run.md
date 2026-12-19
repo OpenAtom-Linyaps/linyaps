@@ -15,6 +15,8 @@ ll-builder-run - 运行构建好的应用程序
 
 `ll-builder run` 命令根据配置文件读取该程序相关的运行环境信息，构造一个容器环境，并在容器中执行该程序而无需安装。
 
+`ll-builder run` 只使用内置默认 D-Bus 策略、项目 `permissions.dbus` 和扩展 `permissions.dbus`，不会读取 `ll-cli run` 使用的系统级或用户级运行时配置（`RuntimeConfigure`，包括 `dbus`、`env`、`mounts` 等）；`ll-builder` 内部使用的辅助容器同样不读取这些运行时配置。由于 `xdg-dbus-proxy` 默认关闭且 `ll-builder run` 无法通过运行时配置启用代理，`ll-builder run` 默认直接挂载宿主机真实总线。`ll-builder run` 的 D-Bus 代理策略与 `ll-cli run` 不同，详见 [ll-cli 运行时配置](../../../extra/runtime_config.md)。
+
 ## OPTIONS
 
 **-h, --help**

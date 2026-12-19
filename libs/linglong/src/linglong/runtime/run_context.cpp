@@ -63,6 +63,12 @@ std::optional<std::string> timezoneFromPath(const std::filesystem::path &path,
 
 RunContext::~RunContext() = default;
 
+void RunContext::setDBusPolicy(api::types::v1::DBusProxyConfig dbus)
+{
+    contextCfg.dbus = std::move(dbus);
+    containerID = runtime::genContainerID(contextCfg);
+}
+
 auto ResolveOptions::applyRuntimeConfig(const api::types::v1::RuntimeConfigure &runtimeConfig)
   -> utils::error::Result<void>
 {
@@ -503,6 +509,7 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
     contextCfg.resolvConf = config.resolvConf;
     contextCfg.timezone = config.timezone;
     contextCfg.instance = config.instance;
+    contextCfg.dbus = config.dbus;
     contextCfg.hostDynamic = config.hostDynamic;
     contextCfg.mounts = config.mounts;
     contextCfg.version = runContextConfigVersion;

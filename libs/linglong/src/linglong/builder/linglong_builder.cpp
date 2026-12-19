@@ -24,6 +24,7 @@
 #include "linglong/repo/config.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/container.h"
+#include "linglong/runtime/dbus_policy.h"
 #include "linglong/utils/cmd.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/file.h"
@@ -1695,6 +1696,12 @@ utils::error::Result<void> Builder::commitToLocalRepo() noexcept
     LINGLONG_TRACE("commit to local repo");
 
     auto &project = *this->project;
+    if (project.permissions && project.permissions->dbus) {
+        auto validation = runtime::validateApplicationDBusPermissions(project.permissions->dbus);
+        if (!validation) {
+            return LINGLONG_ERR("invalid application D-Bus permissions", validation);
+        }
+    }
     auto appIDPrintWidth = -project.package.id.size() + -5;
 
     auto info = api::types::v1::PackageInfoV2{
@@ -2270,6 +2277,29 @@ utils::error::Result<void> Builder::importLayer(repo::OSTreeRepo &ostree,
     return LINGLONG_OK;
 }
 
+utils::error::Result<runtime::ResolvedDBusPolicy> Builder::resolveRunDBusPolicy(
+  runtime::RunContext &runContext,
+  const std::optional<api::types::v1::ApplicationDBusPermissions> &appPermissions)
+{
+    LINGLONG_TRACE("resolve run D-Bus policy");
+
+    std::vector<api::types::v1::ApplicationDBusPermissions> extensionPermissions;
+    for (const auto &extension : runContext.getExtensionLayers()) {
+        const auto &permissions = extension.getCachedItem().info.permissions;
+        if (permissions && permissions->dbus) {
+            extensionPermissions.push_back(*permissions->dbus);
+        }
+    }
+
+    // Builder containers intentionally do not load ll-cli's system/user RuntimeConfigure; they
+    // use only the built-in default policy plus project and extension permissions.dbus.
+    return runtime::resolveDBusPolicy(runContext.getTargetID(),
+                                      appPermissions,
+                                      extensionPermissions,
+                                      std::nullopt,
+                                      {});
+}
+
 utils::error::Result<void> Builder::run(std::vector<std::string> modules,
                                         std::vector<std::string> args,
                                         bool debug,
@@ -2378,6 +2408,18 @@ utils::error::Result<void> Builder::run(std::vector<std::string> modules,
         .extraMounts = applicationMounts,
     };
 
+    std::optional<api::types::v1::ApplicationDBusPermissions> appDBusPermissions;
+    if (project.permissions && project.permissions->dbus) {
+        appDBusPermissions = *project.permissions->dbus;
+    }
+    auto dbusPolicy = this->resolveRunDBusPolicy(runContext, appDBusPermissions);
+    if (!dbusPolicy) {
+        return LINGLONG_ERR(dbusPolicy);
+    }
+    auto policy = std::move(dbusPolicy).value();
+    runContext.setDBusPolicy(runtime::toDBusProxyConfig(policy));
+    runOptions.dbusPolicy = std::move(policy);
+
     auto container = this->containerBuilder.createRunContainer(runContext, runOptions);
     if (!container) {
         return LINGLONG_ERR(container);
@@ -2457,6 +2499,21 @@ utils::error::Result<void> Builder::runFromRepo(const package::Reference &ref,
             },
           },
     };
+
+    std::optional<api::types::v1::ApplicationDBusPermissions> appDBusPermissions;
+    if (const auto &appLayer = runContext.getAppLayer()) {
+        const auto &permissions = appLayer->getCachedItem().info.permissions;
+        if (permissions && permissions->dbus) {
+            appDBusPermissions = permissions->dbus;
+        }
+    }
+    auto dbusPolicy = this->resolveRunDBusPolicy(runContext, appDBusPermissions);
+    if (!dbusPolicy) {
+        return LINGLONG_ERR(dbusPolicy);
+    }
+    auto policy = std::move(dbusPolicy).value();
+    runContext.setDBusPolicy(runtime::toDBusProxyConfig(policy));
+    runOptions.dbusPolicy = std::move(policy);
 
     auto container = this->containerBuilder.createRunContainer(runContext, runOptions);
     if (!container) {

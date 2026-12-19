@@ -26,6 +26,7 @@ class OverlayFS;
 namespace linglong::runtime {
 
 class RunContext;
+class DBusProxy;
 
 class ContainerContext
 {
@@ -59,6 +60,7 @@ public:
     [[nodiscard]] auto getBundleDir() const -> const std::filesystem::path &;
     [[nodiscard]] auto getContainerCache() const -> const std::optional<std::filesystem::path> &;
     void addSecurityContext(std::unique_ptr<SecurityContext> securityContext);
+    void addDBusProxy(std::unique_ptr<DBusProxy> proxy);
     auto setupOverlayFS(RunContext &context, bool persistent) -> utils::error::Result<void>;
     auto genLdConf(const std::string &ldConf, bool overlayEnabled) -> utils::error::Result<void>;
 
@@ -68,6 +70,7 @@ private:
     std::optional<std::filesystem::path> appCache;
     std::vector<std::unique_ptr<SecurityContext>> securityContexts;
     std::unique_ptr<utils::OverlayFS> overlayFS;
+    std::vector<std::unique_ptr<DBusProxy>> dbusProxies;
 };
 
 class Container

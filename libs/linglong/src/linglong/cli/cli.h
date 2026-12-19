@@ -23,6 +23,9 @@
 
 #include <CLI/CLI.hpp>
 
+#include <string>
+#include <string_view>
+
 #include <QDBusError>
 
 namespace linglong::runtime {
@@ -50,6 +53,41 @@ struct GlobalOptions
     bool noProgress{ false };
 };
 
+struct DBusCliPolicy
+{
+    std::vector<std::string> see;
+    std::vector<std::string> talk;
+    std::vector<std::string> own;
+    std::vector<std::string> call;
+    std::vector<std::string> broadcast;
+    std::vector<std::string> denySee;
+    std::vector<std::string> denyTalk;
+    std::vector<std::string> denyOwn;
+    std::vector<std::string> denyCall;
+    std::vector<std::string> denyBroadcast;
+};
+
+struct DBusRunOptions
+{
+    std::optional<bool> verbose;
+    std::optional<std::string> enableProxy;
+    std::optional<std::string> disableProxy;
+    std::optional<std::string> sessionPolicy;
+    std::optional<std::string> systemPolicy;
+
+    [[nodiscard]] bool hasPolicyOptions() const noexcept;
+};
+
+struct DBusProxyBusSelection
+{
+    bool session{ false };
+    bool system{ false };
+};
+
+utils::error::Result<DBusProxyBusSelection>
+parseDBusProxyBusList(std::string_view value);
+utils::error::Result<DBusCliPolicy> parseDBusBusPolicy(std::string_view value);
+
 // 各subcommand的独立选项结构体
 struct RunOptions
 {
@@ -76,7 +114,9 @@ struct RunOptions
     std::string debugListen{ "127.0.0.1:2345" };
     std::optional<std::string> debugDebuginfod;
     std::optional<std::string> debugSymbolDir;
+    DBusRunOptions dbus;
 
+    [[nodiscard]] bool hasDBusPolicyOptions() const noexcept;
     void addCdiOptions(CLI::App &app);
 };
 
@@ -273,7 +313,8 @@ private:
     void detectDrivers();
     int runResolvedContext(runtime::RunContext &runContext,
                            const RunOptions &options,
-                           std::optional<api::types::v1::RuntimeConfigure> runtimeConfig);
+                           std::optional<api::types::v1::RuntimeConfigure> runtimeConfig,
+                           std::optional<runtime::ResolvedDBusPolicy> resolvedDBusPolicy = std::nullopt);
 
     template <typename T>
     utils::error::Result<T> waitDBusReply(QDBusPendingReply<QVariantMap> &reply)

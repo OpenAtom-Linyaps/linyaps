@@ -3,6 +3,8 @@ description: "Application run conf is the file how linglong runtime module load 
 ---
 # Application run conf
 
+> 本文档已过时，当前应用的权限声明（包括 `permissions.dbus`）请参考 [玲珑应用打包规范](../building/linyaps_package_spec.md)；运行时配置请参考 [ll-cli 运行时配置](./runtime_config.md)。
+
 Application run conf is the file how linglong runtime module load the app,
 
 and the conf is machine related, the user can set mount path, permission control file to the app.

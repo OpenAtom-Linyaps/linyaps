@@ -124,6 +124,10 @@ pfl_add_library(
   src/linglong/runtime/cdi_config.h
   src/linglong/runtime/container_builder.cpp
   src/linglong/runtime/container_builder.h
+  src/linglong/runtime/dbus_policy.cpp
+  src/linglong/runtime/dbus_policy.h
+  src/linglong/runtime/dbus_proxy.cpp
+  src/linglong/runtime/dbus_proxy.h
   src/linglong/runtime/container.cpp
   src/linglong/runtime/container.h
   src/linglong/runtime/layer.cpp

@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 #include <pwd.h>
 #include <sched.h>
@@ -330,6 +331,26 @@ int runInNamespaceEntry(void *args)
     return -1;
 }
 
+std::string resolveSelfExePath(std::string path)
+{
+    constexpr std::string_view deletedSuffix = " (deleted)";
+    if (path.size() <= deletedSuffix.size()
+        || path.compare(path.size() - deletedSuffix.size(),
+                        deletedSuffix.size(),
+                        deletedSuffix)
+          != 0) {
+        return path;
+    }
+
+    auto replacedPath = path.substr(0, path.size() - deletedSuffix.size());
+    if (::access(replacedPath.c_str(), X_OK) == 0) {
+        return replacedPath;
+    }
+
+    // The running executable was removed and never replaced; /proc/self/exe still refers to it.
+    return std::string{ "/proc/self/exe" };
+}
+
 } // namespace detail
 
 utils::error::Result<std::string> getSelfExe()
@@ -345,7 +366,8 @@ utils::error::Result<std::string> getSelfExe()
         }
 
         if (static_cast<std::size_t>(size) < pathBuf.size()) {
-            return std::string(pathBuf.data(), static_cast<std::size_t>(size));
+            return detail::resolveSelfExePath(
+              std::string(pathBuf.data(), static_cast<std::size_t>(size)));
         }
 
         pathBuf.resize(pathBuf.size() * 2, '\0');

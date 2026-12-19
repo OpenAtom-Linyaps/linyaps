@@ -18,6 +18,8 @@
 #include <nlohmann/json.hpp>
 #include "linglong/api/types/v1/helper.hpp"
 
+#include "linglong/api/types/v1/ApplicationPermissionsRequest.hpp"
+
 namespace linglong {
 namespace api {
 namespace types {
@@ -33,6 +35,7 @@ using nlohmann::json;
 */
 struct PackageManager1RequestInteractionAdditionalMessage {
 std::string localRef;
+std::optional<ApplicationPermissionsRequest> permissions;
 std::string remoteRef;
 };
 }

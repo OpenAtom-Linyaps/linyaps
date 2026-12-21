@@ -7,6 +7,7 @@
 # Gary Wang <wzc782970009@gmail.com>, 2025
 # Isaías Gätjens M <igatjens@gmail.com>, 2026
 # Zaraza, 2026
+# Alvaro Samudio <alvarosamudio@protonmail.com>, 2026
 # 
 #, fuzzy
 msgid ""
@@ -15,7 +16,7 @@ msgstr ""
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-08-28 16:24+0800\n"
 "PO-Revision-Date: 2025-04-11 01:38+0000\n"
-"Last-Translator: Zaraza, 2026\n"
+"Last-Translator: Alvaro Samudio <alvarosamudio@protonmail.com>, 2026\n"
 "Language-Team: Spanish (https://app.transifex.com/linuxdeepin/teams/3976/es/)\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
@@ -26,34 +27,38 @@ msgstr ""
 #: ../libs/linglong/src/linglong/cli/cli.cpp:448
 msgid "Debug mode is enabled. Attach from another terminal with gdb:"
 msgstr ""
+"El modo de depuración está activado. Conéctese desde otra terminal con gdb:"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:468
 msgid "Debug mode is enabled. Attach from another terminal with:"
 msgstr ""
+"El modo de depuración está activado. Conéctese desde otra terminal con:"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:471
 msgid "Generated gdb attach script:"
-msgstr ""
+msgstr "Script de conexión de gdb generado:"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:1949
 #, c++-format
 msgid "Base {} has no develop module installed, installing it now."
 msgstr ""
+"La base {} no tiene instalado el módulo de desarrollo; instalándolo ahora."
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:2361
 #, c++-format
 msgid "{} is not a regular file; expected a .layer or .uab file."
-msgstr ""
+msgstr "{} no es un archivo normal; se esperaba un archivo .layer o .uab."
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:2372
 #, c++-format
 msgid "Unsupported file format {}; expected a .layer or .uab file."
 msgstr ""
+"Formato de archivo no admitido {}; se esperaba un archivo .layer o .uab."
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:2385
 #, c++-format
 msgid "Package file {} does not exist."
-msgstr ""
+msgstr "El archivo de paquete {} no existe."
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:2452
 #, c++-format
@@ -80,7 +85,7 @@ msgstr "No se pudo encontrar el módulo de forma remota."
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3640
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3676
 msgid "Application already installed"
-msgstr ""
+msgstr "La aplicación ya está instalada"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3644
 #, c++-format
@@ -97,8 +102,8 @@ msgid ""
 "The latest version has been installed. If you want to replace it, try using "
 "'ll-cli install {} --force'"
 msgstr ""
-"Se ha instalado la última versión. Si desea reemplazarla, pruebe con «ll-cli"
-" install %1/version --force»."
+"Ya está instalada la última versión. Si desea reemplazarla, pruebe con 'll-"
+"cli install {} --force'"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3657
 msgid "Install failed"
@@ -109,7 +114,7 @@ msgid ""
 "The application is currently running and cannot be uninstalled. Please turn "
 "off the application and try again."
 msgstr ""
-"La aplicación se está ejecutando y no se puede desinstalar. Ciérrale y "
+"La aplicación se está ejecutando y no se puede desinstalar. Ciérrela y "
 "vuelva a intentarlo."
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:3706
@@ -213,7 +218,7 @@ msgstr "Establecer variables de entorno para la aplicación"
 
 #: ../apps/ll-cli/src/main.cpp:113
 msgid "Input parameter is invalid, please input valid parameter instead"
-msgstr "El parámetro de entrada está vacío, ingrese un parámetro válido."
+msgstr "El parámetro de entrada no es válido, ingrese un parámetro válido."
 
 #: ../apps/ll-cli/src/main.cpp:119
 msgid "Specify the base used by the application to run"
@@ -242,11 +247,11 @@ msgstr ""
 
 #: ../apps/ll-cli/src/main.cpp:149
 msgid "Enable PipeWire socket mount inside the sandbox"
-msgstr ""
+msgstr "Activar el montaje del socket de PipeWire dentro del entorno aislado"
 
 #: ../apps/ll-cli/src/main.cpp:154
 msgid "Enable AT SPI socket mount inside the sandbox"
-msgstr ""
+msgstr "Activar el montaje del socket de AT-SPI dentro del entorno aislado"
 
 #: ../apps/ll-cli/src/main.cpp:156
 msgid "Run context json string"
@@ -280,19 +285,20 @@ msgstr ""
 
 #: ../apps/ll-cli/src/main.cpp:186
 msgid "Run the application under gdbserver"
-msgstr ""
+msgstr "Ejecutar la aplicación bajo gdbserver"
 
 #: ../apps/ll-cli/src/main.cpp:190
 msgid "Specify the gdbserver listen address"
-msgstr ""
+msgstr "Especificar la dirección de escucha de gdbserver"
 
 #: ../apps/ll-cli/src/main.cpp:198
 msgid "Specify debuginfod urls for debugging"
-msgstr ""
+msgstr "Especificar las URL de debuginfod para la depuración"
 
 #: ../apps/ll-cli/src/main.cpp:205
 msgid "Specify the directory used by gdb to load debug symbols"
 msgstr ""
+"Especificar el directorio que usa gdb para cargar los símbolos de depuración"
 
 #: ../apps/ll-cli/src/main.cpp:209 ../apps/ll-cli/src/main.cpp:241
 msgid "Run commands in a running sandbox"
@@ -304,7 +310,7 @@ msgstr "Listar aplicaciones en ejecución"
 
 #: ../apps/ll-cli/src/main.cpp:218
 msgid "Do not truncate container IDs"
-msgstr ""
+msgstr "No truncar los ID de los contenedores"
 
 #: ../apps/ll-cli/src/main.cpp:219
 msgid "Usage: ll-cli ps [OPTIONS]"
@@ -318,6 +324,8 @@ msgstr ""
 #: ../apps/ll-cli/src/main.cpp:234
 msgid "Specify the application running instance(you can get it by ps command)"
 msgstr ""
+"Especificar la instancia en ejecución de la aplicación (puede obtenerla con "
+"el comando ps)"
 
 #: ../apps/ll-cli/src/main.cpp:238
 msgid "Specify working directory"
@@ -333,7 +341,7 @@ msgstr "Uso: ll-cli kill [OPCIONES] APP"
 
 #: ../apps/ll-cli/src/main.cpp:254
 msgid "Specify the signal to send to the application"
-msgstr "Especificar el ID de la aplicación instalada"
+msgstr "Especificar la señal que se enviará a la aplicación"
 
 #: ../apps/ll-cli/src/main.cpp:256
 msgid "Specify the running application"
@@ -362,6 +370,22 @@ msgid ""
 "ll-cli install stable:org.deepin.demo/0.0.0.1/x86_64\n"
 "    "
 msgstr ""
+"Uso: ll-cli install [OPCIONES] APP\n"
+"\n"
+"Ejemplo:\n"
+"# instalar una aplicación por su appid\n"
+"ll-cli install org.deepin.demo\n"
+"# instalar una aplicación desde una capa de linyaps\n"
+"ll-cli install ./demo_0.0.0.1_x86_64_binary.layer\n"
+"# instalar una aplicación desde un uab de linyaps\n"
+"ll-cli install ./demo_x86_64_0.0.0.1_main.uab\n"
+"# instalar un módulo concreto del appid\n"
+"ll-cli install org.deepin.demo --module=binary\n"
+"# instalar una versión concreta del appid\n"
+"ll-cli install org.deepin.demo/0.0.0.1\n"
+"# instalar una aplicación mediante su referencia completa\n"
+"ll-cli install stable:org.deepin.demo/0.0.0.1/x86_64\n"
+"    "
 
 #: ../apps/ll-cli/src/main.cpp:289
 msgid "Specify the application ID, and it can also be a .uab or .layer file"
@@ -371,7 +395,7 @@ msgstr ""
 
 #: ../apps/ll-cli/src/main.cpp:292
 msgid "Install a specify module"
-msgstr ""
+msgstr "Instalar un módulo concreto"
 
 #: ../apps/ll-cli/src/main.cpp:295
 msgid "Install from a specific repo"
@@ -388,7 +412,7 @@ msgstr "Responder automáticamente sí a todas las preguntas"
 #: ../apps/ll-cli/src/main.cpp:304 ../apps/ll-cli/src/main.cpp:328
 #: ../apps/ll-cli/src/main.cpp:360
 msgid "Do not automatically remove unused dependencies"
-msgstr ""
+msgstr "No eliminar automáticamente las dependencias no utilizadas"
 
 #: ../apps/ll-cli/src/main.cpp:313
 msgid "Uninstall the application or runtimes"
@@ -400,11 +424,11 @@ msgstr "Uso: ll-cli uninstall [OPCIONES] APP"
 
 #: ../apps/ll-cli/src/main.cpp:317
 msgid "Specify the applications ID"
-msgstr ""
+msgstr "Especificar el ID de las aplicaciones"
 
 #: ../apps/ll-cli/src/main.cpp:320
 msgid "Uninstall a specify module"
-msgstr ""
+msgstr "Desinstalar un módulo concreto"
 
 #: ../apps/ll-cli/src/main.cpp:325
 msgid "Force uninstall base or runtime"
@@ -432,6 +456,8 @@ msgid ""
 "Specify the application ID. If it not be specified, all applications will be"
 " upgraded"
 msgstr ""
+"Especificar el ID de la aplicación. Si no se especifica, se actualizarán "
+"todas las aplicaciones"
 
 #: ../apps/ll-cli/src/main.cpp:357
 msgid "Only upgrade dependencies of application"
@@ -464,8 +490,6 @@ msgstr ""
 "Ejemplo:\n"
 "# Buscar aplicaciones, bases o entornos de ejecución de forma remota por palabras clave\n"
 "ll-cli search org.deepin.demo\n"
-"# Buscar entornos de ejecución de forma remota por nombre\n"
-"ll-cli search org.deepin.base --type=runtime\n"
 "# Buscar todas las aplicaciones del sistema remoto\n"
 "ll-cli search .\n"
 "# Buscar todas las bases del sistema remoto\n"
@@ -475,11 +499,13 @@ msgstr ""
 
 #: ../apps/ll-cli/src/main.cpp:385
 msgid "Specify the Keywords"
-msgstr ""
+msgstr "Especificar las palabras clave"
 
 #: ../apps/ll-cli/src/main.cpp:392 ../apps/ll-cli/src/main.cpp:431
 msgid "Filter result with specify type. One of \"runtime\", \"base\", \"app\" or \"all\""
 msgstr ""
+"Filtrar el resultado por el tipo indicado. Uno de \"runtime\", \"base\", "
+"\"app\" o \"all\""
 
 #: ../apps/ll-cli/src/main.cpp:396
 msgid "Specify the repo"
@@ -487,15 +513,17 @@ msgstr "Especificar el repositorio"
 
 #: ../apps/ll-cli/src/main.cpp:401
 msgid "Include develop application in result"
-msgstr ""
+msgstr "Incluir las aplicaciones de desarrollo en el resultado"
 
 #: ../apps/ll-cli/src/main.cpp:404
 msgid "Show all versions of an application(s), base(s) or runtime(s)"
 msgstr ""
+"Mostrar todas las versiones de las aplicaciones, bases o entornos de "
+"ejecución"
 
 #: ../apps/ll-cli/src/main.cpp:412
 msgid "List installed application(s), base(s) or runtime(s)"
-msgstr ""
+msgstr "Listar las aplicaciones, bases o entornos de ejecución instalados"
 
 #: ../apps/ll-cli/src/main.cpp:415
 msgid ""
@@ -512,6 +540,7 @@ msgid ""
 "ll-cli list --upgradable\n"
 msgstr ""
 "Uso: ll-cli list [OPCIONES]\n"
+"\n"
 "Ejemplo:\n"
 "# Mostrar las aplicaciones, bases o entornos de ejecución instalados\n"
 "ll-cli list\n"
@@ -527,10 +556,13 @@ msgid ""
 "Show the list of latest version of the currently installed application(s), "
 "base(s) or runtime(s)"
 msgstr ""
+"Mostrar la lista de las últimas versiones de las aplicaciones, bases o "
+"entornos de ejecución instalados"
 
 #: ../apps/ll-cli/src/main.cpp:445
 msgid "Show installed module sizes and repository real size"
 msgstr ""
+"Mostrar el tamaño de los módulos instalados y el tamaño real del repositorio"
 
 #: ../apps/ll-cli/src/main.cpp:447
 msgid ""
@@ -540,28 +572,35 @@ msgid ""
 "# show installed module sizes\n"
 "ll-cli analyze size\n"
 msgstr ""
+"Uso: ll-cli analyze size [OPCIONES]\n"
+"\n"
+"Ejemplo:\n"
+"# mostrar el tamaño de los módulos instalados\n"
+"ll-cli analyze size\n"
 
 #: ../apps/ll-cli/src/main.cpp:457
 msgid ""
 "Sort result by specify field. One of \"actual\", \"logical\", \"exclusive\","
 " \"shared\" or \"id\""
 msgstr ""
+"Ordenar el resultado por el campo indicado. Uno de \"actual\", \"logical\", "
+"\"exclusive\", \"shared\" o \"id\""
 
 #: ../apps/ll-cli/src/main.cpp:461
 msgid "Sort in ascending order"
-msgstr ""
+msgstr "Ordenar de forma ascendente"
 
 #: ../apps/ll-cli/src/main.cpp:470
 msgid "Analyze installed applications"
-msgstr ""
+msgstr "Analizar las aplicaciones instaladas"
 
 #: ../apps/ll-cli/src/main.cpp:472
 msgid "Usage: ll-cli analyze SUBCOMMAND [OPTIONS]"
-msgstr ""
+msgstr "Uso: ll-cli analyze SUBCOMANDO [OPCIONES]"
 
 #: ../apps/ll-cli/src/main.cpp:478
 msgid "Display installed application dependency tree"
-msgstr ""
+msgstr "Mostrar el árbol de dependencias de las aplicaciones instaladas"
 
 #: ../apps/ll-cli/src/main.cpp:480
 msgid ""
@@ -573,6 +612,13 @@ msgid ""
 "# show dependency tree for an installed application\n"
 "ll-cli analyze depends org.deepin.demo\n"
 msgstr ""
+"Uso: ll-cli analyze depends [APP]\n"
+"\n"
+"Ejemplo:\n"
+"# mostrar el árbol de dependencias de todas las aplicaciones instaladas\n"
+"ll-cli analyze depends\n"
+"# mostrar el árbol de dependencias de una aplicación instalada\n"
+"ll-cli analyze depends org.deepin.demo\n"
 
 #: ../apps/ll-cli/src/main.cpp:488 ../apps/ll-cli/src/main.cpp:520
 msgid "Specify the installed application ID"
@@ -614,24 +660,28 @@ msgstr "Muestra la información de inspección de la aplicación instalada"
 
 #: ../apps/ll-cli/src/main.cpp:543
 msgid "Usage: ll-cli inspect SUBCOMMAND [OPTIONS]"
-msgstr "Uso: ll-cli repo SUBCOMANDO [OPCIONES]"
+msgstr "Uso: ll-cli inspect SUBCOMANDO [OPCIONES]"
 
 #: ../apps/ll-cli/src/main.cpp:550
 msgid ""
 "Display the data(bundle) directory of the installed(running) application"
 msgstr ""
+"Mostrar el directorio de datos (bundle) de la aplicación instalada (en "
+"ejecución)"
 
 #: ../apps/ll-cli/src/main.cpp:551
 msgid "Usage: ll-cli inspect dir [OPTIONS] APP"
-msgstr "Uso: ll-cli inspect [OPCIONES]"
+msgstr "Uso: ll-cli inspect dir [OPCIONES] APP"
 
 #: ../apps/ll-cli/src/main.cpp:555
 msgid "Specify the application ID, and it can also be reference"
-msgstr ""
+msgstr "Especificar el ID de la aplicación; también puede ser una referencia"
 
 #: ../apps/ll-cli/src/main.cpp:561
 msgid "Specify the directory type (layer or bundle),the default is layer"
 msgstr ""
+"Especificar el tipo de directorio (layer o bundle); el predeterminado es "
+"layer"
 
 #: ../apps/ll-cli/src/main.cpp:568
 msgid ""
@@ -645,6 +695,8 @@ msgid ""
 "linyaps CLI\n"
 "A CLI program to run application and manage application and runtime\n"
 msgstr ""
+"linyaps CLI\n"
+"Programa de línea de comandos para ejecutar aplicaciones y gestionar aplicaciones y entornos de ejecución\n"
 
 #: ../apps/ll-cli/src/main.cpp:585 ../apps/ll-builder/src/main.cpp:478
 msgid "Print this help message and exit"
@@ -663,8 +715,8 @@ msgid ""
 "If you found any problems during use,\n"
 "You can report bugs to the linyaps team under this project: https://github.com/OpenAtom-Linyaps/linyaps/issues"
 msgstr ""
-"Si encuentras algún problema durante el uso,\n"
-"puede reportar errores al equipo de linyaps en este proyecto: https://github.com/OpenAtom-Linyaps/linyaps/issues"
+"Si encuentra algún problema durante el uso,\n"
+"puede informar de errores al equipo de linyaps en este proyecto: https://github.com/OpenAtom-Linyaps/linyaps/issues"
 
 #. version flag
 #: ../apps/ll-cli/src/main.cpp:595 ../apps/ll-builder/src/main.cpp:504
@@ -676,15 +728,19 @@ msgid ""
 "Use peer to peer DBus, this is used only in case that DBus daemon is not "
 "available"
 msgstr ""
+"Usar DBus punto a punto; solo se usa cuando el demonio de DBus no está "
+"disponible"
 
 #. json flag
 #: ../apps/ll-cli/src/main.cpp:605
 msgid "Use json format to output result"
-msgstr ""
+msgstr "Mostrar el resultado en formato JSON"
 
 #: ../apps/ll-cli/src/main.cpp:612
 msgid "Show debug info; repeat to enable backtrace"
 msgstr ""
+"Mostrar información de depuración; repítalo para activar la traza de "
+"llamadas"
 
 #: ../apps/ll-cli/src/main.cpp:615
 msgid "Don't output progress information"
@@ -769,11 +825,11 @@ msgstr "ContainerID"
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:182
 msgid "Pid"
-msgstr ""
+msgstr "PID"
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:250
 msgid "Url"
-msgstr ""
+msgstr "URL"
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:251
 msgid "Alias"
@@ -797,45 +853,47 @@ msgstr "Nuevo"
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:368
 msgid "Exclusive"
-msgstr ""
+msgstr "Exclusivo"
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:369
 msgid "Shared"
-msgstr ""
+msgstr "Compartido"
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:370
 msgid "Logical"
-msgstr ""
+msgstr "Lógico"
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:370
 msgid "Actual"
-msgstr ""
+msgstr "Real"
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:385
 msgid "Calculated logical total size: "
-msgstr ""
+msgstr "Tamaño lógico total calculado: "
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:386
 msgid "Exclusive: "
-msgstr ""
+msgstr "Exclusivo: "
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:386
 msgid "Shared: "
-msgstr ""
+msgstr "Compartido: "
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:388
 msgid "Calculated actual total size: "
-msgstr ""
+msgstr "Tamaño real total calculado: "
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:389
 msgid "Repository real size: "
-msgstr ""
+msgstr "Tamaño real del repositorio: "
 
 #: ../apps/ll-builder/src/main.cpp:476
 msgid ""
 "linyaps builder CLI \n"
 "A CLI program to build linyaps application\n"
 msgstr ""
+"linyaps builder CLI \n"
+"Programa de línea de comandos para compilar aplicaciones de linyaps\n"
 
 #: ../apps/ll-builder/src/main.cpp:481
 msgid "Usage: ll-builder [OPTIONS] [SUBCOMMAND]"
@@ -902,7 +960,7 @@ msgstr "Omitir la obtención de fuentes"
 
 #: ../apps/ll-builder/src/main.cpp:541
 msgid "Skip pull dependency"
-msgstr "Omitir la dependencia de extracción"
+msgstr "Omitir la descarga de dependencias"
 
 #: ../apps/ll-builder/src/main.cpp:544
 msgid "Skip run container"
@@ -953,7 +1011,7 @@ msgstr "Especifique las extensiones que utiliza la aplicación para ejecutarse"
 
 #: ../apps/ll-builder/src/main.cpp:592
 msgid "List built linyaps app"
-msgstr ""
+msgstr "Listar las aplicaciones de linyaps compiladas"
 
 #: ../apps/ll-builder/src/main.cpp:593
 msgid "Usage: ll-builder list [OPTIONS]"
@@ -961,7 +1019,7 @@ msgstr "Uso: ll-builder list [OPCIONES]"
 
 #: ../apps/ll-builder/src/main.cpp:594
 msgid "Remove built linyaps app"
-msgstr ""
+msgstr "Eliminar las aplicaciones de linyaps compiladas"
 
 #: ../apps/ll-builder/src/main.cpp:595
 msgid "Usage: ll-builder remove [OPTIONS] [APP...]"
@@ -969,12 +1027,12 @@ msgstr "Uso: ll-builder remove [OPCIONES] [APP...]"
 
 #: ../apps/ll-builder/src/main.cpp:598
 msgid "Do not clean objects files before remove apps"
-msgstr ""
+msgstr "No limpiar los archivos de objetos antes de eliminar las aplicaciones"
 
 #. build export
 #: ../apps/ll-builder/src/main.cpp:602
 msgid "Export to linyaps layer or UAB"
-msgstr ""
+msgstr "Exportar a una capa de linyaps o a UAB"
 
 #: ../apps/ll-builder/src/main.cpp:603
 msgid "Usage: ll-builder export [OPTIONS]"
@@ -982,7 +1040,7 @@ msgstr "Uso: ll-builder export [OPCIONES]"
 
 #: ../apps/ll-builder/src/main.cpp:615
 msgid "Uab icon (optional)"
-msgstr ""
+msgstr "Icono del UAB (opcional)"
 
 #: ../apps/ll-builder/src/main.cpp:620
 msgid "Export to linyaps layer file (deprecated)"
@@ -990,7 +1048,7 @@ msgstr "Exportar a archivo de capa linyaps (obsoleto)"
 
 #: ../apps/ll-builder/src/main.cpp:623
 msgid "Export an executable UABX file"
-msgstr ""
+msgstr "Exportar un archivo UABX ejecutable"
 
 #: ../apps/ll-builder/src/main.cpp:627
 msgid "Use custom loader"
@@ -1022,7 +1080,7 @@ msgstr "Uso: ll-builder push [OPCIONES]"
 
 #: ../apps/ll-builder/src/main.cpp:659
 msgid "Remote repo url"
-msgstr ""
+msgstr "URL del repositorio remoto"
 
 #: ../apps/ll-builder/src/main.cpp:662
 msgid "Remote repo name"
@@ -1054,12 +1112,12 @@ msgstr "Uso: ll-builder import-dir PATH"
 
 #: ../apps/ll-builder/src/main.cpp:681
 msgid "Layer dir path"
-msgstr ""
+msgstr "Ruta del directorio de la capa"
 
 #. add build extract
 #: ../apps/ll-builder/src/main.cpp:686
 msgid "Extract linyaps layer to dir"
-msgstr ""
+msgstr "Extraer una capa de linyaps a un directorio"
 
 #: ../apps/ll-builder/src/main.cpp:687
 msgid "Usage: ll-builder extract [OPTIONS] LAYER DIR"
@@ -1072,11 +1130,11 @@ msgstr "Carpeta de destino"
 #. add builder clean
 #: ../apps/ll-builder/src/main.cpp:695
 msgid "Clean build artifacts"
-msgstr ""
+msgstr "Limpiar los artefactos de compilación"
 
 #: ../apps/ll-builder/src/main.cpp:696
 msgid "Usage: ll-builder clean"
-msgstr ""
+msgstr "Uso: ll-builder clean"
 
 #: ../apps/ll-builder/src/main.cpp:710
 msgid "linyaps build tool version "
@@ -1129,11 +1187,11 @@ msgstr ""
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:36
 msgid "Usage: "
-msgstr "Uso:"
+msgstr "Uso: "
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:50
 msgid "Display or modify information of the repository currently using"
-msgstr ""
+msgstr "Mostrar o modificar la información del repositorio en uso"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:55
 msgid "Add a new repository"
@@ -1148,7 +1206,7 @@ msgstr "Especificar el nombre del repositorio"
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:71
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:86
 msgid "Url of the repository"
-msgstr ""
+msgstr "URL del repositorio"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:63
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:77
@@ -1158,7 +1216,7 @@ msgstr ""
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:113
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:126
 msgid "Alias of the repo name"
-msgstr "Especificar el nombre del repositorio"
+msgstr "Alias del nombre del repositorio"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:67
 msgid "Modify repository URL"
@@ -1194,7 +1252,7 @@ msgstr "Habilitar espejo para el repositorio"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:119
 msgid "Region code for mirror selection, e.g. CN, US"
-msgstr ""
+msgstr "Código de región para elegir el espejo, p. ej. CN, US"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:124
 msgid "Disable mirror for the repo"

@@ -233,11 +233,11 @@ msgstr ""
 
 #: ../apps/ll-cli/src/main.cpp:149
 msgid "Enable PipeWire socket mount inside the sandbox"
-msgstr "Aktivera montering av PipeWire-uttag i sandlådan"
+msgstr "Aktivera montering av PipeWire-socketen i sandlådan"
 
 #: ../apps/ll-cli/src/main.cpp:154
 msgid "Enable AT SPI socket mount inside the sandbox"
-msgstr "Aktivera montering av AT-SPI-uttag i sandlådan"
+msgstr "Aktivera montering av AT-SPI-socketen i sandlådan"
 
 #: ../apps/ll-cli/src/main.cpp:156
 msgid "Run context json string"
@@ -855,8 +855,8 @@ msgid ""
 "linyaps builder CLI \n"
 "A CLI program to build linyaps application\n"
 msgstr ""
-"Kommandoradsverktyget för att bygga Linyaps-program\n"
-"Ett kommandoradsprogram för att bygga Linyaps-program\n"
+"linyaps byggverktyg för kommandoraden \\nEtt kommandoradsprogram för att "
+"bygga Linyaps-program\\n"
 
 #: ../apps/ll-builder/src/main.cpp:481
 msgid "Usage: ll-builder [OPTIONS] [SUBCOMMAND]"
@@ -1193,7 +1193,7 @@ msgstr "Uppdatera förrådets URL"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:91
 msgid "Set a default repository name"
-msgstr "Ange ett standardförråd"
+msgstr "Ange namnet på standardförrådet"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:97
 msgid "Show repository information"

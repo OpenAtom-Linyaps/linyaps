@@ -437,7 +437,7 @@ auto planProjectDependencies(const std::optional<std::string> &base,
         return LINGLONG_ERR(baseRequest);
     }
     plan.base = std::move(*baseRequest);
-    plan.changed |= std::holds_alternative<ResolveDependencyRequest>(*plan.base);
+    plan.changed |= plan.base && std::holds_alternative<ResolveDependencyRequest>(*plan.base);
 
     return plan;
 }

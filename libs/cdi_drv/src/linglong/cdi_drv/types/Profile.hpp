@@ -14,9 +14,8 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi_drv/types/helper.hpp"
+#include <string>
+#include <vector>
 
 #include "linglong/cdi_drv/types/DeviceNode.hpp"
 #include "linglong/cdi_drv/types/DrmSelector.hpp"
@@ -32,7 +31,6 @@ namespace types {
 * one device named by defaultDevice or <file stem>-linglong if omitted.
 */
 
-using nlohmann::json;
 
 /**
 * Common configuration for each device profile. List fields are appended and a device's DRM

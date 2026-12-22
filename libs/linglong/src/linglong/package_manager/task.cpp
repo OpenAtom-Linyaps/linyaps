@@ -8,6 +8,8 @@
 #include <fmt/ranges.h>
 #include <uuid.h>
 
+#include <numeric>
+
 namespace linglong::service {
 
 bool Task::isDoneState(api::types::v1::State state) noexcept

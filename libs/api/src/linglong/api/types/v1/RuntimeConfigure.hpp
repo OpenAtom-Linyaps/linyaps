@@ -14,9 +14,9 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <map>
+#include <string>
+#include <vector>
 
 #include "linglong/api/types/v1/Device.hpp"
 #include "linglong/api/types/v1/CdiDeviceRequest.hpp"
@@ -37,7 +37,6 @@ namespace linglong {
 namespace api {
 namespace types {
 namespace v1 {
-using nlohmann::json;
 
 struct RuntimeConfigure {
 std::optional<std::vector<DeviceOption>> deviceMode;

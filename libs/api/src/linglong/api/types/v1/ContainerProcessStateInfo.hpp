@@ -14,9 +14,8 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <string>
+#include <vector>
 
 namespace linglong {
 namespace api {
@@ -27,7 +26,6 @@ namespace v1 {
 * will write to /run/linglong/UID/PID
 */
 
-using nlohmann::json;
 
 /**
 * information about process which in container that start by ll-cli, all content

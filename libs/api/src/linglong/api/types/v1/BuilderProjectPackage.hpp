@@ -14,9 +14,9 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <map>
+#include <string>
+#include <vector>
 
 #include "linglong/api/types/v1/DeviceNode.hpp"
 
@@ -28,7 +28,6 @@ namespace v1 {
 * package of build file
 */
 
-using nlohmann::json;
 
 /**
 * package of build file

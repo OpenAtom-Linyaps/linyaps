@@ -14,9 +14,6 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
 
 namespace linglong {
 namespace api {
@@ -26,7 +23,6 @@ namespace v1 {
 * this is common option for Install and InstallFromFile
 */
 
-using nlohmann::json;
 
 /**
 * this is common option for Install and InstallFromFile

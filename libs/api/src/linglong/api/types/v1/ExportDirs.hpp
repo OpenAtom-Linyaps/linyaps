@@ -13,16 +13,13 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <string>
+#include <vector>
 
 namespace linglong {
 namespace api {
 namespace types {
 namespace v1 {
-using nlohmann::json;
 
 struct ExportDirs {
 std::vector<std::string> exportPaths;

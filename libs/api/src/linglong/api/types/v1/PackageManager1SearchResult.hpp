@@ -14,9 +14,10 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <map>
+#include <cstdint>
+#include <string>
+#include <vector>
 
 #include "linglong/api/types/v1/PackageInfoV2.hpp"
 
@@ -30,7 +31,6 @@ namespace v1 {
 * this is common error result of ll-cli command --json
 */
 
-using nlohmann::json;
 
 /**
 * result of package manager search

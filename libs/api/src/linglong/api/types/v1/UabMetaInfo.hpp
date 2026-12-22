@@ -14,9 +14,8 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <string>
+#include <vector>
 
 #include "linglong/api/types/v1/UabLayer.hpp"
 #include "linglong/api/types/v1/Sections.hpp"
@@ -35,7 +34,6 @@ namespace linglong {
 namespace api {
 namespace types {
 namespace v1 {
-using nlohmann::json;
 
 struct UabMetaInfo {
 /**

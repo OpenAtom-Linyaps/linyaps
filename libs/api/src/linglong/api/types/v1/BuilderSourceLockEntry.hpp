@@ -13,11 +13,6 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
-
 #include "linglong/api/types/v1/BuilderSourceLockResolved.hpp"
 #include "linglong/api/types/v1/BuilderProjectSource.hpp"
 
@@ -29,7 +24,6 @@ namespace v1 {
 * one source lock entry
 */
 
-using nlohmann::json;
 
 /**
 * one source lock entry

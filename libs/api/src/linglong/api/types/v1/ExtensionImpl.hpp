@@ -14,9 +14,9 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <map>
+#include <string>
+#include <vector>
 
 #include "linglong/api/types/v1/DeviceNode.hpp"
 
@@ -24,7 +24,6 @@ namespace linglong {
 namespace api {
 namespace types {
 namespace v1 {
-using nlohmann::json;
 
 struct ExtensionImpl {
 /**

@@ -14,9 +14,7 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <vector>
 
 #include "linglong/api/types/v1/ApplicationConfigurationPermissionsBind.hpp"
 #include "linglong/api/types/v1/ApplicationConfigurationPermissionsInnerBind.hpp"
@@ -30,7 +28,6 @@ namespace v1 {
 * application configuration permissions
 */
 
-using nlohmann::json;
 
 /**
 * application configuration permissions

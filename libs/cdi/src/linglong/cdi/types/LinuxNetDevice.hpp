@@ -13,14 +13,11 @@
 
 #pragma once
 
-#include <optional>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi/types/helper.hpp"
+#include <string>
 
 namespace linglong {
 namespace cdi {
 namespace types {
-using nlohmann::json;
 
 struct LinuxNetDevice {
 std::string hostInterfaceName;

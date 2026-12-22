@@ -19,6 +19,7 @@ pfl_add_library(
   src/linglong/cdi_drv/requests.h
   src/linglong/cdi_drv/watch.cpp
   src/linglong/cdi_drv/watch.h
+  src/linglong/cdi_drv/types/Generators00.cpp
   COMPILE_FEATURES
   PUBLIC
   cxx_std_17

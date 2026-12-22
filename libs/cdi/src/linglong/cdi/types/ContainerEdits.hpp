@@ -14,8 +14,9 @@
 #pragma once
 
 #include <optional>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi/types/helper.hpp"
+#include <cstdint>
+#include <string>
+#include <vector>
 
 #include "linglong/cdi/types/DeviceNode.hpp"
 #include "linglong/cdi/types/Hook.hpp"
@@ -26,7 +27,6 @@
 namespace linglong {
 namespace cdi {
 namespace types {
-using nlohmann::json;
 
 struct ContainerEdits {
 std::optional<std::vector<int64_t>> additionalGids;

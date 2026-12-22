@@ -34,6 +34,15 @@ pfl_add_library(
   src/linglong/api/types/v1/DialogHandShakePayload.hpp
   src/linglong/api/types/v1/DialogMessage.hpp
   src/linglong/api/types/v1/Generators.hpp
+  src/linglong/api/types/v1/Generators00.cpp
+  src/linglong/api/types/v1/Generators01.cpp
+  src/linglong/api/types/v1/Generators02.cpp
+  src/linglong/api/types/v1/Generators03.cpp
+  src/linglong/api/types/v1/Generators04.cpp
+  src/linglong/api/types/v1/Generators05.cpp
+  src/linglong/api/types/v1/Generators06.cpp
+  src/linglong/api/types/v1/Generators07.cpp
+  src/linglong/api/types/v1/Generators08.cpp
   src/linglong/api/types/v1/helper.hpp
   src/linglong/api/types/v1/InteractionMessageType.hpp
   src/linglong/api/types/v1/InteractionReply.hpp

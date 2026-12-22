@@ -13,10 +13,8 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <map>
+#include <string>
 
 namespace linglong {
 namespace api {
@@ -26,7 +24,6 @@ namespace v1 {
 * result of package manager get repo info
 */
 
-using nlohmann::json;
 
 /**
 * result of package manager get repo info

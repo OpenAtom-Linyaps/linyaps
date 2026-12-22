@@ -13,10 +13,7 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <string>
 
 namespace linglong {
 namespace api {
@@ -28,7 +25,6 @@ namespace v1 {
 * of the message. The rest of the payload is the actual payload.
 */
 
-using nlohmann::json;
 
 /**
 * For interactive with frontend dialog. All message exchange between dialog and

@@ -13,11 +13,6 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
-
 namespace linglong {
 namespace api {
 namespace types {
@@ -26,7 +21,6 @@ namespace v1 {
 * To identify what message to print during interaction.
 */
 
-using nlohmann::json;
 
 /**
 * To identify what message to print during interaction.

@@ -14,13 +14,12 @@
 #pragma once
 
 #include <optional>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi/types/helper.hpp"
+#include <cstdint>
+#include <string>
 
 namespace linglong {
 namespace cdi {
 namespace types {
-using nlohmann::json;
 
 struct DeviceNode {
 std::optional<int64_t> gid;

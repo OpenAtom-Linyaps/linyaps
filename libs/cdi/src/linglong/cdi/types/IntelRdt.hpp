@@ -14,13 +14,12 @@
 #pragma once
 
 #include <optional>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi/types/helper.hpp"
+#include <string>
+#include <vector>
 
 namespace linglong {
 namespace cdi {
 namespace types {
-using nlohmann::json;
 
 struct IntelRdt {
 std::optional<std::string> closID;

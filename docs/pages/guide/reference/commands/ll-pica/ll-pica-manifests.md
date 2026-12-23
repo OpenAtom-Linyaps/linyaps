@@ -1,3 +1,6 @@
+---
+description: "package.yaml 是 ll-pica 转换 deb 包的基础信息"
+---
 # 转换配置文件简介
 
 package.yaml 是 `ll-pica` 转换 deb 包的基础信息。如构建的 base、runtime 的版本，需要被转换的 deb 包。

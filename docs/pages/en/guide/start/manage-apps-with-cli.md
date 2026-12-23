@@ -1,3 +1,6 @@
+---
+description: "Installing, inspecting, upgrading, and uninstalling apps, plus managing running processes"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

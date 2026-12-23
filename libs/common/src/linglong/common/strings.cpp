@@ -8,6 +8,8 @@
 
 #include <fmt/format.h>
 
+#include <cctype>
+#include <cstddef>
 #include <random>
 #include <sstream>
 
@@ -38,9 +40,13 @@ bool stringEqual(std::string_view str1, std::string_view str2, bool caseSensitiv
         return str1 == str2;
     }
 
-    return std::equal(str1.begin(), str1.end(), str2.begin(), str2.end(), [](char ch1, char ch2) {
-        return tolower(ch1) == tolower(ch2);
-    });
+    return std::equal(str1.begin(),
+                      str1.end(),
+                      str2.begin(),
+                      str2.end(),
+                      [](unsigned char ch1, unsigned char ch2) {
+                          return std::tolower(ch1) == std::tolower(ch2);
+                      });
 }
 
 std::string_view trim_left(std::string_view str, std::string_view chars) noexcept
@@ -253,7 +259,8 @@ std::string encode_url(std::string_view value) noexcept
     escaped.reserve(value.length());
 
     for (unsigned char c : value) {
-        if (::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '/') {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+            || c == '_' || c == '.' || c == '/') {
             escaped.push_back(static_cast<char>(c));
         } else {
             fmt::format_to(std::back_inserter(escaped), "%{:02X}", c);

@@ -64,4 +64,10 @@ private:
     std::variant<VersionV2, VersionV1, FallbackVersion> version;
 };
 
+// Compare two raw version strings in ascending order. When both operands can be
+// parsed as versions, compare them semantically; otherwise fall back to a plain
+// string comparison so that unparseable versions still have a deterministic
+// order usable by standard algorithms (a strict weak ordering).
+[[nodiscard]] bool versionLess(const std::string &lhs, const std::string &rhs) noexcept;
+
 } // namespace linglong::package

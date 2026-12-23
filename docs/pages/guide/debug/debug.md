@@ -1,3 +1,6 @@
+---
+description: "介绍调试示例的准备，以及使用 gdb 调试应用的方法"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

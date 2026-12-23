@@ -1,3 +1,6 @@
+---
+description: "Application run conf: how the Linglong runtime module loads an application"
+---
 # Application Runtime Configuration
 
 Application runtime configuration is the file that describes how the Linyaps runtime module loads the application. The configuration is machine-specific, and the user can set mount paths and permission control files for the application.

@@ -8,6 +8,8 @@
 
 #include "linglong/utils/error/error.h"
 
+#include <cstdint>
+
 namespace linglong::package {
 class VersionV1;
 class FallbackVersion;

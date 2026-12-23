@@ -12,11 +12,13 @@
 #include "linglong/cli/terminal_notifier.h"
 #include "linglong/common/error.h"
 #include "linglong/common/global/initialize.h"
+#include "linglong/common/version.h"
 #include "linglong/runtime/container_builder.h"
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/gettext.h"
 #include "linglong/utils/log/log.h"
 #include "ocppi/cli/crun/Crun.hpp"
+#include "transform_old_exec.h"
 
 #include <CLI/CLI.hpp>
 #include <sys/file.h>
@@ -33,7 +35,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <string_view>
 #include <thread>
 
 #include <fcntl.h>
@@ -46,21 +47,6 @@ using namespace linglong::package;
 using namespace linglong::cli;
 
 namespace {
-
-std::vector<std::string> transformOldExec(int argc, char **argv) noexcept
-{
-    std::vector<std::string> res;
-
-    for (int i = argc - 1; i > 0; --i) {
-        if (std::string_view(argv[i]) == "--exec") {
-            res.emplace_back("--");
-        } else {
-            res.emplace_back(argv[i]);
-        }
-    }
-
-    return res;
-}
 
 // Validator for string inputs
 CLI::Validator validatorString{
@@ -162,13 +148,7 @@ ll-cli run org.deepin.demo -- bash -x /path/to/bash/script)"));
       ->delimiter(',')
       ->allow_extra_args(false)
       ->group("");
-    cliRun->add_option("--cdi-spec-dir", runOptions.cdiSpecDir, _("CDI spec directory"))
-      ->delimiter(',')
-      ->capture_default_str()
-      ->allow_extra_args(false);
-    cliRun->add_option("--device", runOptions.cdiDevices, _("Add CDI devices"))
-      ->delimiter(',')
-      ->allow_extra_args(false);
+    runOptions.addCdiOptions(*cliRun);
     const std::map<std::string, linglong::api::types::v1::DeviceOption> deviceOptionMap = {
         { "passthru", linglong::api::types::v1::DeviceOption::Passthru },
     };
@@ -469,6 +449,7 @@ void addAnalyzeCommand(CLI::App &commandParser,
 {
     auto *cliAnalyze = commandParser.add_subcommand("analyze", _("Analyze installed applications"))
                          ->group(group)
+                         ->fallthrough()
                          ->usage(_("Usage: ll-cli analyze SUBCOMMAND [OPTIONS]"));
     cliAnalyze->require_subcommand(1);
 
@@ -527,6 +508,7 @@ void addPruneCommand(CLI::App &commandParser, const std::string &group)
 {
     commandParser.add_subcommand("prune", _("Remove the unused base or runtime"))
       ->group(group)
+      ->fallthrough()
       ->usage(_("Usage: ll-cli prune [OPTIONS]"));
 }
 
@@ -540,6 +522,7 @@ void addInspectCommand(CLI::App &commandParser,
         .add_subcommand("inspect",
                         _("Display the inspect information of the installed application"))
         ->group(group)
+        ->fallthrough()
         ->usage(_("Usage: ll-cli inspect SUBCOMMAND [OPTIONS]"));
 
     cliInspect->require_subcommand(1);
@@ -566,6 +549,18 @@ void addInspectCommand(CLI::App &commandParser,
       ->add_option("-m, --module",
                    inspectOptions.module,
                    _("Specify the module type (binary or develop). Only works when type is layer"))
+      ->check(validatorString);
+
+    auto *cliInspectRemoteInfo = cliInspect->add_subcommand(
+      "remote-info",
+      _("Display package information fetched from the remote repository"));
+    cliInspectRemoteInfo->usage(_("Usage: ll-cli inspect remote-info [OPTIONS] REF"));
+    cliInspectRemoteInfo
+      ->add_option("REF", inspectOptions.appid, _("Specify the application reference"))
+      ->required()
+      ->check(validatorString);
+    cliInspectRemoteInfo->add_option("--repo", inspectOptions.repo, _("Specify the repo"))
+      ->type_name("REPO")
       ->check(validatorString);
 }
 
@@ -609,7 +604,8 @@ You can report bugs to the linyaps team under this project: https://github.com/O
     GlobalOptions globalOptions{ .verbose = 0, .noProgress = false };
     commandParser.add_flag("-v,--verbose",
                            globalOptions.verbose,
-                           _("Show debug info; repeat to enable backtrace"));
+                           _("Increase debugging verbosity; repeatable.\n"
+                             "-v outputs debug information; -vv also enables backtrace"));
     commandParser.add_flag("--no-progress",
                            globalOptions.noProgress,
                            _("Don't output progress information"));
@@ -664,9 +660,10 @@ You can report bugs to the linyaps team under this project: https://github.com/O
     // print version if --version flag is set
     if (*versionFlag) {
         if (*jsonFlag) {
-            std::cout << nlohmann::json{ { "version", LINGLONG_VERSION_FULL } } << std::endl;
+            std::cout << nlohmann::json{ { "version", linglong::common::versionFull() } }
+                      << std::endl;
         } else {
-            std::cout << _("linyaps CLI version ") << LINGLONG_VERSION_FULL << std::endl;
+            std::cout << _("linyaps CLI version ") << linglong::common::versionFull() << std::endl;
         }
         return 0;
     }

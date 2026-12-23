@@ -14,6 +14,7 @@
 #pragma once
 
 #include <optional>
+#include <variant>
 #include <nlohmann/json.hpp>
 #include "linglong/api/types/v1/helper.hpp"
 
@@ -26,6 +27,7 @@
 #include "linglong/api/types/v1/TaskState.hpp"
 #include "linglong/api/types/v1/State.hpp"
 #include "linglong/api/types/v1/RuntimeConfigure.hpp"
+#include "linglong/api/types/v1/Device.hpp"
 #include "linglong/api/types/v1/RunContextConfig.hpp"
 #include "linglong/api/types/v1/RepositoryCache.hpp"
 #include "linglong/api/types/v1/RepositoryCacheMergedItem.hpp"
@@ -66,8 +68,14 @@
 #include "linglong/api/types/v1/CommonResult.hpp"
 #include "linglong/api/types/v1/CommonOptions.hpp"
 #include "linglong/api/types/v1/CliContainer.hpp"
+#include "linglong/api/types/v1/CdiDeviceRequest.hpp"
 #include "linglong/api/types/v1/CdiDeviceEntry.hpp"
 #include "linglong/api/types/v1/CdiSpec.hpp"
+#include "linglong/api/types/v1/BuilderProjectLock.hpp"
+#include "linglong/api/types/v1/BuilderSourceLockEntry.hpp"
+#include "linglong/api/types/v1/BuilderSourceLockResolved.hpp"
+#include "linglong/api/types/v1/BuilderProjectLockDependency.hpp"
+#include "linglong/api/types/v1/BuilderProjectLockDependencyResolved.hpp"
 #include "linglong/api/types/v1/BuilderProject.hpp"
 #include "linglong/api/types/v1/BuilderProjectSource.hpp"
 #include "linglong/api/types/v1/BuilderProjectPackage.hpp"
@@ -129,11 +137,29 @@ void to_json(json & j, const BuilderProjectSource & x);
 void from_json(const json & j, BuilderProject & x);
 void to_json(json & j, const BuilderProject & x);
 
+void from_json(const json & j, BuilderProjectLockDependencyResolved & x);
+void to_json(json & j, const BuilderProjectLockDependencyResolved & x);
+
+void from_json(const json & j, BuilderProjectLockDependency & x);
+void to_json(json & j, const BuilderProjectLockDependency & x);
+
+void from_json(const json & j, BuilderSourceLockResolved & x);
+void to_json(json & j, const BuilderSourceLockResolved & x);
+
+void from_json(const json & j, BuilderSourceLockEntry & x);
+void to_json(json & j, const BuilderSourceLockEntry & x);
+
+void from_json(const json & j, BuilderProjectLock & x);
+void to_json(json & j, const BuilderProjectLock & x);
+
 void from_json(const json & j, CdiSpec & x);
 void to_json(json & j, const CdiSpec & x);
 
 void from_json(const json & j, CdiDeviceEntry & x);
 void to_json(json & j, const CdiDeviceEntry & x);
+
+void from_json(const json & j, CdiDeviceRequest & x);
+void to_json(json & j, const CdiDeviceRequest & x);
 
 void from_json(const json & j, CliContainer & x);
 void to_json(json & j, const CliContainer & x);
@@ -281,7 +307,21 @@ void to_json(json & j, const State & x);
 
 void from_json(const json & j, Version & x);
 void to_json(json & j, const Version & x);
-
+}
+}
+}
+}
+namespace nlohmann {
+template <>
+struct adl_serializer<std::variant<linglong::api::types::v1::CdiDeviceRequest, std::string>> {
+static void from_json(const json & j, std::variant<linglong::api::types::v1::CdiDeviceRequest, std::string> & x);
+static void to_json(json & j, const std::variant<linglong::api::types::v1::CdiDeviceRequest, std::string> & x);
+};
+}
+namespace linglong {
+namespace api {
+namespace types {
+namespace v1 {
 inline void from_json(const json & j, ApplicationConfigurationPermissionsBind& x) {
 x.destination = j.at("destination").get<std::string>();
 x.source = j.at("source").get<std::string>();
@@ -558,6 +598,63 @@ j["strip"] = x.strip;
 j["version"] = x.version;
 }
 
+inline void from_json(const json & j, BuilderProjectLockDependencyResolved& x) {
+x.modules = j.at("modules").get<std::vector<std::string>>();
+x.reference = j.at("reference").get<std::string>();
+}
+
+inline void to_json(json & j, const BuilderProjectLockDependencyResolved & x) {
+j = json::object();
+j["modules"] = x.modules;
+j["reference"] = x.reference;
+}
+
+inline void from_json(const json & j, BuilderProjectLockDependency& x) {
+x.requested = j.at("requested").get<std::string>();
+x.resolved = j.at("resolved").get<BuilderProjectLockDependencyResolved>();
+x.type = j.at("type").get<std::string>();
+}
+
+inline void to_json(json & j, const BuilderProjectLockDependency & x) {
+j = json::object();
+j["requested"] = x.requested;
+j["resolved"] = x.resolved;
+j["type"] = x.type;
+}
+
+inline void from_json(const json & j, BuilderSourceLockResolved& x) {
+x.hash = j.at("hash").get<std::string>();
+}
+
+inline void to_json(json & j, const BuilderSourceLockResolved & x) {
+j = json::object();
+j["hash"] = x.hash;
+}
+
+inline void from_json(const json & j, BuilderSourceLockEntry& x) {
+x.resolved = j.at("resolved").get<BuilderSourceLockResolved>();
+x.source = j.at("source").get<BuilderProjectSource>();
+}
+
+inline void to_json(json & j, const BuilderSourceLockEntry & x) {
+j = json::object();
+j["resolved"] = x.resolved;
+j["source"] = x.source;
+}
+
+inline void from_json(const json & j, BuilderProjectLock& x) {
+x.dependencies = j.at("dependencies").get<std::vector<BuilderProjectLockDependency>>();
+x.sources = j.at("sources").get<std::vector<BuilderSourceLockEntry>>();
+x.version = j.at("version").get<int64_t>();
+}
+
+inline void to_json(json & j, const BuilderProjectLock & x) {
+j = json::object();
+j["dependencies"] = x.dependencies;
+j["sources"] = x.sources;
+j["version"] = x.version;
+}
+
 inline void from_json(const json & j, CdiSpec& x) {
 x.checksum = j.at("checksum").get<std::string>();
 x.path = j.at("path").get<std::string>();
@@ -578,6 +675,17 @@ x.spec = j.at("spec").get<CdiSpec>();
 inline void to_json(json & j, const CdiDeviceEntry & x) {
 j = json::object();
 j["kind"] = x.kind;
+j["name"] = x.name;
+j["spec"] = x.spec;
+}
+
+inline void from_json(const json & j, CdiDeviceRequest& x) {
+x.name = j.at("name").get<std::string>();
+x.spec = j.at("spec").get<std::string>();
+}
+
+inline void to_json(json & j, const CdiDeviceRequest & x) {
+j = json::object();
 j["name"] = x.name;
 j["spec"] = x.spec;
 }
@@ -1316,7 +1424,7 @@ j["version"] = x.version;
 
 inline void from_json(const json & j, RuntimeConfigure& x) {
 x.deviceMode = get_stack_optional<std::vector<DeviceOption>>(j, "device_mode");
-x.devices = get_stack_optional<std::vector<std::string>>(j, "devices");
+x.devices = get_stack_optional<std::vector<Device>>(j, "devices");
 x.disableXdp = get_stack_optional<bool>(j, "disable_xdp");
 x.enableAtspi = get_stack_optional<bool>(j, "enable_atspi");
 x.enablePipewire = get_stack_optional<bool>(j, "enable_pipewire");
@@ -1434,7 +1542,14 @@ x.applicationConfigurationPermissions = get_stack_optional<ApplicationConfigurat
 x.applicationPermissionsRequest = get_stack_optional<ApplicationPermissionsRequest>(j, "ApplicationPermissionsRequest");
 x.builderConfig = get_stack_optional<BuilderConfig>(j, "BuilderConfig");
 x.builderProject = get_stack_optional<BuilderProject>(j, "BuilderProject");
+x.builderProjectLock = get_stack_optional<BuilderProjectLock>(j, "BuilderProjectLock");
+x.builderProjectLockDependency = get_stack_optional<BuilderProjectLockDependency>(j, "BuilderProjectLockDependency");
+x.builderProjectLockDependencyResolved = get_stack_optional<BuilderProjectLockDependencyResolved>(j, "BuilderProjectLockDependencyResolved");
+x.builderProjectSource = get_stack_optional<BuilderProjectSource>(j, "BuilderProjectSource");
+x.builderSourceLockEntry = get_stack_optional<BuilderSourceLockEntry>(j, "BuilderSourceLockEntry");
+x.builderSourceLockResolved = get_stack_optional<BuilderSourceLockResolved>(j, "BuilderSourceLockResolved");
 x.cdiDeviceEntry = get_stack_optional<CdiDeviceEntry>(j, "CDIDeviceEntry");
+x.cdiDeviceRequest = get_stack_optional<CdiDeviceRequest>(j, "CdiDeviceRequest");
 x.cliContainer = get_stack_optional<CliContainer>(j, "CLIContainer");
 x.commonOptions = get_stack_optional<CommonOptions>(j, "CommonOptions");
 x.commonResult = get_stack_optional<CommonResult>(j, "CommonResult");
@@ -1499,8 +1614,29 @@ j["BuilderConfig"] = x.builderConfig;
 if (x.builderProject) {
 j["BuilderProject"] = x.builderProject;
 }
+if (x.builderProjectLock) {
+j["BuilderProjectLock"] = x.builderProjectLock;
+}
+if (x.builderProjectLockDependency) {
+j["BuilderProjectLockDependency"] = x.builderProjectLockDependency;
+}
+if (x.builderProjectLockDependencyResolved) {
+j["BuilderProjectLockDependencyResolved"] = x.builderProjectLockDependencyResolved;
+}
+if (x.builderProjectSource) {
+j["BuilderProjectSource"] = x.builderProjectSource;
+}
+if (x.builderSourceLockEntry) {
+j["BuilderSourceLockEntry"] = x.builderSourceLockEntry;
+}
+if (x.builderSourceLockResolved) {
+j["BuilderSourceLockResolved"] = x.builderSourceLockResolved;
+}
 if (x.cdiDeviceEntry) {
 j["CDIDeviceEntry"] = x.cdiDeviceEntry;
+}
+if (x.cdiDeviceRequest) {
+j["CdiDeviceRequest"] = x.cdiDeviceRequest;
 }
 if (x.cliContainer) {
 j["CLIContainer"] = x.cliContainer;
@@ -1641,7 +1777,7 @@ j["XDGDirectoryPermissions"] = x.xdgDirectoryPermissions;
 
 inline void from_json(const json & j, DeviceOption & x) {
 if (j == "passthru") x = DeviceOption::Passthru;
-else { throw std::runtime_error("Cannot deserialize to enumeration \"DeviceOption\""); }
+else { throw std::runtime_error("Input JSON does not conform to schema!"); }
 }
 
 inline void to_json(json & j, const DeviceOption & x) {
@@ -1657,7 +1793,7 @@ else if (j == "Install") x = InteractionMessageType::Install;
 else if (j == "Uninstall") x = InteractionMessageType::Uninstall;
 else if (j == "Unknown") x = InteractionMessageType::Unknown;
 else if (j == "Upgrade") x = InteractionMessageType::Upgrade;
-else { throw std::runtime_error("Cannot deserialize to enumeration \"InteractionMessageType\""); }
+else { throw std::runtime_error("Input JSON does not conform to schema!"); }
 }
 
 inline void to_json(json & j, const InteractionMessageType & x) {
@@ -1679,7 +1815,7 @@ else if (j == "Processing") x = State::Processing;
 else if (j == "Queued") x = State::Queued;
 else if (j == "Succeed") x = State::Succeed;
 else if (j == "Unknown") x = State::Unknown;
-else { throw std::runtime_error("Cannot deserialize to enumeration \"State\""); }
+else { throw std::runtime_error("Input JSON does not conform to schema!"); }
 }
 
 inline void to_json(json & j, const State & x) {
@@ -1697,7 +1833,7 @@ default: throw std::runtime_error("Unexpected value in enumeration \"State\": " 
 
 inline void from_json(const json & j, Version & x) {
 if (j == "1") x = Version::The1;
-else { throw std::runtime_error("Cannot deserialize to enumeration \"Version\""); }
+else { throw std::runtime_error("Input JSON does not conform to schema!"); }
 }
 
 inline void to_json(json & j, const Version & x) {
@@ -1707,6 +1843,27 @@ default: throw std::runtime_error("Unexpected value in enumeration \"Version\": 
 }
 }
 }
+}
+}
+}
+namespace nlohmann {
+inline void adl_serializer<std::variant<linglong::api::types::v1::CdiDeviceRequest, std::string>>::from_json(const json & j, std::variant<linglong::api::types::v1::CdiDeviceRequest, std::string> & x) {
+if (j.is_string())
+x = j.get<std::string>();
+else if (j.is_object())
+x = j.get<linglong::api::types::v1::CdiDeviceRequest>();
+else throw std::runtime_error("Could not deserialise!");
+}
+
+inline void adl_serializer<std::variant<linglong::api::types::v1::CdiDeviceRequest, std::string>>::to_json(json & j, const std::variant<linglong::api::types::v1::CdiDeviceRequest, std::string> & x) {
+switch (x.index()) {
+case 0:
+j = std::get<linglong::api::types::v1::CdiDeviceRequest>(x);
+break;
+case 1:
+j = std::get<std::string>(x);
+break;
+default: throw std::runtime_error("Input JSON does not conform to schema!");
 }
 }
 }

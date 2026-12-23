@@ -1,3 +1,6 @@
+---
+description: "常见运行问题：/usr/share 读取失败、缺字体库、runtime 内容、Qt/DTK 依赖等"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 
@@ -80,7 +83,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 
 18. uab离线包格式在 Debian、Ubuntu 下输入法无法使用？
 
-    建议安装 `fictx`输入法后体验。
+    建议安装 `fcitx` 输入法后体验。
 
 19. 怎么知道容器环境中安装了哪些包？
 
@@ -88,4 +91,4 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 
 20. 应用启动后，为什么不显示应用托盘？
 
-    这可能是由应用注册托盘使用了相同的服务名，按照 KDE/freedesktop StatusNotifierItem 规范应用注册服务名为 org.kdeStatusNotifierItem-`<process id>`-`<instance number>`，在如意玲珑应用中，应用运行时的 pid 为19，可以通过以下命令查看是否有注册过的服务，`dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.StatusNotifierItem-19-1`，如果存在 `boolean true` 说明服务被注册过。
+    这可能是由应用注册托盘使用了相同的服务名，按照 KDE/freedesktop StatusNotifierItem 规范应用注册服务名为 org.kde.StatusNotifierItem-`<process id>`-`<instance number>`，在如意玲珑应用中，应用运行时的 pid 为19，可以通过以下命令查看是否有注册过的服务，`dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.StatusNotifierItem-19-1`，如果存在 `boolean true` 说明服务被注册过。

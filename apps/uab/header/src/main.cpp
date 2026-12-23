@@ -98,7 +98,7 @@ std::size_t getChunkSize(std::size_t bundleSize) noexcept
 
     std::size_t block_size{ 0 };
     struct statvfs fs_info{};
-    if (statvfs(".", &fs_info) > 0) {
+    if (statvfs(".", &fs_info) == 0) {
         block_size = fs_info.f_bsize;
     }
 

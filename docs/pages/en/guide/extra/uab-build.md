@@ -1,3 +1,6 @@
+---
+description: "Creating a runnable UAB file from a Linglong project: the config files you need"
+---
 # uab Build
 
 Creating a runnable uab file from a Linyaps-oriented project requires the following configuration files:

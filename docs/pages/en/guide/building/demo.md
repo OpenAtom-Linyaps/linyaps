@@ -1,3 +1,6 @@
+---
+description: "A section-by-section walkthrough of the package info, dependencies, sources, and build config in linglong.yaml"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

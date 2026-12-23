@@ -36,6 +36,10 @@ public:
 
     std::string str() const { return coutStream_.str() + cerrStream_.str(); }
 
+    std::string out() const { return coutStream_.str(); }
+
+    std::string err() const { return cerrStream_.str(); }
+
 private:
     std::ostringstream coutStream_;
     std::ostringstream cerrStream_;
@@ -76,6 +80,39 @@ TEST(CLIPrinter, PrintErr)
     EXPECT_THAT(out, ::testing::HasSubstr("boom"));
 }
 
+TEST(CLIPrinter, PrintErrPermissionDeniedUsesSemanticCode)
+{
+    auto err =
+      linglong::utils::error::Error::Err("file.cpp",
+                                         42,
+                                         "trace",
+                                         "not authorized by polkit",
+                                         linglong::utils::error::ErrorCode::PermissionDenied);
+    CaptureStdout capture;
+    linglong::cli::CLIPrinter printer;
+    printer.printErr(err);
+    auto out = capture.str();
+    EXPECT_THAT(out, ::testing::HasSubstr("Error PermissionDenied"));
+    EXPECT_THAT(out, ::testing::HasSubstr("not authorized by polkit"));
+    EXPECT_THAT(out, ::testing::Not(::testing::HasSubstr("Error 2:")));
+}
+
+TEST(CLIPrinter, PrintErrCanceledUsesSemanticCode)
+{
+    auto err = linglong::utils::error::Error::Err("file.cpp",
+                                                  42,
+                                                  "trace",
+                                                  "canceled by user",
+                                                  linglong::utils::error::ErrorCode::Canceled);
+    CaptureStdout capture;
+    linglong::cli::CLIPrinter printer;
+    printer.printErr(err);
+    auto out = capture.str();
+    EXPECT_THAT(out, ::testing::HasSubstr("Error Canceled"));
+    EXPECT_THAT(out, ::testing::HasSubstr("canceled by user"));
+    EXPECT_THAT(out, ::testing::Not(::testing::HasSubstr("Error 1:")));
+}
+
 TEST(CLIPrinter, PrintPackage)
 {
     auto pkg = makePackage("org.deepin.demo", "Demo", "1.0.0", "stable", "binary", "a demo app");
@@ -113,7 +150,7 @@ TEST(CLIPrinter, PrintSearchResultEmpty)
     EXPECT_THAT(capture.str(), ::testing::HasSubstr("No packages"));
 }
 
-TEST(CLIPrinter, PrintSearchResultSorts)
+TEST(CLIPrinter, PrintSearchResultPreservesInputOrder)
 {
     auto older = makePackage("org.deepin.a", "A", "1.0.0", "stable", "binary", "older");
     auto newer = makePackage("org.deepin.a", "A", "2.0.0", "stable", "binary", "newer");
@@ -124,8 +161,8 @@ TEST(CLIPrinter, PrintSearchResultSorts)
       { "repo1", { older, newer } },
     });
     auto out = capture.str();
-    // newer version (2.0.0) must be printed before older (1.0.0)
-    EXPECT_LT(out.find("2.0.0"), out.find("1.0.0"));
+    // Printers must format the given order and never reorder it.
+    EXPECT_LT(out.find("1.0.0"), out.find("2.0.0"));
 }
 
 TEST(CLIPrinter, PrintPruneResultEmpty)
@@ -239,6 +276,60 @@ TEST(CLIPrinter, PrintUpgradeList)
     EXPECT_THAT(out, ::testing::HasSubstr("2.0.0"));
 }
 
+TEST(CLIPrinter, PrintUpgradeListColumnWidthsIndependentOfItemCount)
+{
+    UpgradeListResult item;
+    item.id = "org.deepin.demo";
+    item.oldVersion = "1.0.0.123";
+    item.newVersion = "2.0.0.456";
+
+    for (const auto count : { 1, 100 }) {
+        SCOPED_TRACE(count);
+        CaptureStdout capture;
+        linglong::cli::CLIPrinter printer;
+        std::vector<UpgradeListResult> list(count, item);
+        printer.printUpgradeList(list);
+
+        std::istringstream output(capture.out());
+        std::string line;
+        ASSERT_TRUE(std::getline(output, line)); // Skip the translated header.
+        for (int i = 0; i < count; ++i) {
+            ASSERT_TRUE(std::getline(output, line));
+            ASSERT_EQ(line, item.id + "  " + item.oldVersion + "  " + item.newVersion);
+        }
+        EXPECT_FALSE(std::getline(output, line));
+    }
+}
+
+TEST(CLIPrinter, PrintUpgradeListPadsToLongestValues)
+{
+    UpgradeListResult longest;
+    longest.id = "org.deepin.longest";
+    longest.oldVersion = "1.0.0.123";
+    longest.newVersion = "2.0.0.456";
+    UpgradeListResult shortest;
+    shortest.id = "org.demo";
+    shortest.oldVersion = "1.0";
+    shortest.newVersion = "2.0";
+
+    CaptureStdout capture;
+    linglong::cli::CLIPrinter printer;
+    std::vector<UpgradeListResult> list{ longest, shortest };
+    printer.printUpgradeList(list);
+
+    std::istringstream output(capture.out());
+    std::string line;
+    ASSERT_TRUE(std::getline(output, line)); // Skip the translated header.
+    for (const auto &item : list) {
+        ASSERT_TRUE(std::getline(output, line));
+        EXPECT_EQ(line,
+                  item.id + std::string(longest.id.size() - item.id.size() + 2, ' ')
+                    + item.oldVersion
+                    + std::string(longest.oldVersion.size() - item.oldVersion.size() + 2, ' ')
+                    + item.newVersion);
+    }
+}
+
 TEST(CLIPrinter, PrintInspect)
 {
     InspectResult result;
@@ -315,6 +406,15 @@ TEST(CLIPrinter, FinishProgressClearsOnlyAnActiveProgressLine)
     EXPECT_EQ(capture.str(), output);
 }
 
+TEST(CLIPrinter, PrintMessageGoesToStderr)
+{
+    CaptureStdout capture;
+    linglong::cli::CLIPrinter printer;
+    printer.printMessage("hi");
+    EXPECT_THAT(capture.out(), ::testing::IsEmpty());
+    EXPECT_THAT(capture.err(), ::testing::HasSubstr("hi"));
+}
+
 // ---------------------------------------------------------------- JSONPrinter
 
 class JSONPrinterTest : public ::testing::Test
@@ -358,11 +458,16 @@ TEST_F(JSONPrinterTest, PrintPackagesDisplay)
 
 TEST_F(JSONPrinterTest, PrintSearchResult)
 {
-    auto pkg = makePackage("org.deepin.demo", "Demo", "1.0.0", "stable", "binary", "a demo app");
+    auto older = makePackage("org.deepin.demo", "Demo", "1.0.0", "stable", "binary", "older");
+    auto newer = makePackage("org.deepin.demo", "Demo", "2.0.0", "stable", "binary", "newer");
     CaptureStdout capture;
-    printer.printSearchResult(
-      std::map<std::string, std::vector<PackageInfoV2>>{ { "repo1", { pkg } } });
-    EXPECT_THAT(capture.str(), ::testing::HasSubstr("org.deepin.demo"));
+    printer.printSearchResult(std::map<std::string, std::vector<PackageInfoV2>>{
+      { "repo1", { older, newer } },
+    });
+    auto out = capture.str();
+    EXPECT_THAT(out, ::testing::HasSubstr("org.deepin.demo"));
+    // Printers must format the given order and never reorder it.
+    EXPECT_LT(out.find("\"version\":\"1.0.0\""), out.find("\"version\":\"2.0.0\""));
 }
 
 TEST_F(JSONPrinterTest, PrintPruneResult)
@@ -484,7 +589,9 @@ TEST_F(JSONPrinterTest, PrintMessage)
 {
     CaptureStdout capture;
     printer.printMessage("hi");
-    EXPECT_THAT(capture.str(), ::testing::HasSubstr("hi"));
+    EXPECT_THAT(capture.out(), ::testing::IsEmpty());
+    EXPECT_THAT(capture.err(), ::testing::HasSubstr("hi"));
+    EXPECT_THAT(capture.err(), ::testing::HasSubstr("\"message\""));
 }
 
 } // namespace

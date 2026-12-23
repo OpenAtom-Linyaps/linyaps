@@ -1,3 +1,6 @@
+---
+description: "ll-cli-kill - Stop running applications"
+---
 % ll-cli-kill 1
 
 ## NAME

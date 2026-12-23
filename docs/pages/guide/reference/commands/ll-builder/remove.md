@@ -1,3 +1,6 @@
+---
+description: "ll-builder-remove - 删除已构建的应用程序"
+---
 % ll-builder-remove 1
 
 ## NAME

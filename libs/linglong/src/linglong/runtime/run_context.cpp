@@ -4,6 +4,7 @@
 
 #include "linglong/runtime/run_context.h"
 
+#include "linglong/builder/project_lock.h"
 #include "linglong/cdi/cdi.h"
 #include "linglong/cli/cli.h"
 #include "linglong/common/display.h"
@@ -14,11 +15,10 @@
 #include "linglong/runtime/overlayfs_driver.h"
 #include "linglong/utils/log/log.h"
 
-#include <fmt/ranges.h>
-
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <map>
 #include <utility>
 
 namespace linglong::runtime {
@@ -59,34 +59,6 @@ std::optional<std::string> timezoneFromPath(const std::filesystem::path &path,
     return relative.string();
 }
 
-utils::error::Result<std::vector<api::types::v1::CdiDeviceEntry>>
-filterCDIDevices(const std::vector<api::types::v1::CdiDeviceEntry> &allDevices,
-                 const std::vector<std::string> &requestedDevices)
-{
-    LINGLONG_TRACE(fmt::format("filter CDI devices {}", fmt::join(requestedDevices, ", ")));
-
-    std::vector<api::types::v1::CdiDeviceEntry> result;
-    for (const auto &deviceStr : requestedDevices) {
-        auto device = common::strings::split(deviceStr, '=');
-        if (device.size() != 2) {
-            return LINGLONG_ERR(fmt::format("invalid device format: {}", deviceStr));
-        }
-
-        auto entry = std::find_if(allDevices.begin(),
-                                  allDevices.end(),
-                                  [&device](const api::types::v1::CdiDeviceEntry &entry) {
-                                      return entry.kind == device[0] && entry.name == device[1];
-                                  });
-        if (entry == allDevices.end()) {
-            return LINGLONG_ERR(fmt::format("device not found: {}", deviceStr));
-        }
-
-        result.emplace_back(*entry);
-    }
-
-    return result;
-}
-
 } // namespace
 
 RunContext::~RunContext() = default;
@@ -111,7 +83,6 @@ auto ResolveOptions::applyCliRunOptions(const cli::RunOptions &options)
     LINGLONG_TRACE("apply cli run options to resolve options");
 
     this->baseRef = options.base;
-    this->cdiSpecDirs = options.cdiSpecDir;
     this->runtimeRef = options.runtime;
     if (!options.extensions.empty()) {
         this->extensionRefs = options.extensions;
@@ -124,59 +95,15 @@ auto ResolveOptions::applyOptions(
   const std::optional<api::types::v1::RuntimeConfigure> &runtimeConfig,
   const cli::RunOptions &options) -> utils::error::Result<void>
 {
-    LINGLONG_TRACE("apply runtime config and cli run options to resolve options");
+    LINGLONG_TRACE("apply runtime config and CLI options");
 
     if (runtimeConfig) {
-        auto result = this->applyRuntimeConfig(*runtimeConfig);
-        if (!result) {
-            return LINGLONG_ERR(result);
+        auto applied = this->applyRuntimeConfig(*runtimeConfig);
+        if (!applied) {
+            return LINGLONG_ERR(applied);
         }
     }
-
-    auto result = this->applyCliRunOptions(options);
-    if (!result) {
-        return LINGLONG_ERR(result);
-    }
-
-    this->cdiDevices.reset();
-    std::optional<std::vector<std::string>> requestedCDIDevices;
-    if (!options.cdiDevices.empty()) {
-        requestedCDIDevices = options.cdiDevices;
-    } else if (runtimeConfig && runtimeConfig->devices) {
-        requestedCDIDevices = runtimeConfig->devices;
-    }
-
-    if (requestedCDIDevices && requestedCDIDevices->empty()) {
-        this->cdiDevices = std::vector<api::types::v1::CdiDeviceEntry>{};
-        return LINGLONG_OK;
-    }
-
-    auto allCDIDevices = cdi::getCDIDevices(this->cdiSpecDirs, std::nullopt);
-    if (!allCDIDevices) {
-        return LINGLONG_ERR(allCDIDevices);
-    }
-
-    if (requestedCDIDevices) {
-        auto devices = filterCDIDevices(*allCDIDevices, *requestedCDIDevices);
-        if (!devices) {
-            return LINGLONG_ERR(devices);
-        }
-        this->cdiDevices = std::move(*devices);
-        return LINGLONG_OK;
-    }
-
-    auto nvidiaAllDevice =
-      std::find_if(allCDIDevices->begin(),
-                   allCDIDevices->end(),
-                   [](const api::types::v1::CdiDeviceEntry &device) {
-                       return device.kind == "nvidia.com/gpu" && device.name == "all";
-                   });
-    if (nvidiaAllDevice != allCDIDevices->end()) {
-        LogD("{}={} detected", nvidiaAllDevice->kind, nvidiaAllDevice->name);
-        this->cdiDevices = std::vector<api::types::v1::CdiDeviceEntry>{ *nvidiaAllDevice };
-    }
-
-    return LINGLONG_OK;
+    return this->applyCliRunOptions(options);
 }
 
 utils::error::Result<void> RunContext::resolve(const linglong::package::Reference &runnable,
@@ -287,22 +214,24 @@ utils::error::Result<void> RunContext::resolve(const linglong::package::Referenc
         }
     }
 
-    auto overlayRet = resolveOverlayMode();
-    if (!overlayRet) {
-        return LINGLONG_ERR("failed to resolve overlayfs mode", overlayRet);
-    }
+    if (opts.resolveRuntimeEnvironment) {
+        auto overlayRet = resolveOverlayMode();
+        if (!overlayRet) {
+            return LINGLONG_ERR("failed to resolve overlayfs mode", overlayRet);
+        }
 
-    auto timezoneRet = resolveTimeZone();
-    if (!timezoneRet) {
-        return LINGLONG_ERR("failed to resolve timezone", timezoneRet);
-    }
+        auto timezoneRet = resolveTimeZone();
+        if (!timezoneRet) {
+            return LINGLONG_ERR("failed to resolve timezone", timezoneRet);
+        }
 
-    auto networkConfRet = resolveNetworkConf();
-    if (!networkConfRet) {
-        return LINGLONG_ERR("failed to resolve network configuration", networkConfRet);
-    }
+        auto networkConfRet = resolveNetworkConf();
+        if (!networkConfRet) {
+            return LINGLONG_ERR("failed to resolve network configuration", networkConfRet);
+        }
 
-    resolveHostDynamic();
+        resolveHostDynamic();
+    }
 
     if (opts.cdiDevices) {
         contextCfg.cdiDevices = opts.cdiDevices.value();
@@ -319,7 +248,8 @@ utils::error::Result<void> RunContext::resolve(const linglong::package::Referenc
 }
 
 utils::error::Result<void> RunContext::resolve(const api::types::v1::BuilderProject &target,
-                                               const std::filesystem::path &buildOutput)
+                                               const std::filesystem::path &buildOutput,
+                                               const api::types::v1::BuilderProjectLock &lock)
 {
     LINGLONG_TRACE("resolve RunContext from builder project " + target.package.id);
 
@@ -339,41 +269,38 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::BuilderProj
         return LINGLONG_ERR("can't resolve run context from package kind " + target.package.kind);
     }
 
-    auto base = target.base;
-    if (target.runtime) {
-        auto runtimeFuzzyRef = package::FuzzyReference::parse(*target.runtime);
-        if (!runtimeFuzzyRef) {
-            return LINGLONG_ERR(runtimeFuzzyRef);
+    const auto base =
+      std::find_if(lock.dependencies.begin(), lock.dependencies.end(), [](const auto &entry) {
+          return entry.type == "base";
+      });
+    if (base == lock.dependencies.end()) {
+        return LINGLONG_ERR("project lock base dependency is missing");
+    }
+
+    const auto runtime =
+      std::find_if(lock.dependencies.begin(), lock.dependencies.end(), [](const auto &entry) {
+          return entry.type == "runtime";
+      });
+    if (runtime != lock.dependencies.end()) {
+        auto ref = builder::lockedDependencyReference(*runtime);
+        if (!ref) {
+            return LINGLONG_ERR("invalid locked runtime reference", ref);
         }
 
-        auto ref = repo.clearReferenceLocal(*runtimeFuzzyRef, true);
-        if (!ref) {
-            return LINGLONG_ERR("ref doesn't exist " + runtimeFuzzyRef->toString());
-        }
         auto res = RuntimeLayer::create(std::move(ref).value(), *this);
         if (!res) {
             return LINGLONG_ERR(res);
         }
         runtimeLayer = std::move(res).value();
-
-        if (!base) {
-            base = runtimeLayer->getCachedItem().info.base;
-        }
+    } else {
+        runtimeLayer.reset();
     }
 
-    if (!base) {
-        return LINGLONG_ERR("at least one of base or runtime must be specified");
-    }
-
-    auto baseFuzzyRef = package::FuzzyReference::parse(*base);
-    if (!baseFuzzyRef) {
-        return LINGLONG_ERR(baseFuzzyRef);
-    }
-
-    auto ref = repo.clearReferenceLocal(*baseFuzzyRef, true);
+    auto ref = builder::lockedDependencyReference(*base);
     if (!ref) {
-        return LINGLONG_ERR(ref);
+        return LINGLONG_ERR("invalid locked base reference", ref);
     }
+
     auto res = RuntimeLayer::create(std::move(ref).value(), *this);
     if (!res) {
         return LINGLONG_ERR(res);
@@ -390,9 +317,17 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::BuilderProj
         return LINGLONG_ERR("failed to resolve network configuration", networkConfRet);
     }
 
-    resolveHostDynamic();
+    // Build containers must not carry host runtime mounts. Reset any value left by a
+    // previous resolve; leaving hostDynamic unset also keeps normalizeContainerRootfs
+    // from pre-creating host-only mount points.
+    contextCfg.hostDynamic.reset();
 
-    return resolveLayer(false, {});
+    return resolveLayer(false,
+                        {},
+                        base->resolved.modules,
+                        runtime != lock.dependencies.end()
+                          ? std::make_optional(runtime->resolved.modules)
+                          : std::nullopt);
 }
 
 utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextConfig &config)
@@ -606,8 +541,11 @@ utils::error::Result<void> RunContext::setupCDIDevices(generator::ContainerCfgBu
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> RunContext::resolveLayer(bool depsExcludeDev,
-                                                    const std::vector<std::string> &appModules)
+utils::error::Result<void>
+RunContext::resolveLayer(bool depsExcludeDev,
+                         const std::vector<std::string> &appModules,
+                         const std::optional<std::vector<std::string>> &baseModules,
+                         const std::optional<std::vector<std::string>> &runtimeModules)
 {
     LINGLONG_TRACE("resolve layers");
 
@@ -615,7 +553,7 @@ utils::error::Result<void> RunContext::resolveLayer(bool depsExcludeDev,
     if (depsExcludeDev) {
         depsExcludeModules = std::vector<std::string>{ "develop" };
     }
-    auto ref = baseLayer->resolveLayer(std::nullopt, depsExcludeModules);
+    auto ref = baseLayer->resolveLayer(baseModules, depsExcludeModules);
     if (!ref.has_value()) {
         return LINGLONG_ERR("failed to resolve base layer", ref);
     }
@@ -632,7 +570,7 @@ utils::error::Result<void> RunContext::resolveLayer(bool depsExcludeDev,
     }
 
     if (runtimeLayer) {
-        auto ref = runtimeLayer->resolveLayer(std::nullopt, depsExcludeModules);
+        auto ref = runtimeLayer->resolveLayer(runtimeModules, depsExcludeModules);
         if (!ref.has_value()) {
             return LINGLONG_ERR("failed to resolve runtime layer", ref);
         }
@@ -848,15 +786,32 @@ void RunContext::resolveHostDynamic()
 {
     LINGLONG_TRACE("resolve host dynamic paths");
 
-    constexpr std::array<const char *, 0> paths{};
+    struct HostDynamicEntry
+    {
+        const char *path;
+        bool readOnly = true;
+    };
+
+    // Default host paths mounted into the container; kept local because
+    // resolveHostDynamic() is the only consumer of this table.
+    constexpr std::array<HostDynamicEntry, 7> hostDynamicPaths{ {
+      { "/etc/machine-id" },
+      // FIXME: support for host /etc/ssl, ref https://github.com/p11-glue/p11-kit
+      { "/usr/lib/locale" },
+      { "/usr/share/fonts" },
+      { "/usr/share/icons" },
+      { "/usr/share/themes" },
+      { "/var/cache/fontconfig" },
+      { "/usr/local/share/fonts" },
+    } };
 
     std::vector<api::types::v1::Mount> hostDynamic;
-    hostDynamic.reserve(paths.size());
-    for (const auto *rawPath : paths) {
+    hostDynamic.reserve(hostDynamicPaths.size());
+    for (const auto &entry : hostDynamicPaths) {
         hostDynamic.emplace_back(api::types::v1::Mount{
-          .destination = rawPath,
-          .options = std::vector<std::string>{ "rbind", "ro", "rslave" },
-          .source = rawPath,
+          .destination = entry.path,
+          .options = std::vector<std::string>{ "rbind", entry.readOnly ? "ro" : "rw", "rslave" },
+          .source = entry.path,
           .srcType = std::nullopt,
           .type = "bind",
         });

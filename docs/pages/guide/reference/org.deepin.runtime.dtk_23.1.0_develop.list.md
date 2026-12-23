@@ -1,3 +1,6 @@
+---
+description: "org.deepin.runtime.dtk 23.1.0 的开发期依赖包清单（含包名与版本号）"
+---
 # org.deepin.runtime.dtk 23.1.0 Develop Packages
 
 ```text

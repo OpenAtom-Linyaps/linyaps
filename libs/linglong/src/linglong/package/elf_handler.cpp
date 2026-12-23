@@ -8,6 +8,7 @@
 
 #include <byteswap.h>
 #include <endian.h>
+#include <fmt/format.h>
 #include <gelf.h>
 #include <libelf.h>
 

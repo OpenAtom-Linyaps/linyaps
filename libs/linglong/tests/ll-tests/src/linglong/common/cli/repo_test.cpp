@@ -193,6 +193,17 @@ TEST_F(RepoCommandTest, ShowUsesCallbackWithoutSaving)
     EXPECT_EQ(shownConfig->defaultRepo, "stable");
 }
 
+TEST_F(RepoCommandTest, UnknownAliasNamesTheRepoInError)
+{
+    parse("repo remove nosuchrepo");
+
+    auto ret = handle();
+
+    EXPECT_FALSE(ret.has_value());
+    EXPECT_NE(ret.error().message().find("nosuchrepo"), std::string::npos) << ret.error().message();
+    EXPECT_EQ(setConfigCalls, 0);
+}
+
 TEST_F(RepoCommandTest, ModifyReturnsError)
 {
     parse("repo modify https://example.com");
@@ -201,6 +212,47 @@ TEST_F(RepoCommandTest, ModifyReturnsError)
 
     EXPECT_FALSE(ret.has_value());
     EXPECT_EQ(setConfigCalls, 0);
+}
+
+TEST_F(RepoCommandTest, AcceptsGlobalOptionAfterSubcommand)
+{
+    // --json, -v/--verbose and --no-progress are declared on the root command,
+    // and fallthrough() lets them be written after a subcommand as well.
+    auto *jsonFlag = app.add_flag("--json");
+
+    ASSERT_NO_THROW(parse("repo show --json"));
+
+    auto ret = handle();
+
+    ASSERT_TRUE(ret.has_value()) << ret.error().message();
+    EXPECT_EQ(showConfigCalls, 1);
+    EXPECT_TRUE(jsonFlag->count() > 0);
+}
+
+TEST_F(RepoCommandTest, AcceptsGlobalOptionBetweenSubcommands)
+{
+    auto *jsonFlag = app.add_flag("--json");
+
+    ASSERT_NO_THROW(parse("repo --json show"));
+
+    auto ret = handle();
+
+    ASSERT_TRUE(ret.has_value()) << ret.error().message();
+    EXPECT_EQ(showConfigCalls, 1);
+    EXPECT_TRUE(jsonFlag->count() > 0);
+}
+
+TEST_F(RepoCommandTest, AcceptsVerboseFlagAfterSubcommand)
+{
+    int verbose{ 0 };
+    app.add_flag("-v,--verbose", verbose);
+
+    ASSERT_NO_THROW(parse("repo show -v"));
+
+    auto ret = handle();
+
+    ASSERT_TRUE(ret.has_value()) << ret.error().message();
+    EXPECT_EQ(verbose, 1);
 }
 
 } // namespace

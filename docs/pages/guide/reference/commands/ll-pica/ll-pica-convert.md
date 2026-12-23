@@ -1,3 +1,6 @@
+---
+description: "ll-pica-convert - 将 deb 包转换为玲珑包"
+---
 % ll-pica-convert 1
 
 ## NAME

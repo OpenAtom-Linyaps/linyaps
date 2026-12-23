@@ -1,3 +1,6 @@
+---
+description: "Unit testing with gtest; test code and data live in the project's test/ directory"
+---
 # Unit Testing
 
 Linyaps utilizes GoogleTest (gtest) as its unit testing framework. Simply include your test code and test data in the `test/` directory at the project root.

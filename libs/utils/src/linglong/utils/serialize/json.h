@@ -6,11 +6,8 @@
 
 #pragma once
 
-// NOTE: DO NOT REMOVE THIS HEADER, nlohmann::json need this header to lookup function 'from_json'
-#include "linglong/api/types/v1/Generators.hpp" // IWYU pragma: keep
 #include "linglong/utils/error/error.h"
 #include "nlohmann/json.hpp"
-#include "ocppi/runtime/config/types/Generators.hpp" // IWYU pragma: keep
 
 #include <fmt/format.h>
 
@@ -42,7 +39,7 @@ error::Result<T> LoadJSONFile(const std::filesystem::path &filePath) noexcept
     LINGLONG_TRACE(fmt::format("load json from {}", filePath.string()));
     std::ifstream file(filePath);
     if (!file.is_open()) {
-        return LINGLONG_ERR("failed to open file");
+        return LINGLONG_ERR(fmt::format("failed to open file {}", filePath.string()));
     }
 
     return LoadJSON<T>(file);

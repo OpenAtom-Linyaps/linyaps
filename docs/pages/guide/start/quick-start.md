@@ -1,3 +1,6 @@
+---
+description: "说明如何准备 ll-cli，以及搜索、安装和运行应用"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

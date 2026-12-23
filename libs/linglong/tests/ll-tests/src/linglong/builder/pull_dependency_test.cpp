@@ -6,27 +6,33 @@
 #include <gtest/gtest.h>
 
 #include "common/tempdir.h"
-#define private public
+#include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/builder/linglong_builder.h"
-#undef private
+#include "linglong/builder/source_cache.h"
+#include "linglong/builder/source_fetcher.h"
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/package/reference.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/repo/ostree_repo.h"
+#include "linglong/utils/env.h"
 #include "linglong/utils/error/error.h"
+#include "linglong/utils/file.h"
 #include "ocppi/cli/crun/Crun.hpp"
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 using namespace linglong;
 using ::testing::_;
-using ::testing::InSequence;
 using ::testing::Return;
 
 namespace {
+
+const auto currentArchitecture = package::Architecture::currentCPUArchitecture().toString();
 
 class MockRepo : public repo::OSTreeRepo
 {
@@ -54,6 +60,12 @@ public:
                 (const package::FuzzyReference &fuzzyRef),
                 (override, const, noexcept));
 
+    MOCK_METHOD(utils::error::Result<repo::RemotePackages>,
+                matchRemoteByPriority,
+                (const package::FuzzyReference &fuzzy,
+                 const std::optional<api::types::v1::Repo> &remoteRepo),
+                (override, const, noexcept));
+
     MOCK_METHOD(utils::error::Result<void>,
                 pull,
                 (service::Task & taskContext,
@@ -62,6 +74,11 @@ public:
                 (override, noexcept));
 
     MOCK_METHOD(utils::error::Result<void>, mergeModules, (), (override, const, noexcept));
+
+    MOCK_METHOD(std::vector<std::string>,
+                getModuleList,
+                (const package::Reference &ref),
+                (override, const, noexcept));
 
 private:
     static api::types::v1::RepoConfigV2 makeConfig()
@@ -77,6 +94,18 @@ private:
         return config;
     }
 };
+
+std::string lockedReference(const package::Reference &reference, bool explicitArchitecture = true)
+{
+    return reference.channel + ":" + reference.id + "/" + reference.version.toString() + "/"
+      + (explicitArchitecture ? reference.arch.toString() : "unknown");
+}
+
+std::string lockedReference(const utils::error::Result<package::Reference> &reference,
+                            bool explicitArchitecture = true)
+{
+    return lockedReference(*reference, explicitArchitecture);
+}
 
 auto layerCached()
 {
@@ -99,7 +128,7 @@ auto refWithRepo(package::Reference ref, std::string repoName = "stable")
 auto builderProject(std::optional<std::string> runtime = std::nullopt)
 {
     api::types::v1::BuilderProject project;
-    project.base = "org.deepin.base/23.0.0.0/x86_64";
+    project.base = "org.deepin.base/23.0.0.0/" + currentArchitecture;
     project.build = "";
     project.command = std::vector<std::string>{ "true" };
     project.package = api::types::v1::BuilderProjectPackage{
@@ -134,23 +163,163 @@ protected:
 
     void TearDown() override { m_repo.reset(); }
 
+    void expectCachedModule(const package::Reference &reference, const std::string &module)
+    {
+        EXPECT_CALL(*m_repo, getLayerDir(reference, module))
+          .WillRepeatedly([](const package::Reference &,
+                             const std::string &) -> utils::error::Result<package::LayerDir> {
+              return layerCached();
+          });
+    }
+
+    void expectFreshBase(const package::Reference &reference)
+    {
+        EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(reference));
+        EXPECT_CALL(*m_repo, clearReferenceLocal(_, false)).Times(0);
+        EXPECT_CALL(*m_repo, latestRemoteReference(_)).Times(0);
+        EXPECT_CALL(*m_repo, getLayerDir(reference, "binary")).WillOnce(Return(layerCached()));
+        expectCachedModule(reference, "develop");
+        EXPECT_CALL(*m_repo, getLayerItem(reference, _)).Times(0);
+        EXPECT_CALL(*m_repo, getModuleList(reference))
+          .WillOnce(Return(std::vector<std::string>{ "binary" }));
+        EXPECT_CALL(*m_repo, mergeModules()).WillOnce(Return(utils::error::Result<void>{}));
+    }
+
     TempDir m_tmpDir;
     std::unique_ptr<MockRepo> m_repo;
 };
 
+TEST_F(PullDependencyTest, GenerateAndUpdateCreateLockAfterResolvingDependencies)
+{
+    auto baseRef =
+      package::Reference::parse("main:org.deepin.base/23.0.0.0/" + currentArchitecture);
+    ASSERT_TRUE(baseRef) << baseRef.error().message();
+    for (const auto mode :
+         { builder::ProjectLockMode::Generate, builder::ProjectLockMode::Update }) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        TempDir workingDir;
+        builder::Builder builder(builderProject(),
+                                 workingDir.path(),
+                                 *m_repo,
+                                 containerBuilder(),
+                                 builderConfig());
+        builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+        builder.setBuildOptions(builder::BuilderBuildOptions{ .skipPullDepend = true });
+        utils::EnvironmentVariableGuard cache("LINGLONG_FETCH_CACHE",
+                                              (workingDir.path() / "cache").string());
+        if (mode == builder::ProjectLockMode::Update) {
+            std::ofstream(builder::projectLockPath(builder.projectYamlFile)) << "invalid old lock";
+        }
+
+        expectFreshBase(*baseRef);
+        auto result = builder.processProjectLock(mode);
+        ASSERT_TRUE(result) << result.error().message();
+        auto written = builder::readProjectLock(builder::projectLockPath(builder.projectYamlFile));
+        ASSERT_TRUE(written) << written.error().message();
+        EXPECT_TRUE(written->sources.empty());
+        ASSERT_EQ(written->dependencies.size(), 1);
+        EXPECT_EQ(written->dependencies.front().resolved.reference, lockedReference(baseRef));
+        testing::Mock::VerifyAndClearExpectations(m_repo.get());
+    }
+}
+
+TEST_F(PullDependencyTest, CrossBuildGeneratesAndUpdatesLock)
+{
+    auto base = package::Reference::parse("main:org.deepin.base/23.0.0.0/" + currentArchitecture);
+    ASSERT_TRUE(base);
+    for (const auto mode :
+         { builder::ProjectLockMode::Generate, builder::ProjectLockMode::Update }) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        TempDir workingDir;
+        auto project = builderProject();
+        project.package.architecture = "arm64";
+        project.base = "org.deepin.base/23.0.0.0";
+        builder::Builder builder(project,
+                                 workingDir.path(),
+                                 *m_repo,
+                                 containerBuilder(),
+                                 builderConfig());
+        builder.projectYamlFile = (workingDir.path() / "linglong.arm64.yaml").string();
+        builder.setBuildOptions(builder::BuilderBuildOptions{ .skipPullDepend = true });
+        utils::EnvironmentVariableGuard cache("LINGLONG_FETCH_CACHE",
+                                              (workingDir.path() / "cache").string());
+        if (mode == builder::ProjectLockMode::Update) {
+            const builder::LockedDependency oldBase{ *project.base,
+                                                     { { "binary" },
+                                                       "main:org.deepin.base/23.0.0.0" },
+                                                     "base" };
+            auto oldLock = builder::completeProjectLock({}, oldBase);
+            ASSERT_TRUE(builder::writeCompleteProjectLock(builder.projectYamlFile, oldLock));
+        }
+
+        expectFreshBase(*base);
+        auto result = builder.processProjectLock(mode);
+        ASSERT_TRUE(result) << result.error().message();
+        auto written = builder::readProjectLock(builder::projectLockPath(builder.projectYamlFile));
+        ASSERT_TRUE(written);
+        auto baseEntry = builder::lockedDependency(*written, "base");
+        ASSERT_TRUE(baseEntry);
+        EXPECT_EQ(baseEntry->requested, *project.base);
+        EXPECT_EQ(baseEntry->resolved.reference, lockedReference(base, false));
+        testing::Mock::VerifyAndClearExpectations(m_repo.get());
+    }
+}
+
+TEST_F(PullDependencyTest, FailedSharedLockUpdatePreservesOldLock)
+{
+    auto project = builderProject();
+    project.base = "org.deepin.base/23.0.0.0";
+    builder::Builder builder(project,
+                             m_tmpDir.path(),
+                             *m_repo,
+                             containerBuilder(),
+                             builderConfig());
+    builder.projectYamlFile = (m_tmpDir.path() / "linglong.yaml").string();
+    builder.setBuildOptions(builder::BuilderBuildOptions{ .skipPullDepend = true });
+    utils::EnvironmentVariableGuard cache("LINGLONG_FETCH_CACHE",
+                                          (m_tmpDir.path() / "cache").string());
+    const auto current = package::Architecture::currentCPUArchitecture();
+    const builder::LockedDependency base{ *project.base,
+                                          { { "binary" }, "main:org.deepin.base/23.0.0.0" },
+                                          "base" };
+    auto lock = builder::completeProjectLock({}, base);
+    ASSERT_TRUE(builder::writeCompleteProjectLock(builder.projectYamlFile, lock));
+    const auto path = builder::projectLockPath(builder.projectYamlFile);
+    auto before = utils::readFile(path);
+    ASSERT_TRUE(before);
+    EXPECT_CALL(*m_repo, clearReferenceLocal(_, true))
+      .WillOnce([&](const package::FuzzyReference &fuzzy,
+                    bool) -> utils::error::Result<package::Reference> {
+          LINGLONG_TRACE("look up a dependency for the new build architecture");
+          EXPECT_EQ(fuzzy.arch, current);
+          return LINGLONG_ERR("not installed for current architecture");
+      });
+    EXPECT_CALL(*m_repo, latestRemoteReference(_)).Times(0);
+    EXPECT_CALL(*m_repo, pull(_, _, _)).Times(0);
+
+    auto result = builder.processProjectLock(builder::ProjectLockMode::Update);
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), testing::HasSubstr("failed to get local ref"));
+    auto after = utils::readFile(path);
+    ASSERT_TRUE(after);
+    EXPECT_EQ(*after, *before);
+}
+
 TEST_F(PullDependencyTest, clearDependency_useRemoteFalse_returns_local_ref)
 {
-    auto ref = package::Reference::parse("main:org.example.test/1.0.0.0/x86_64");
+    auto ref = package::Reference::parse("main:org.example.test/1.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(ref.has_value()) << ref.error().message();
 
     EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(std::move(*ref)));
 
     auto result =
-      builder::detail::clearDependency("org.example.test/1.0.0.0/x86_64", *m_repo, false);
+      builder::detail::clearDependency("org.example.test/1.0.0.0/" + currentArchitecture,
+                                       *m_repo,
+                                       false);
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_FALSE(result->first);
     ASSERT_TRUE(result->second);
-    EXPECT_EQ(result->second->toString(), "main:org.example.test/1.0.0.0/x86_64");
+    EXPECT_EQ(result->second->toString(), "main:org.example.test/1.0.0.0/" + currentArchitecture);
 }
 
 TEST_F(PullDependencyTest, clearDependency_useRemoteFalse_not_found_returns_error)
@@ -160,14 +329,18 @@ TEST_F(PullDependencyTest, clearDependency_useRemoteFalse_not_found_returns_erro
     EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(LINGLONG_ERR("not found")));
 
     auto result =
-      builder::detail::clearDependency("org.example.missing/1.0.0.0/x86_64", *m_repo, false);
+      builder::detail::clearDependency("org.example.missing/1.0.0.0/" + currentArchitecture,
+                                       *m_repo,
+                                       false);
     EXPECT_FALSE(result.has_value());
 }
 
 TEST_F(PullDependencyTest, clearDependency_returns_local_variant)
 {
-    auto localRef = package::Reference::parse("main:org.example.test/3.0.0.0/x86_64");
-    auto remoteRef = package::Reference::parse("main:org.example.test/2.0.0.0/x86_64");
+    auto localRef =
+      package::Reference::parse("main:org.example.test/3.0.0.0/" + currentArchitecture);
+    auto remoteRef =
+      package::Reference::parse("main:org.example.test/2.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(localRef.has_value());
     ASSERT_TRUE(remoteRef.has_value());
 
@@ -176,7 +349,9 @@ TEST_F(PullDependencyTest, clearDependency_returns_local_variant)
       .WillOnce(Return(refWithRepo(std::move(*remoteRef))));
 
     auto result =
-      builder::detail::clearDependency("org.example.test/2.0.0.0/x86_64", *m_repo, true);
+      builder::detail::clearDependency("org.example.test/2.0.0.0/" + currentArchitecture,
+                                       *m_repo,
+                                       true);
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_FALSE(result->first);
     ASSERT_TRUE(result->second);
@@ -185,14 +360,17 @@ TEST_F(PullDependencyTest, clearDependency_returns_local_variant)
 
 TEST_F(PullDependencyTest, clearDependency_exact_version_returns_local_variant)
 {
-    auto localRef = package::Reference::parse("main:org.example.test/1.0.0.0/x86_64");
+    auto localRef =
+      package::Reference::parse("main:org.example.test/1.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(localRef.has_value());
 
     EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(std::move(*localRef)));
     EXPECT_CALL(*m_repo, latestRemoteReference(_)).Times(0);
 
     auto result =
-      builder::detail::clearDependency("org.example.test/1.0.0.0/x86_64", *m_repo, true);
+      builder::detail::clearDependency("org.example.test/1.0.0.0/" + currentArchitecture,
+                                       *m_repo,
+                                       true);
     ASSERT_TRUE(result.has_value()) << result.error().message();
     ASSERT_TRUE(result->second);
     EXPECT_FALSE(result->first);
@@ -203,8 +381,10 @@ TEST_F(PullDependencyTest, clearDependency_module_missing_returns_remote_variant
 {
     LINGLONG_TRACE("clearDependency_module_missing_returns_remote_variant");
 
-    auto localRef = package::Reference::parse("main:org.example.test/3.0.0.0/x86_64");
-    auto remoteRef = package::Reference::parse("main:org.example.test/2.0.0.0/x86_64");
+    auto localRef =
+      package::Reference::parse("main:org.example.test/3.0.0.0/" + currentArchitecture);
+    auto remoteRef =
+      package::Reference::parse("main:org.example.test/2.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(localRef.has_value());
     ASSERT_TRUE(remoteRef.has_value());
 
@@ -214,7 +394,10 @@ TEST_F(PullDependencyTest, clearDependency_module_missing_returns_remote_variant
       .WillOnce(Return(refWithRepo(std::move(*remoteRef), "custom")));
 
     auto result =
-      builder::detail::clearDependency("org.example.test/1.0.0.0/x86_64", *m_repo, true, "develop");
+      builder::detail::clearDependency("org.example.test/1.0.0.0/" + currentArchitecture,
+                                       *m_repo,
+                                       true,
+                                       "develop");
     ASSERT_TRUE(result.has_value()) << result.error().message();
     ASSERT_TRUE(result->first);
     EXPECT_FALSE(result->second);
@@ -223,8 +406,10 @@ TEST_F(PullDependencyTest, clearDependency_module_missing_returns_remote_variant
 
 TEST_F(PullDependencyTest, useRemoteTrue_prefers_remote_when_newer)
 {
-    auto localRef = package::Reference::parse("main:org.example.test/1.0.0.0/x86_64");
-    auto remoteRef = package::Reference::parse("main:org.example.test/2.0.0.0/x86_64");
+    auto localRef =
+      package::Reference::parse("main:org.example.test/1.0.0.0/" + currentArchitecture);
+    auto remoteRef =
+      package::Reference::parse("main:org.example.test/2.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(localRef.has_value());
     ASSERT_TRUE(remoteRef.has_value());
 
@@ -241,8 +426,10 @@ TEST_F(PullDependencyTest, useRemoteTrue_prefers_remote_when_newer)
 
 TEST_F(PullDependencyTest, useRemoteTrue_prefers_local_when_newer)
 {
-    auto localRef = package::Reference::parse("main:org.example.test/3.0.0.0/x86_64");
-    auto remoteRef = package::Reference::parse("main:org.example.test/2.0.0.0/x86_64");
+    auto localRef =
+      package::Reference::parse("main:org.example.test/3.0.0.0/" + currentArchitecture);
+    auto remoteRef =
+      package::Reference::parse("main:org.example.test/2.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(localRef.has_value());
     ASSERT_TRUE(remoteRef.has_value());
 
@@ -252,8 +439,9 @@ TEST_F(PullDependencyTest, useRemoteTrue_prefers_local_when_newer)
 
     EXPECT_CALL(*m_repo, getLayerDir(_, _)).Times(0);
 
-    auto result =
-      builder::detail::pullDependency("org.example.test/2.0.0.0/x86_64", *m_repo, "binary");
+    auto result = builder::detail::pullDependency("org.example.test/2.0.0.0/" + currentArchitecture,
+                                                  *m_repo,
+                                                  "binary");
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_EQ(result->version.toString(), "3.0.0.0");
 }
@@ -262,8 +450,10 @@ TEST_F(PullDependencyTest, useRemoteTrue_falls_back_to_local_when_remote_pull_fa
 {
     LINGLONG_TRACE("useRemoteTrue_falls_back_to_local_when_remote_pull_fails");
 
-    auto localRef = package::Reference::parse("main:org.example.test/1.0.0.0/x86_64");
-    auto remoteRef = package::Reference::parse("main:org.example.test/2.0.0.0/x86_64");
+    auto localRef =
+      package::Reference::parse("main:org.example.test/1.0.0.0/" + currentArchitecture);
+    auto remoteRef =
+      package::Reference::parse("main:org.example.test/2.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(localRef.has_value());
     ASSERT_TRUE(remoteRef.has_value());
 
@@ -281,8 +471,10 @@ TEST_F(PullDependencyTest, useRemoteTrue_falls_back_to_local_when_remote_pull_fa
 
 TEST_F(PullDependencyTest, useRemoteTrue_equal_version_prefers_local)
 {
-    auto localRef = package::Reference::parse("main:org.example.test/2.0.0.0/x86_64");
-    auto remoteRef = package::Reference::parse("main:org.example.test/2.0.0.0/x86_64");
+    auto localRef =
+      package::Reference::parse("main:org.example.test/2.0.0.0/" + currentArchitecture);
+    auto remoteRef =
+      package::Reference::parse("main:org.example.test/2.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(localRef.has_value());
     ASSERT_TRUE(remoteRef.has_value());
 
@@ -298,25 +490,29 @@ TEST_F(PullDependencyTest, useRemoteTrue_equal_version_prefers_local)
 
 TEST_F(PullDependencyTest, exact_version_local_match_skips_remote_lookup)
 {
-    auto localRef = package::Reference::parse("main:org.example.test/1.0.0.0/x86_64");
+    auto localRef =
+      package::Reference::parse("main:org.example.test/1.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(localRef.has_value());
 
     EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(std::move(*localRef)));
     EXPECT_CALL(*m_repo, latestRemoteReference(_)).Times(0);
 
     auto result =
-      builder::detail::clearDependency("org.example.test/1.0.0.0/x86_64", *m_repo, true);
+      builder::detail::clearDependency("org.example.test/1.0.0.0/" + currentArchitecture,
+                                       *m_repo,
+                                       true);
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_FALSE(result->first);
     ASSERT_TRUE(result->second);
-    EXPECT_EQ(result->second->toString(), "main:org.example.test/1.0.0.0/x86_64");
+    EXPECT_EQ(result->second->toString(), "main:org.example.test/1.0.0.0/" + currentArchitecture);
 }
 
 TEST_F(PullDependencyTest, useRemoteTrue_only_local_exists)
 {
     LINGLONG_TRACE("useRemoteTrue_only_local_exists");
 
-    auto localRef = package::Reference::parse("main:org.example.test/1.0.0.0/x86_64");
+    auto localRef =
+      package::Reference::parse("main:org.example.test/1.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(localRef.has_value());
 
     EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(std::move(*localRef)));
@@ -326,14 +522,15 @@ TEST_F(PullDependencyTest, useRemoteTrue_only_local_exists)
 
     auto result = builder::detail::pullDependency("org.example.test", *m_repo, "binary");
     ASSERT_TRUE(result.has_value()) << result.error().message();
-    EXPECT_EQ(result->toString(), "main:org.example.test/1.0.0.0/x86_64");
+    EXPECT_EQ(result->toString(), "main:org.example.test/1.0.0.0/" + currentArchitecture);
 }
 
 TEST_F(PullDependencyTest, useRemoteTrue_only_remote_exists)
 {
     LINGLONG_TRACE("useRemoteTrue_only_remote_exists");
 
-    auto remoteRef = package::Reference::parse("main:org.example.test/1.0.0.0/x86_64");
+    auto remoteRef =
+      package::Reference::parse("main:org.example.test/1.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(remoteRef.has_value());
 
     EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(LINGLONG_ERR("not found")));
@@ -342,8 +539,9 @@ TEST_F(PullDependencyTest, useRemoteTrue_only_remote_exists)
 
     EXPECT_CALL(*m_repo, getLayerDir(_, _)).WillOnce(Return(layerCached()));
 
-    auto result =
-      builder::detail::pullDependency("org.example.test/1.0.0.0/x86_64", *m_repo, "binary");
+    auto result = builder::detail::pullDependency("org.example.test/1.0.0.0/" + currentArchitecture,
+                                                  *m_repo,
+                                                  "binary");
     ASSERT_TRUE(result.has_value()) << result.error().message();
 }
 
@@ -355,7 +553,9 @@ TEST_F(PullDependencyTest, useRemoteTrue_neither_exists_returns_error)
     EXPECT_CALL(*m_repo, latestRemoteReference(_)).WillOnce(Return(LINGLONG_ERR("not found")));
 
     auto result =
-      builder::detail::pullDependency("org.example.missing/1.0.0.0/x86_64", *m_repo, "binary");
+      builder::detail::pullDependency("org.example.missing/1.0.0.0/" + currentArchitecture,
+                                      *m_repo,
+                                      "binary");
     EXPECT_FALSE(result.has_value());
 }
 
@@ -367,7 +567,7 @@ TEST_F(PullDependencyTest, invalid_fuzzy_ref_returns_error)
 
 TEST_F(PullDependencyTest, pullResolvedRef_cached_module_returns_ok)
 {
-    auto ref = package::Reference::parse("main:org.example.test/1.0.0.0/x86_64");
+    auto ref = package::Reference::parse("main:org.example.test/1.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(ref.has_value()) << ref.error().message();
 
     EXPECT_CALL(*m_repo, getLayerDir(_, _)).WillOnce(Return(layerCached()));
@@ -380,7 +580,7 @@ TEST_F(PullDependencyTest, pullResolvedRef_not_cached_triggers_pull)
 {
     LINGLONG_TRACE("pullResolvedRef_not_cached_triggers_pull");
 
-    auto ref = package::Reference::parse("main:org.example.test/1.0.0.0/x86_64");
+    auto ref = package::Reference::parse("main:org.example.test/1.0.0.0/" + currentArchitecture);
     ASSERT_TRUE(ref.has_value()) << ref.error().message();
 
     EXPECT_CALL(*m_repo, getLayerDir(_, _)).WillOnce(Return(LINGLONG_ERR("not found")));
@@ -394,158 +594,6 @@ TEST_F(PullDependencyTest, pullResolvedRef_not_cached_triggers_pull)
 
     auto result =
       builder::detail::pullResolvedRef(refWithRepo(std::move(*ref), "custom"), *m_repo, "binary");
-    EXPECT_TRUE(result.has_value()) << result.error().message();
-}
-
-TEST_F(PullDependencyTest, buildStagePullDependency_continues_when_local_develop_pull_fails)
-{
-    LINGLONG_TRACE("buildStagePullDependency_continues_when_local_develop_pull_fails");
-
-    auto baseRef = package::Reference::parse("main:org.deepin.base/23.0.0.0/x86_64");
-    ASSERT_TRUE(baseRef.has_value());
-
-    builder::Builder builder(builderProject(),
-                             m_tmpDir.path(),
-                             *m_repo,
-                             containerBuilder(),
-                             builderConfig());
-
-    {
-        InSequence seq;
-        EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(*baseRef));
-        EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(*baseRef));
-    }
-    EXPECT_CALL(*m_repo, latestRemoteReference(_)).WillOnce(Return(LINGLONG_ERR("not found")));
-    EXPECT_CALL(*m_repo, getLayerDir(_, "develop"))
-      .WillOnce(Return(LINGLONG_ERR("not found")))
-      .WillOnce(Return(LINGLONG_ERR("not found")));
-    EXPECT_CALL(*m_repo, mergeModules()).WillOnce(Return(utils::error::Result<void>{}));
-
-    auto result = builder.buildStagePullDependency();
-    EXPECT_TRUE(result.has_value()) << result.error().message();
-}
-
-TEST_F(PullDependencyTest, buildStagePullDependency_resolves_base_from_runtime)
-{
-    LINGLONG_TRACE("buildStagePullDependency_resolves_base_from_runtime");
-
-    auto runtimeRef = package::Reference::parse("main:org.deepin.runtime/23.0.0.0/x86_64");
-    auto baseRef = package::Reference::parse("main:org.deepin.base/23.0.0.0/x86_64");
-    ASSERT_TRUE(runtimeRef.has_value());
-    ASSERT_TRUE(baseRef.has_value());
-
-    auto project = builderProject("org.deepin.runtime/23.0.0.0/x86_64");
-    project.base.reset();
-    builder::Builder builder(std::move(project),
-                             m_tmpDir.path(),
-                             *m_repo,
-                             containerBuilder(),
-                             builderConfig());
-    builder.setBuildOptions(builder::BuilderBuildOptions{ .skipPullDepend = true });
-
-    {
-        InSequence seq;
-        EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(*runtimeRef));
-        EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(*baseRef));
-    }
-    EXPECT_CALL(*m_repo, getLayerDir(_, "develop"))
-      .Times(2)
-      .WillRepeatedly([](const package::Reference &,
-                         const std::string &) -> utils::error::Result<package::LayerDir> {
-          return layerCached();
-      });
-
-    api::types::v1::RepositoryCacheLayersItem runtimeItem;
-    runtimeItem.info.base = "org.deepin.base/23.0.0.0/x86_64";
-    EXPECT_CALL(*m_repo, getLayerItem(*runtimeRef, "binary"))
-      .WillOnce(Return(std::move(runtimeItem)));
-    EXPECT_CALL(*m_repo, mergeModules()).WillOnce(Return(utils::error::Result<void>{}));
-
-    auto result = builder.buildStagePullDependency();
-    ASSERT_TRUE(result.has_value()) << result.error().message();
-    ASSERT_TRUE(builder.project->base);
-    EXPECT_EQ(*builder.project->base, "org.deepin.base/23.0.0.0/x86_64");
-}
-
-TEST_F(PullDependencyTest, buildStagePullDependency_rejects_incompatible_base_and_runtime)
-{
-    LINGLONG_TRACE("buildStagePullDependency_rejects_incompatible_base_and_runtime");
-
-    auto runtimeRef = package::Reference::parse("main:org.deepin.runtime/23.0.0.0/x86_64");
-    auto configuredBaseRef = package::Reference::parse("main:org.example.base/23.0.0.0/x86_64");
-    ASSERT_TRUE(runtimeRef.has_value());
-    ASSERT_TRUE(configuredBaseRef.has_value());
-
-    auto project = builderProject("org.deepin.runtime/23.0.0.0/x86_64");
-    project.base = "org.example.base/23.0.0/x86_64";
-    builder::Builder builder(std::move(project),
-                             m_tmpDir.path(),
-                             *m_repo,
-                             containerBuilder(),
-                             builderConfig());
-    builder.setBuildOptions(builder::BuilderBuildOptions{ .skipPullDepend = true });
-
-    {
-        InSequence seq;
-        EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(*runtimeRef));
-        EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(*configuredBaseRef));
-    }
-    EXPECT_CALL(*m_repo, getLayerDir(_, "develop"))
-      .Times(2)
-      .WillRepeatedly([](const package::Reference &,
-                         const std::string &) -> utils::error::Result<package::LayerDir> {
-          return layerCached();
-      });
-
-    api::types::v1::RepositoryCacheLayersItem runtimeItem;
-    runtimeItem.info.base = "org.deepin.base/23.0.0.0/x86_64";
-    EXPECT_CALL(*m_repo, getLayerItem(*runtimeRef, "binary"))
-      .WillOnce(Return(std::move(runtimeItem)));
-    EXPECT_CALL(*m_repo, mergeModules()).Times(0);
-
-    auto result = builder.buildStagePullDependency();
-    ASSERT_FALSE(result.has_value());
-    EXPECT_THAT(result.error().message(),
-                testing::HasSubstr("base is not compatible with runtime"));
-}
-
-TEST_F(PullDependencyTest, buildStagePullDependency_accepts_semantically_compatible_base)
-{
-    LINGLONG_TRACE("buildStagePullDependency_accepts_semantically_compatible_base");
-
-    auto runtimeRef = package::Reference::parse("main:org.deepin.runtime/23.0.0.0/x86_64");
-    auto baseRef = package::Reference::parse("main:org.deepin.base/23.0.0.1/x86_64");
-    ASSERT_TRUE(runtimeRef.has_value());
-    ASSERT_TRUE(baseRef.has_value());
-
-    auto project = builderProject("org.deepin.runtime/23.0.0/x86_64");
-    project.base = "org.deepin.base/23.0.0/x86_64";
-    builder::Builder builder(std::move(project),
-                             m_tmpDir.path(),
-                             *m_repo,
-                             containerBuilder(),
-                             builderConfig());
-    builder.setBuildOptions(builder::BuilderBuildOptions{ .skipPullDepend = true });
-
-    {
-        InSequence seq;
-        EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(*runtimeRef));
-        EXPECT_CALL(*m_repo, clearReferenceLocal(_, true)).WillOnce(Return(*baseRef));
-    }
-    EXPECT_CALL(*m_repo, getLayerDir(_, "develop"))
-      .Times(2)
-      .WillRepeatedly([](const package::Reference &,
-                         const std::string &) -> utils::error::Result<package::LayerDir> {
-          return layerCached();
-      });
-
-    api::types::v1::RepositoryCacheLayersItem runtimeItem;
-    runtimeItem.info.base = "org.deepin.base/23.0.0/x86_64";
-    EXPECT_CALL(*m_repo, getLayerItem(*runtimeRef, "binary"))
-      .WillOnce(Return(std::move(runtimeItem)));
-    EXPECT_CALL(*m_repo, mergeModules()).WillOnce(Return(utils::error::Result<void>{}));
-
-    auto result = builder.buildStagePullDependency();
     EXPECT_TRUE(result.has_value()) << result.error().message();
 }
 

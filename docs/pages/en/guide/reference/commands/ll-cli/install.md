@@ -1,3 +1,6 @@
+---
+description: "ll-cli-install - Install applications or runtimes"
+---
 % ll-cli-install 1
 
 ## NAME

@@ -6,8 +6,7 @@
 
 #pragma once
 
-#include <fmt/format.h>
-
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,29 +35,7 @@ public:
 
     [[nodiscard]] auto code() const -> int { return _code; };
 
-    [[nodiscard]] auto message() const -> std::string
-    {
-        std::string msg;
-        for (const ErrorImpl *err = this; err != nullptr; err = err->cause.get()) {
-            if (!msg.empty()) {
-                msg += "\n";
-            }
-            if (backtrace) {
-                auto trace_msg = err->_trace_msg;
-                if (err->_msg) {
-                    trace_msg += ": " + *err->_msg;
-                }
-
-                msg += fmt::format("{}:{} {}", err->_file, err->_line, trace_msg);
-            } else {
-                if (err->_msg) {
-                    msg = *err->_msg;
-                    break;
-                }
-            }
-        }
-        return msg;
-    }
+    [[nodiscard]] auto message() const -> std::string;
 
 private:
     int _code;

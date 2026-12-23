@@ -1,3 +1,6 @@
+---
+description: "ll-cli-ps - List running applications"
+---
 % ll-cli-ps 1
 
 ## NAME

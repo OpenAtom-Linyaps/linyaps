@@ -1,3 +1,6 @@
+---
+description: "package.yaml is the base information ll-pica uses when converting a deb package"
+---
 # Conversion Configuration File Introduction
 
 `package.yaml` is the basic information file for `ll-pica` to convert deb packages. It contains information such as the base and runtime versions to be built, and the deb packages that need to be converted.

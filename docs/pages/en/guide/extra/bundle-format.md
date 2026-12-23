@@ -1,3 +1,6 @@
+---
+description: "Green software: binaries that install nothing into the system"
+---
 # Bundle Format
 
 ## Introduction

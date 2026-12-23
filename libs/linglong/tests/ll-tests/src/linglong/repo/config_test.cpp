@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2025 UnionTech Software Technology Co., Ltd.
+ * SPDX-FileCopyrightText: 2025 - 2026 UnionTech Software Technology Co., Ltd.
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -13,40 +13,21 @@
 
 #include <common/tempdir.h>
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <thread>
+#include <vector>
 
 using namespace linglong::repo;
 using namespace linglong::api::types::v1;
 
 namespace fs = std::filesystem;
 
-TEST(Repo, GetRepoMinPriority)
-{
-    RepoConfigV2 cfg;
-
-    cfg.repos = { { std::nullopt, false, "repo1", 100, "http://example.com/repo1" } };
-    EXPECT_EQ(getRepoMinPriority(cfg), 100);
-
-    cfg.repos = { { std::nullopt, false, "repo1", 200, "http://example.com/repo1" },
-                  { std::nullopt, false, "repo2", 100, "http://example.com/repo2" },
-                  { std::nullopt, false, "repo3", 300, "http://example.com/repo3" } };
-    EXPECT_EQ(getRepoMinPriority(cfg), 100);
-
-    cfg.repos = { { std::nullopt, false, "repo1", -100, "http://example.com/repo1" },
-                  { std::nullopt, false, "repo2", 0, "http://example.com/repo2" },
-                  { std::nullopt, false, "repo3", 500, "http://example.com/repo3" } };
-    EXPECT_EQ(getRepoMinPriority(cfg), -100);
-
-    cfg.repos = { { "alias1", false, "repo1", 200, "http://example.com/repo1" },
-                  { "alias2", false, "repo2", 100, "http://example.com/repo2" },
-                  { "alias3", false, "repo3", 300, "http://example.com/repo3" } };
-    EXPECT_EQ(getRepoMinPriority(cfg), 100);
-}
-
 TEST(Repo, GetRepoMaxPriority)
 {
     RepoConfigV2 cfg;
+    EXPECT_EQ(getRepoMaxPriority(cfg), 0);
 
     cfg.repos = { { std::nullopt, false, "repo1", 100, "http://example.com/repo1" } };
     EXPECT_EQ(getRepoMaxPriority(cfg), 100);
@@ -74,26 +55,98 @@ TEST(Repo, ConventToV2)
     cfg.repos = { { "repo1", "http://example.com/repo1" } };
 
     auto configV2 = convertToV2(cfg);
+    ASSERT_TRUE(configV2.has_value()) << configV2.error().message();
 
-    EXPECT_EQ(configV2.defaultRepo, "repo1");
-    EXPECT_EQ(configV2.repos.size(), 1);
-    EXPECT_EQ(configV2.repos[0].name, "repo1");
-    EXPECT_EQ(configV2.repos[0].url, "http://example.com/repo1");
-    EXPECT_EQ(configV2.repos[0].priority, 0);
+    EXPECT_EQ(configV2->defaultRepo, "repo1");
+    EXPECT_EQ(configV2->repos.size(), 1);
+    EXPECT_EQ(configV2->repos[0].name, "repo1");
+    EXPECT_EQ(configV2->repos[0].url, "http://example.com/repo1");
+    EXPECT_EQ(configV2->repos[0].priority, 0);
 
     cfg.defaultRepo = "repo2";
     cfg.repos = { { "repo1", "http://example.com/repo1" },
                   { "repo2", "http://example.com/repo2" } };
     configV2 = convertToV2(cfg);
+    ASSERT_TRUE(configV2.has_value()) << configV2.error().message();
 
-    EXPECT_EQ(configV2.defaultRepo, "repo2");
-    EXPECT_EQ(configV2.repos.size(), 2);
-    EXPECT_EQ(configV2.repos[0].name, "repo2");
-    EXPECT_EQ(configV2.repos[0].url, "http://example.com/repo2");
-    EXPECT_EQ(configV2.repos[0].priority, 0);
-    EXPECT_EQ(configV2.repos[1].name, "repo1");
-    EXPECT_EQ(configV2.repos[1].url, "http://example.com/repo1");
-    EXPECT_EQ(configV2.repos[1].priority, -100);
+    EXPECT_EQ(configV2->defaultRepo, "repo2");
+    EXPECT_EQ(configV2->repos.size(), 2);
+    EXPECT_EQ(configV2->repos[0].name, "repo2");
+    EXPECT_EQ(configV2->repos[0].url, "http://example.com/repo2");
+    EXPECT_EQ(configV2->repos[0].priority, 0);
+    EXPECT_EQ(configV2->repos[1].name, "repo1");
+    EXPECT_EQ(configV2->repos[1].url, "http://example.com/repo1");
+    EXPECT_EQ(configV2->repos[1].priority, -100);
+}
+
+TEST(Repo, ConvertToV2MissingDefaultRepoFails)
+{
+    RepoConfig cfg;
+    cfg.defaultRepo = "missing";
+    cfg.repos = { { "repo1", "http://example.com/repo1" } };
+
+    auto configV2 = convertToV2(cfg);
+
+    EXPECT_FALSE(configV2.has_value());
+}
+
+TEST(Repo, ValidateConfigAcceptsDefaultRepoByNameAndAlias)
+{
+    RepoConfigV2 cfg{
+        .defaultRepo = "hub",
+        .repos = { Repo{ .alias = std::nullopt,
+                         .name = "stable",
+                         .priority = 0,
+                         .url = "https://example.com/stable" },
+                   Repo{ .alias = "hub",
+                         .name = "myhub",
+                         .priority = 100,
+                         .url = "https://example.com/hub" } },
+        .version = 2,
+    };
+
+    EXPECT_TRUE(validateConfig(cfg).has_value());
+
+    cfg.defaultRepo = "stable";
+    EXPECT_TRUE(validateConfig(cfg).has_value());
+
+    cfg.defaultRepo = "myhub";
+    EXPECT_FALSE(validateConfig(cfg).has_value());
+}
+
+TEST(Repo, ValidateConfigRejectsEmptyRepos)
+{
+    RepoConfigV2 cfg{ .defaultRepo = "stable", .version = 2 };
+
+    auto result = validateConfig(cfg);
+
+    EXPECT_FALSE(result.has_value());
+}
+
+TEST(Repo, ValidateConfigRejectsEmptyDefaultRepo)
+{
+    RepoConfigV2 cfg{
+        .defaultRepo = "",
+        .repos = { Repo{ .name = "stable", .priority = 0, .url = "https://example.com/stable" } },
+        .version = 2,
+    };
+
+    auto result = validateConfig(cfg);
+
+    EXPECT_FALSE(result.has_value());
+}
+
+TEST(Repo, ValidateConfigRejectsMissingDefaultRepo)
+{
+    RepoConfigV2 cfg{
+        .defaultRepo = "missing",
+        .repos = { Repo{ .name = "stable", .priority = 0, .url = "https://example.com/stable" } },
+        .version = 2,
+    };
+
+    auto result = validateConfig(cfg);
+
+    EXPECT_FALSE(result.has_value());
 }
 
 TEST(Repo, GetPrioritySortedRepos)
@@ -196,6 +249,68 @@ TEST(Repo, LoadConfigVectorAllFail)
     EXPECT_FALSE(cfg.has_value());
 }
 
+TEST(Repo, LoadConfigRejectsSemanticallyInvalidConfig)
+{
+    TempDir dir;
+    auto file = dir.path() / "config.yaml";
+    std::ofstream(file) << R"(
+defaultRepo: missing
+repos:
+  - name: stable
+    priority: 0
+    url: https://example.com/repo
+version: 2
+)";
+
+    auto cfg = loadConfig(file);
+
+    EXPECT_FALSE(cfg.has_value());
+}
+
+TEST(Repo, LoadConfigFromVectorFailsOnSemanticallyInvalidConfig)
+{
+    TempDir dir;
+    auto bad = dir.path() / "bad.yaml";
+    auto good = dir.path() / "good.yaml";
+    std::ofstream(bad) << R"(
+defaultRepo: missing
+repos:
+  - name: stable
+    priority: 0
+    url: https://example.com/bad
+version: 2
+)";
+    std::ofstream(good) << R"(
+defaultRepo: stable
+repos:
+  - name: stable
+    priority: 0
+    url: https://example.com/good
+version: 2
+)";
+
+    auto cfg = loadConfig(std::vector<fs::path>{ bad, good });
+
+    ASSERT_FALSE(cfg.has_value());
+    EXPECT_NE(cfg.error().message().find(bad.string()), std::string::npos) << cfg.error().message();
+}
+
+TEST(Repo, LoadConfigFromLegacyConfigMissingDefaultRepoFails)
+{
+    TempDir dir;
+    auto file = dir.path() / "config.yaml";
+    std::ofstream(file) << R"(
+defaultRepo: missing
+repos:
+  repo1: https://example.com/repo1
+version: 1
+)";
+
+    auto cfg = loadConfig(file);
+
+    EXPECT_FALSE(cfg.has_value());
+}
+
 TEST(Repo, SaveConfigWritesFile)
 {
     TempDir dir;
@@ -214,6 +329,105 @@ TEST(Repo, SaveConfigWritesFile)
     EXPECT_EQ(loaded->repos[0].url, "https://example.com/repo");
 }
 
+TEST(Repo, SaveConfigPreservesExistingPermissions)
+{
+    TempDir dir;
+    auto cfg = RepoConfigV2{
+        .defaultRepo = "stable",
+        .repos = { Repo{ .name = "stable", .priority = 0, .url = "https://example.com/old" } },
+        .version = 2,
+    };
+    const auto file = dir.path() / "saved.yaml";
+    ASSERT_TRUE(saveConfig(cfg, file));
+    const auto permissions = fs::perms::owner_read | fs::perms::owner_write;
+    fs::permissions(file, permissions);
+
+    cfg.repos.front().url = "https://example.com/new";
+    ASSERT_TRUE(saveConfig(cfg, file));
+
+    EXPECT_EQ(fs::status(file).permissions(), permissions);
+    auto loaded = loadConfig(file);
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->repos.front().url, cfg.repos.front().url);
+}
+
+TEST(Repo, SaveConfigCleansTemporaryFileWhenReplacementFails)
+{
+    TempDir dir;
+    const auto destination = dir.path() / "saved.yaml";
+    ASSERT_TRUE(fs::create_directory(destination));
+    const auto sentinel = destination / "sentinel";
+    std::ofstream(sentinel) << "preserved";
+    auto cfg = RepoConfigV2{
+        .defaultRepo = "stable",
+        .repos = { Repo{ .name = "stable", .priority = 0, .url = "https://example.com/repo" } },
+        .version = 2,
+    };
+
+    // A file cannot replace a directory, even when the test runs as root.
+    EXPECT_FALSE(saveConfig(cfg, destination));
+
+    EXPECT_TRUE(fs::is_directory(destination));
+    std::string content;
+    std::ifstream(sentinel) >> content;
+    EXPECT_EQ(content, "preserved");
+    std::vector<fs::path> remaining;
+    for (const auto &entry : fs::directory_iterator(dir.path())) {
+        remaining.push_back(entry.path());
+    }
+    EXPECT_EQ(remaining, std::vector<fs::path>{ destination });
+}
+
+TEST(Repo, SaveConfigReadersNeverObservePartialReplacement)
+{
+    TempDir dir;
+    auto makeConfig = [](const std::string &suffix) {
+        RepoConfigV2 cfg{ .defaultRepo = "repo-0", .version = 2 };
+        for (int i = 0; i < 128; ++i) {
+            cfg.repos.emplace_back(
+              Repo{ .name = "repo-" + std::to_string(i),
+                    .priority = i,
+                    .url = "https://example.com/" + suffix + "/repo-" + std::to_string(i) });
+        }
+        return cfg;
+    };
+
+    const auto first = makeConfig("first");
+    const auto second = makeConfig("second");
+    const auto file = dir.path() / "saved.yaml";
+    ASSERT_TRUE(saveConfig(first, file));
+
+    std::atomic_bool writerDone{ false };
+    std::atomic_bool writerSucceeded{ true };
+    std::thread writer([&]() {
+        for (int i = 0; i < 50; ++i) {
+            if (!saveConfig(i % 2 == 0 ? second : first, file)) {
+                writerSucceeded.store(false, std::memory_order_relaxed);
+                break;
+            }
+        }
+        writerDone.store(true, std::memory_order_release);
+    });
+
+    bool readerSucceeded = true;
+    do {
+        auto loaded = loadConfig(file);
+        if (!loaded || loaded->repos.size() != first.repos.size()) {
+            readerSucceeded = false;
+            break;
+        }
+        const auto &url = loaded->repos.front().url;
+        if (url != first.repos.front().url && url != second.repos.front().url) {
+            readerSucceeded = false;
+            break;
+        }
+    } while (!writerDone.load(std::memory_order_acquire));
+
+    writer.join();
+    EXPECT_TRUE(writerSucceeded.load(std::memory_order_relaxed));
+    EXPECT_TRUE(readerSucceeded);
+}
+
 TEST(Repo, SaveConfigMissingDefaultRepoFails)
 {
     TempDir dir;
@@ -224,4 +438,14 @@ TEST(Repo, SaveConfigMissingDefaultRepoFails)
     };
     auto file = dir.path() / "saved.yaml";
     EXPECT_FALSE(saveConfig(cfg, file).has_value());
+}
+
+TEST(Repo, SaveConfigEmptyReposFails)
+{
+    TempDir dir;
+    auto cfg = RepoConfigV2{ .defaultRepo = "stable", .version = 2 };
+    auto file = dir.path() / "saved.yaml";
+
+    EXPECT_FALSE(saveConfig(cfg, file).has_value());
+    EXPECT_FALSE(fs::exists(file));
 }

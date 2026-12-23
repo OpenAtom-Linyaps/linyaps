@@ -1,3 +1,6 @@
+---
+description: "New features, bug fixes, and other important changes in each release"
+---
 # Linyaps Release Notes
 
 ---

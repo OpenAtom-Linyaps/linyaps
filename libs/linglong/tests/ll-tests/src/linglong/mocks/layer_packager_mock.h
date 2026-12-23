@@ -17,6 +17,7 @@ class MockLayerPackager : public package::LayerPackager
 {
 public:
     using package::LayerPackager::initWorkDir;
+    using package::LayerPackager::writeLayerData;
 
     // Mock virtual methods that need to be overridden for testing
     std::function<utils::error::Result<bool>()> wrapCheckErofsFuseExistsFunc;

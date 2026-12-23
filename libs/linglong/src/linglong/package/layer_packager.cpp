@@ -155,45 +155,10 @@ LayerPackager::pack(const LayerDir &dir, const QString &layerFilePath) const
         return LINGLONG_ERR(layer.errorString().toStdString());
     }
 
-    auto writeBytes = [&layer](const char *bytes, qint64 size) -> utils::error::Result<void> {
-        LINGLONG_TRACE("write layer data");
-        qint64 writtenTotal = 0;
-        while (writtenTotal < size) {
-            const auto written = layer.write(bytes + writtenTotal, size - writtenTotal);
-            if (written <= 0) {
-                return LINGLONG_ERR(layer.errorString().toStdString());
-            }
-            writtenTotal += written;
-        }
-        return LINGLONG_OK;
-    };
-
-    const auto &number = magicNumber();
-    if (auto writeResult = writeBytes(number.constData(), number.size()); !writeResult) {
-        return LINGLONG_ERR(writeResult);
+    auto written = writeLayerData(layer, magicNumber() + dataSizeBytes, data, compressedFile);
+    if (!written) {
+        return LINGLONG_ERR(written);
     }
-    if (auto writeResult = writeBytes(dataSizeBytes.constData(), dataSizeBytes.size());
-        !writeResult) {
-        return LINGLONG_ERR(writeResult);
-    }
-    if (auto writeResult = writeBytes(data.constData(), data.size()); !writeResult) {
-        return LINGLONG_ERR(writeResult);
-    }
-
-    std::array<char, 64 * 1024> buffer{};
-    while (true) {
-        const auto bytesRead = compressedFile.read(buffer.data(), buffer.size());
-        if (bytesRead < 0) {
-            return LINGLONG_ERR(compressedFile.errorString().toStdString());
-        }
-        if (bytesRead == 0) {
-            break;
-        }
-        if (auto writeResult = writeBytes(buffer.data(), bytesRead); !writeResult) {
-            return LINGLONG_ERR(writeResult);
-        }
-    }
-
     if (!layer.commit()) {
         return LINGLONG_ERR(layer.errorString().toStdString());
     }
@@ -204,6 +169,74 @@ LayerPackager::pack(const LayerDir &dir, const QString &layerFilePath) const
     }
 
     return result;
+}
+
+utils::error::Result<void> LayerPackager::writeLayerData(QIODevice &output,
+                                                         const QByteArray &header,
+                                                         const QByteArray &metadata,
+                                                         QIODevice &payload)
+{
+    LINGLONG_TRACE("write layer data");
+    const auto expectedSize = payload.size();
+    if (expectedSize <= 0) {
+        return LINGLONG_ERR("compressed layer is empty or has no readable size");
+    }
+
+    // A short write can be retried, but a blocking file that makes no progress
+    // must abort the save even if the device did not set an error string.
+    enum class WriteStatus { Complete, Stalled, Failed };
+    auto writeAll = [&output](const char *bytes, qint64 remaining) {
+        while (remaining > 0) {
+            const auto count = output.write(bytes, remaining);
+            if (count < 0) {
+                return WriteStatus::Failed;
+            }
+            if (count == 0) {
+                return WriteStatus::Stalled;
+            }
+            bytes += count;
+            remaining -= count;
+        }
+        return WriteStatus::Complete;
+    };
+    auto writeError = [&output](WriteStatus status) {
+        if (status == WriteStatus::Stalled) {
+            return std::string("layer output made no progress");
+        }
+        return output.errorString().toStdString();
+    };
+
+    for (const auto *part : { &header, &metadata }) {
+        const auto status = writeAll(part->constData(), part->size());
+        if (status != WriteStatus::Complete) {
+            return LINGLONG_ERR(writeError(status));
+        }
+    }
+
+    std::array<char, 64 * 1024> buffer{};
+    qint64 copied = 0;
+    for (;;) {
+        const auto count = payload.read(buffer.data(), buffer.size());
+        if (count < 0) {
+            return LINGLONG_ERR(payload.errorString().toStdString());
+        }
+        if (count == 0) {
+            break;
+        }
+        if (count > expectedSize - copied) {
+            return LINGLONG_ERR("compressed layer grew during packing");
+        }
+        const auto status = writeAll(buffer.data(), count);
+        if (status != WriteStatus::Complete) {
+            return LINGLONG_ERR(writeError(status));
+        }
+        copied += count;
+    }
+
+    if (copied != expectedSize) {
+        return LINGLONG_ERR("compressed layer was truncated during packing");
+    }
+    return LINGLONG_OK;
 }
 
 // 判断fd是否可在其他进程读取

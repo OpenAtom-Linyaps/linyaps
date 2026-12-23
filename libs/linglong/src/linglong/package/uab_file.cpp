@@ -32,6 +32,7 @@ namespace {
 
 auto validateMetaInfoSize(const GElf_Shdr &section) -> utils::error::Result<void>
 {
+    LINGLONG_TRACE("check UAB metadata size");
     if (section.sh_size > maxUabMetaInfoSize) {
         return LINGLONG_ERR("linglong.meta is too large");
     }

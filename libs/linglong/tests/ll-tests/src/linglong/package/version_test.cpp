@@ -83,3 +83,40 @@ TEST(Package, VersionCompare)
         }
     }
 }
+
+TEST(Package, VersionLessIsStrictWeakOrdering)
+{
+    const std::vector<std::string> versions = {
+        "1.0.0", "2.0.0", "1.0.0-alpha", "1.0.0+security.1", "1.0.0.0", "custom-1", "", "...",
+    };
+
+    // Unparseable versions fall back to string comparison instead of being
+    // equivalent to every other version.
+    EXPECT_TRUE(versionLess("", "1.0.0"));
+    EXPECT_TRUE(versionLess("...", "1.0.0"));
+    EXPECT_TRUE(versionLess("", "..."));
+
+    for (const auto &lhs : versions) {
+        for (const auto &rhs : versions) {
+            EXPECT_FALSE(versionLess(lhs, rhs) && versionLess(rhs, lhs))
+              << "lhs: " << lhs << " rhs: " << rhs;
+            if (lhs == rhs) {
+                EXPECT_FALSE(versionLess(lhs, rhs)) << "version: " << lhs;
+            }
+        }
+    }
+
+    for (const auto &lhs : versions) {
+        for (const auto &rhs : versions) {
+            if (!versionLess(lhs, rhs)) {
+                continue;
+            }
+            for (const auto &other : versions) {
+                if (versionLess(rhs, other)) {
+                    EXPECT_TRUE(versionLess(lhs, other))
+                      << "lhs: " << lhs << " rhs: " << rhs << " other: " << other;
+                }
+            }
+        }
+    }
+}

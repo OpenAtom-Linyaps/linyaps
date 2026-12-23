@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
-cmake_minimum_required(VERSION 3.11.4)
+cmake_minimum_required(VERSION 3.14.0)
 
 project(
   linglong
@@ -158,21 +158,63 @@ set(LINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT
     CACHE BOOL "enable linglong wayland security context support")
 
 # harden the build
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+include(CheckPIESupported)
+check_pie_supported()
+
+if(CMAKE_CXX_LINK_PIE_SUPPORTED)
+    message(STATUS "enable position independent code")
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 
 set(CMAKE_EXE_LINKER_FLAGS
-    "${CMAKE_EXE_LINKER_FLAGS} -pie -Wl,-z,relro -Wl,-z,now")
+    "${CMAKE_EXE_LINKER_FLAGS} -Wl,-z,relro -Wl,-z,now")
 
 add_compile_options(-fstack-protector-strong)
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
   message(STATUS "Non-Debug build, enabling FORTIFY_SOURCE")
-  add_compile_definitions(_FORTIFY_SOURCE=2)
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles(
+        "
+#ifdef _FORTIFY_SOURCE
+#  error predefined FORTIFY_SOURCE
+#endif
+int main() { return 0; }"
+  FORTIFY_NOT_PREDEFINED)
+
+  if (FORTIFY_NOT_PREDEFINED)
+    add_compile_definitions(_FORTIFY_SOURCE=2)
+  endif()
 endif()
 
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" SYSTEM_PROC_LOWER)
 if(SYSTEM_PROC_LOWER MATCHES "^mips")
   message(STATUS "MIPS architecture detected. Adding -mxgot to C/CXX flags.")
   add_compile_options(-mxgot)
+endif()
+
+# Speed up incremental and repeated builds by enabling ccache automatically
+# when it is available. Pass -DCMAKE_CXX_COMPILER_LAUNCHER=<launcher> to use a
+# different launcher, or -DENABLE_CCACHE=OFF to disable this auto-detection.
+# CCACHE_BASEDIR and -ffile-prefix-map normalize source/build paths so cache
+# entries can be shared between git worktrees.
+option(ENABLE_CCACHE "Use ccache as the compiler launcher when available" ON)
+if(ENABLE_CCACHE)
+  find_program(_LINGLONG_CCACHE_PROGRAM ccache)
+  if(_LINGLONG_CCACHE_PROGRAM)
+    foreach(_linglong_lang IN ITEMS CXX C)
+      if(NOT CMAKE_${_linglong_lang}_COMPILER_LAUNCHER)
+        set(CMAKE_${_linglong_lang}_COMPILER_LAUNCHER
+            "${CMAKE_COMMAND};-E;env;CCACHE_BASEDIR=${CMAKE_SOURCE_DIR};${_LINGLONG_CCACHE_PROGRAM}"
+            CACHE STRING "Compiler launcher for ${_linglong_lang}")
+      endif()
+    endforeach()
+
+    add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=/linglong/src")
+
+    if(CMAKE_CXX_COMPILER_LAUNCHER)
+      message(STATUS "Compiler launcher: ${CMAKE_CXX_COMPILER_LAUNCHER}")
+    endif()
+  endif()
 endif()
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
@@ -314,20 +356,29 @@ function(gen_library_target name)
   elseif("${name}" STREQUAL "fmt")
     set(output "fmt::fmt-lib")
     find_package(fmt 5.2.1 QUIET)
-    if(NOT fmt_FOUND)
-      message(STATUS "system fmt not found, using external fmt")
-      add_library(fmt-lib INTERFACE)
-      add_library(${output} ALIAS fmt-lib)
-      add_library(fmt::fmt-header-only ALIAS fmt-lib)
-      target_include_directories(fmt-lib INTERFACE external/fmt/include)
-      target_compile_definitions(fmt-lib INTERFACE FMT_HEADER_ONLY)
+    if(fmt_FOUND)
+      get_target_property(fmt_type fmt::fmt TYPE)
+    endif()
+
+    # ll-init always needs fmt without a shared-library dependency.
+    add_library(fmt-static INTERFACE)
+    add_library(fmt::fmt-static ALIAS fmt-static)
+    if(fmt_FOUND AND fmt_type STREQUAL "STATIC_LIBRARY")
+      message(STATUS "use static fmt library")
+      target_link_libraries(fmt-static INTERFACE fmt::fmt)
+    elseif(TARGET fmt::fmt-header-only)
+      message(STATUS "use fmt header only for static linking")
+      target_link_libraries(fmt-static INTERFACE fmt::fmt-header-only)
     else()
-      if(is_static)
-        message(STATUS "use fmt header only")
-        add_library(${output} ALIAS fmt::fmt-header-only)
-      else()
-        add_library(${output} ALIAS fmt::fmt)
-      endif()
+      message(STATUS "use external fmt header only for static linking")
+      target_include_directories(fmt-static INTERFACE external/fmt/include)
+      target_compile_definitions(fmt-static INTERFACE FMT_HEADER_ONLY)
+    endif()
+
+    if(is_static OR NOT fmt_FOUND)
+      add_library(${output} ALIAS fmt-static)
+    else()
+      add_library(${output} ALIAS fmt::fmt)
     endif()
   endif()
 
@@ -376,12 +427,26 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)
+include(CheckIncludeFileCXX)
+option(ENABLE_SYSTEMD "Enable libsystemd integration" ON)
+set(HAVE_SYSTEMD OFF)
+set(HAVE_SD_DEVICE OFF)
+if(ENABLE_SYSTEMD)
+  pkg_search_module(systemd REQUIRED IMPORTED_TARGET libsystemd)
+  set(HAVE_SYSTEMD ON)
+  check_include_file_cxx("systemd/sd-device.h" HAVE_SD_DEVICE_HEADER)
+  if(HAVE_SD_DEVICE_HEADER)
+    set(HAVE_SD_DEVICE ON)
+  endif()
+endif()
+message(STATUS "libsystemd support: ${HAVE_SYSTEMD}")
+message(STATUS "libsystemd sd-device support: ${HAVE_SD_DEVICE}")
+
 # depends on GNUInstallDirs
 configure_file(configure.h.in ${CMAKE_CURRENT_BINARY_DIR}/configure.h @ONLY)
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
 pkg_search_module(cap REQUIRED IMPORTED_TARGET libcap)
-pkg_search_module(systemd REQUIRED IMPORTED_TARGET libsystemd)
 
 # build ll-build-utils only
 if(BUILD_LINGLONG_BUILDER_UTILS_IN_BOX)
@@ -466,8 +531,6 @@ set(ytj_ENABLE_INSTALL NO)
 
 pfl_init(AUTO)
 
-add_subdirectory(external/http)
-
 pfl_add_libraries(
   LIBS
   api
@@ -478,10 +541,12 @@ pfl_add_libraries(
   linglong
   oci-cfg-generators
   cdi
+  cdi_drv
   APPS
   ll-init
   ll-builder
   ll-cli
+  ll-cdi-drv
   ll-package-manager
   llpkg
   ll-driver-detect)

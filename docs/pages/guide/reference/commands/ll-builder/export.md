@@ -1,3 +1,6 @@
+---
+description: "ll-builder-export - 导出如意玲珑 layer 或 UAB 文件"
+---
 % ll-builder-export 1
 
 ## NAME

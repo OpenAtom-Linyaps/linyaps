@@ -8,6 +8,8 @@
 
 #include <string>
 
+#include <sys/socket.h>
+
 namespace linglong::common::socket {
 
 struct SocketData
@@ -21,6 +23,6 @@ tl::expected<SocketData, std::string> recvFdWithPayload(int socketFd, std::size_
 
 tl::expected<void, std::string> sendFdWithPayload(int socketFd, int fd, const std::string &payload);
 
-tl::expected<int, std::string> createUnixSocket(std::string_view path);
+tl::expected<int, std::string> createUnixSocket(std::string_view path, int type = SOCK_SEQPACKET);
 
 } // namespace linglong::common::socket

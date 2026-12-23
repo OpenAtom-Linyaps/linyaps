@@ -1,3 +1,6 @@
+---
+description: "Repository configuration: adding repositories, changing priority, and removing them"
+---
 # Repositories
 
 A repository is a remote service used by Linyaps to store and distribute applications and runtime environments. Clients query package metadata from repositories and pull required content during installation. Linyaps configures a default repository during installation, and users can configure multiple official, community, or self-hosted repositories at the same time.
@@ -16,11 +19,13 @@ The output includes the default repository and the name, URL, alias, and priorit
 | --- | --- |
 | Name | Remote repository name: the first argument supplied to `repo add`. |
 | URL | Repository service address. Changing it does not change the repository name or alias. |
-| Alias | Local identifier for the repository on the current system. If no alias is set, the repository name is used. `remove`, `update`, `set-default`, `set-priority`, and `--repo` identify repositories by alias. |
+| Alias | Local identifier for the repository on the current system. Local repository selection uses `alias.value_or(name)`: the alias is used when set, and the repository name is used when no alias is set. `remove`, `update`, `set-default`, `set-priority`, `--repo`, and `ll-builder push --repo-name` without `--repo-url` select repositories by this rule. |
 | Priority | Repository order during multi-repository resolution. Higher values have higher priority; negative values are allowed. See [Multi-repository Behavior](#multi-repository-behavior) for search and installation selection rules. |
 | Default | The repository marked as default in the configuration. This setting is deprecated; repository priorities are recommended. Selecting a default also raises its priority above every current repository. |
 
 Aliases must be unique on the local machine. Use short, meaningful aliases such as `stable`, `testing`, or `company`, and use the same alias for subsequent operations.
+
+The local repository selection key is `alias.value_or(name)`. Once a repository has an alias, only the alias can select it locally; its repository name is no longer used for local selection. When `--repo-url` is omitted, `ll-builder push --repo-name` resolves the configuration with this rule and pushes using the resolved repository name, not the alias.
 
 ## Manage Repositories
 

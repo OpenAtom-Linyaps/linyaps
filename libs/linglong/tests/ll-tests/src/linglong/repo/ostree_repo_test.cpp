@@ -16,13 +16,18 @@
 #include "linglong/repo/client_factory.h"
 #include "linglong/repo/config.h"
 #include "linglong/repo/ostree_repo.h"
+#include "linglong/utils/env.h"
 #include "linglong/utils/error/error.h"
+#include "linglong/utils/serialize/packageinfo_handler.h"
+
+#include <nlohmann/json.hpp>
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace linglong::repo::test {
@@ -55,12 +60,78 @@ api::types::v1::RepoConfigV2 createRepoConfig(std::string defaultRepo,
     };
 }
 
+// Check the link itself so dangling symlinks are detected.
+void expectNotExist(const std::filesystem::path &path)
+{
+    std::error_code ec;
+    EXPECT_EQ(std::filesystem::symlink_status(path, ec).type(),
+              std::filesystem::file_type::not_found)
+      << path;
+    EXPECT_TRUE(!ec || ec == std::errc::no_such_file_or_directory) << ec.message();
+}
+
 class RepoTest : public ::testing::Test
 {
 protected:
     void SetUp() override { }
 
     void TearDown() override { }
+};
+
+// Reproduces the layer layout created by the 1.7 migration.
+class LegacyLayerRemovalTest : public RepoTest
+{
+protected:
+    void SetUp() override
+    {
+        const auto repoRoot = tempDir.path() / "repo-root";
+        ASSERT_TRUE(fs::create_directories(repoRoot));
+        auto created = OSTreeRepo::create(repoRoot, createRepoConfig());
+        ASSERT_TRUE(created) << created.error().message();
+        repo = std::move(*created);
+
+        info = api::types::v1::PackageInfoV2{
+            .arch = std::vector<std::string>{ "x86_64" },
+            .channel = "main",
+            .id = "org.test.legacy",
+            .kind = "app",
+            .packageInfoV2Module = "binary",
+            .version = "1.0.0",
+        };
+        std::ofstream(binaryDir.path() / "info.json") << nlohmann::json(info).dump();
+
+        auto imported = repo->importLayerDir(package::LayerDir{ binaryDir.path() });
+        ASSERT_TRUE(imported) << imported.error().message();
+
+        auto reference = package::Reference::fromPackageInfo(info);
+        ASSERT_TRUE(reference) << reference.error().message();
+        ref = std::move(*reference);
+
+        layersDir = repoRoot / "layers";
+        deployedPath = layersDir / imported->commit;
+        legacyLayerDir =
+          layersDir / info.channel / info.id / info.version / info.arch.front() / "binary";
+    }
+
+    void replaceDeployedLayerWithSymlink(const std::filesystem::path &target, bool relative = true)
+    {
+        std::error_code ec;
+        fs::remove_all(deployedPath, ec);
+        ASSERT_FALSE(ec) << ec.message();
+        fs::create_directory_symlink(relative ? target.lexically_relative(layersDir) : target,
+                                     deployedPath,
+                                     ec);
+        ASSERT_FALSE(ec) << ec.message();
+    }
+
+    TempDir tempDir;
+    TempDir binaryDir;
+    std::unique_ptr<OSTreeRepo> repo;
+    api::types::v1::PackageInfoV2 info;
+    std::optional<package::Reference> ref;
+    std::filesystem::path layersDir;
+    std::filesystem::path deployedPath;
+    std::filesystem::path legacyLayerDir;
 };
 
 TEST_F(RepoTest, resolveDesktopFileExportPathUsesOverlayWhenPresent)
@@ -108,7 +179,6 @@ TEST_F(RepoTest, resolveEntryExportPathSkipsLegacySystemdUserWhenLibPathPreferre
 TEST_F(RepoTest, createPersistsConfigAndBootstrapsRepoArtifacts)
 {
     TempDir tempDir;
-    ASSERT_TRUE(tempDir.isValid());
 
     auto repoRoot = tempDir.path() / "repo-root";
     ASSERT_TRUE(fs::create_directories(repoRoot));
@@ -325,14 +395,44 @@ TEST_F(RepoTest, exportAppEntriesDoesNotExportElfVerificationDataAgain)
     EXPECT_FALSE(fs::exists(tempDir.path() / "entries/share/deepin-elf-verify"));
 }
 
+TEST_F(RepoTest, exportAppEntriesExportsBinaryWrapperWithoutEntriesDir)
+{
+    TempDir tempDir;
+    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+
+    const std::string commit = "no-entries-commit";
+    // Create the layer dir but no entries subtree: the white-listed entries export
+    // must early-return, but the appid binary wrapper must still be exported.
+    fs::create_directories(tempDir.path() / "layers" / commit);
+
+    api::types::v1::RepositoryCacheLayersItem item{
+        .commit = commit,
+        .info =
+          api::types::v1::PackageInfoV2{
+            .command = std::vector<std::string>{ "myapp" },
+            .id = "com.example.noentries",
+            .kind = "app",
+            .packageInfoV2Module = "binary",
+          },
+    };
+
+    auto result = ostreeRepo->exportAppEntries(tempDir.path() / "entries", item);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    // The wrapper is generated even though the layer has no entries directory.
+    auto binDir = tempDir.path() / "entries" / "bin";
+    EXPECT_TRUE(fs::exists(binDir / "com.example.noentries"));
+    EXPECT_TRUE(fs::is_symlink(binDir / "com.example.noentries"));
+    EXPECT_TRUE(
+      fs::exists(binDir / "apps" / "com.example.noentries" / "bin" / "com.example.noentries"));
+}
+
 TEST_F(RepoTest, moduleMergesUseBinaryInfo)
 {
     TempDir tempDir;
     TempDir developDir;
     TempDir binaryDir;
-    ASSERT_TRUE(tempDir.isValid());
-    ASSERT_TRUE(developDir.isValid());
-    ASSERT_TRUE(binaryDir.isValid());
 
     auto repoRoot = tempDir.path() / "repo-root";
     ASSERT_TRUE(fs::create_directories(repoRoot));
@@ -400,10 +500,169 @@ TEST_F(RepoTest, moduleMergesUseBinaryInfo)
     EXPECT_EQ(persistentMergedInfo->packageInfoV2Module, "binary");
 }
 
+TEST_F(RepoTest, moduleMergesKeepChannelsSeparate)
+{
+    for (const bool otherChannelHasMainModule : { false, true }) {
+        SCOPED_TRACE(otherChannelHasMainModule);
+        TempDir tempDir;
+        const auto repoRoot = tempDir.path() / "repo-root";
+        ASSERT_TRUE(fs::create_directories(repoRoot));
+        auto repo = OSTreeRepo::create(repoRoot, createRepoConfig());
+        ASSERT_TRUE(repo) << repo.error().message();
+
+        auto importModule = [&](const std::string &channel, const std::string &module) {
+            const auto name = channel + "-" + module;
+            const auto directory = tempDir.path() / name;
+            fs::create_directories(directory / "files");
+            const api::types::v1::PackageInfoV2 info{
+                .arch = { "x86_64" },
+                .channel = channel,
+                .id = "org.test.merge",
+                .kind = "app",
+                .packageInfoV2Module = module,
+                .version = "1.0.0",
+            };
+            std::ofstream(directory / "info.json") << nlohmann::json(info).dump();
+            std::ofstream(directory / "files" / name) << name;
+
+            auto imported = repo->get()->importLayerDir(package::LayerDir(directory));
+            ASSERT_TRUE(imported) << imported.error().message();
+        };
+
+        importModule("main", "binary");
+        importModule("main", "develop");
+        importModule("testing", "locale");
+        if (otherChannelHasMainModule) {
+            importModule("testing", "binary");
+            importModule("testing", "develop");
+        }
+
+        const auto mainRef = package::Reference::parse("main:org.test.merge/1.0.0/x86_64");
+        ASSERT_TRUE(mainRef);
+        fs::path mainMergedPath;
+        for (int merge = 0; merge < 2; ++merge) {
+            SCOPED_TRACE(merge);
+            auto merged = repo->get()->mergeModules();
+            ASSERT_TRUE(merged) << merged.error().message();
+
+            auto mainLayer = repo->get()->getMergedModuleDir(*mainRef, false);
+            ASSERT_TRUE(mainLayer) << mainLayer.error().message();
+            EXPECT_TRUE(fs::exists(mainLayer->path() / "files/main-binary"));
+            EXPECT_TRUE(fs::exists(mainLayer->path() / "files/main-develop"));
+            EXPECT_FALSE(fs::exists(mainLayer->path() / "files/testing-locale"));
+            EXPECT_FALSE(fs::exists(mainLayer->path() / "files/testing-binary"));
+            EXPECT_FALSE(fs::exists(mainLayer->path() / "files/testing-develop"));
+
+            auto mainInfo = mainLayer->info();
+            ASSERT_TRUE(mainInfo) << mainInfo.error().message();
+            EXPECT_EQ(mainInfo->channel, "main");
+            EXPECT_EQ(mainInfo->packageInfoV2Module, "binary");
+            if (merge == 0) {
+                mainMergedPath = mainLayer->path();
+            } else {
+                EXPECT_EQ(mainLayer->path(), mainMergedPath);
+            }
+
+            if (otherChannelHasMainModule) {
+                auto testingRef = package::Reference::parse("testing:org.test.merge/1.0.0/x86_64");
+                ASSERT_TRUE(testingRef);
+                auto testingLayer = repo->get()->getMergedModuleDir(*testingRef, false);
+                ASSERT_TRUE(testingLayer) << testingLayer.error().message();
+                EXPECT_NE(testingLayer->path(), mainLayer->path());
+                EXPECT_TRUE(fs::exists(testingLayer->path() / "files/testing-binary"));
+                EXPECT_TRUE(fs::exists(testingLayer->path() / "files/testing-develop"));
+                EXPECT_TRUE(fs::exists(testingLayer->path() / "files/testing-locale"));
+                EXPECT_FALSE(fs::exists(testingLayer->path() / "files/main-binary"));
+                EXPECT_FALSE(fs::exists(testingLayer->path() / "files/main-develop"));
+
+                auto testingInfo = testingLayer->info();
+                ASSERT_TRUE(testingInfo) << testingInfo.error().message();
+                EXPECT_EQ(testingInfo->channel, "testing");
+                EXPECT_EQ(testingInfo->packageInfoV2Module, "binary");
+            }
+        }
+    }
+}
+
+TEST_F(LegacyLayerRemovalTest, removeCleansLegacySymlinkLayout)
+{
+    ASSERT_TRUE(fs::create_directories(legacyLayerDir));
+    replaceDeployedLayerWithSymlink(legacyLayerDir);
+
+    auto removed = repo->remove(*ref, "binary");
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    // the symlink and empty legacy directories are removed
+    expectNotExist(deployedPath);
+    expectNotExist(legacyLayerDir);
+    expectNotExist(layersDir / info.channel);
+}
+
+TEST_F(LegacyLayerRemovalTest, removeRemovesLegacyLayerContent)
+{
+    ASSERT_TRUE(fs::create_directories(legacyLayerDir));
+    std::ofstream(legacyLayerDir / "layer-content") << "data";
+    replaceDeployedLayerWithSymlink(legacyLayerDir);
+
+    auto removed = repo->remove(*ref, "binary");
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    // legacy layer content is removed
+    expectNotExist(deployedPath);
+    expectNotExist(legacyLayerDir);
+    expectNotExist(layersDir / info.channel);
+}
+
+TEST_F(LegacyLayerRemovalTest, removeCleansDanglingLegacySymlink)
+{
+    // the legacy target is missing
+    replaceDeployedLayerWithSymlink(legacyLayerDir);
+
+    auto removed = repo->remove(*ref, "binary");
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    expectNotExist(deployedPath);
+}
+
+TEST_F(LegacyLayerRemovalTest, removeKeepsLegacyTargetOutsideLayers)
+{
+    TempDir outsideDir;
+    const auto externalTarget = outsideDir.path() / "x86_64";
+    ASSERT_TRUE(fs::create_directories(externalTarget));
+    std::ofstream(externalTarget / "layer-content") << "data";
+    replaceDeployedLayerWithSymlink(externalTarget, false);
+
+    auto removed = repo->remove(*ref, "binary");
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    // the link is removed, but targets outside layers/ are kept
+    expectNotExist(deployedPath);
+    std::error_code ec;
+    EXPECT_TRUE(fs::exists(externalTarget / "layer-content", ec));
+    EXPECT_FALSE(ec) << ec.message();
+}
+
+TEST_F(LegacyLayerRemovalTest, removeKeepsRelativeLegacyTargetOutsideLayers)
+{
+    TempDir outsideDir;
+    const auto externalTarget = outsideDir.path() / "x86_64";
+    ASSERT_TRUE(fs::create_directories(externalTarget));
+    std::ofstream(externalTarget / "layer-content") << "data";
+    replaceDeployedLayerWithSymlink(externalTarget, true);
+
+    auto removed = repo->remove(*ref, "binary");
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    // the link is removed, but relative targets escaping layers/ are kept
+    expectNotExist(deployedPath);
+    std::error_code ec;
+    EXPECT_TRUE(fs::exists(externalTarget / "layer-content", ec));
+    EXPECT_FALSE(ec) << ec.message();
+}
+
 TEST_F(RepoTest, createPrefersRepoLocalConfigOverFallbackConfig)
 {
     TempDir tempDir;
-    ASSERT_TRUE(tempDir.isValid());
 
     auto repoRoot = tempDir.path() / "repo-root";
     ASSERT_TRUE(fs::create_directories(repoRoot));
@@ -423,10 +682,47 @@ TEST_F(RepoTest, createPrefersRepoLocalConfigOverFallbackConfig)
     EXPECT_EQ(repo->get()->getConfig().repos.front().url, "https://example.com/repo-local");
 }
 
+TEST_F(RepoTest, getRepoByAliasUsesAliasOrName)
+{
+    TempDir tempDir;
+
+    auto repoRoot = tempDir.path() / "repo-root";
+    ASSERT_TRUE(fs::create_directories(repoRoot));
+
+    auto config = api::types::v1::RepoConfigV2{
+        .defaultRepo = "stable",
+        .repos = {
+            api::types::v1::Repo{ .alias = "hub",
+                                  .name = "myhub",
+                                  .priority = 100,
+                                  .url = "https://example.com/hub" },
+            api::types::v1::Repo{ .alias = std::nullopt,
+                                  .name = "stable",
+                                  .priority = 0,
+                                  .url = "https://example.com/stable" },
+        },
+        .version = 2,
+    };
+    auto repo = OSTreeRepo::create(repoRoot, config);
+    ASSERT_TRUE(repo.has_value()) << repo.error().message();
+
+    auto stable = repo->get()->getRepoByAlias("stable");
+    ASSERT_TRUE(stable.has_value()) << stable.error().message();
+    EXPECT_EQ(stable->name, "stable");
+    EXPECT_EQ(stable->url, "https://example.com/stable");
+
+    auto hub = repo->get()->getRepoByAlias("hub");
+    ASSERT_TRUE(hub.has_value()) << hub.error().message();
+    EXPECT_EQ(hub->name, "myhub");
+    EXPECT_EQ(hub->url, "https://example.com/hub");
+
+    EXPECT_FALSE(repo->get()->getRepoByAlias("myhub").has_value());
+    EXPECT_FALSE(repo->get()->getRepoByAlias("missing").has_value());
+}
+
 TEST_F(RepoTest, createFailsWhenRepoLocalConfigIsInvalid)
 {
     TempDir tempDir;
-    ASSERT_TRUE(tempDir.isValid());
 
     auto repoRoot = tempDir.path() / "repo-root";
     ASSERT_TRUE(fs::create_directories(repoRoot));
@@ -439,10 +735,24 @@ TEST_F(RepoTest, createFailsWhenRepoLocalConfigIsInvalid)
     EXPECT_FALSE(repo.has_value());
 }
 
+TEST_F(RepoTest, createRejectsInvalidFallbackConfigWhenRepoLocalConfigMissing)
+{
+    TempDir tempDir;
+
+    auto repoRoot = tempDir.path() / "repo-root";
+    ASSERT_TRUE(fs::create_directories(repoRoot));
+
+    auto invalidConfig =
+      api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    auto repo = OSTreeRepo::create(repoRoot, invalidConfig);
+
+    EXPECT_FALSE(repo.has_value());
+    EXPECT_FALSE(fs::exists(repoRoot / "config.yaml"));
+}
+
 TEST_F(RepoTest, loadFromPathFailsWhenCacheIsMissingButCreateCanRepairIt)
 {
     TempDir tempDir;
-    ASSERT_TRUE(tempDir.isValid());
 
     auto repoRoot = tempDir.path() / "repo-root";
     ASSERT_TRUE(fs::create_directories(repoRoot));
@@ -467,7 +777,6 @@ TEST_F(RepoTest, loadFromPathFailsWhenCacheIsMissingButCreateCanRepairIt)
 TEST_F(RepoTest, exportDirRejectsDestinationsOutsideRoot)
 {
     TempDir tempDir("repo_export_path_");
-    ASSERT_TRUE(tempDir.isValid());
     const auto root = tempDir.path();
     const auto source = root / "src";
     const auto entries = root / "entries";
@@ -491,7 +800,6 @@ TEST_F(RepoTest, exportDirPreservesDesktopLocationsDuringRebuild)
             SCOPED_TRACE(existingLocations);
             SCOPED_TRACE(overlayEnabled);
             TempDir tempDir("repo_export_rebuild_");
-            ASSERT_TRUE(tempDir.isValid());
             const auto root = tempDir.path();
             const auto live = root / "entries";
             const auto staging = root / "entries_new_test";
@@ -548,7 +856,6 @@ TEST_F(RepoTest, exportDir)
 {
     // 准备测试环境
     TempDir tempDir("repo_test_");
-    ASSERT_TRUE(tempDir.isValid()) << "Failed to create temporary directory";
     std::error_code ec;
     bool created = fs::create_directories(tempDir.path(), ec);
     EXPECT_FALSE(ec) << "Error creating directory: " << ec.message();
@@ -764,6 +1071,32 @@ auto create_response_from_data(const std::vector<AppData> &app_data_list)
     return fuzzy_search_app_200_response_create(200, list, nullptr, nullptr);
 }
 
+auto create_response_from_raw_data(const std::vector<AppData> &app_data_list)
+{
+    list_t *list = list_createList();
+    for (const auto &data : app_data_list) {
+        auto dup = [](const char *s) {
+            return s == nullptr ? nullptr : strdup(s);
+        };
+        auto *item = request_register_struct_create(dup(data.app_id),
+                                                    dup(data.arch),
+                                                    dup(data.base),
+                                                    dup(data.channel),
+                                                    dup(data.description),
+                                                    dup(data.id),
+                                                    dup(data.kind),
+                                                    dup(data.module),
+                                                    dup(data.name),
+                                                    dup(data.repo_name),
+                                                    dup(data.runtime),
+                                                    data.size,
+                                                    dup(data.uab_url),
+                                                    dup(data.version));
+        list_addElement(list, item);
+    }
+    return fuzzy_search_app_200_response_create(200, list, nullptr, nullptr);
+}
+
 class OSTreeRepoMock : public repo::OSTreeRepo
 {
 public:
@@ -804,6 +1137,25 @@ public:
                 fuzzySearch,
                 (request_fuzzy_search_req_t * req),
                 (override));
+    MOCK_METHOD((std::unique_ptr<sign_in_200_response_t, decltype(&sign_in_200_response_free)>),
+                signIn,
+                (request_auth_t * req),
+                (override));
+    MOCK_METHOD((std::unique_ptr<new_upload_task_id_200_response_t,
+                                 decltype(&new_upload_task_id_200_response_free)>),
+                newUploadTaskID,
+                (char *token, schema_new_upload_task_req_t *req),
+                (override));
+    MOCK_METHOD(
+      (std::unique_ptr<api_upload_task_file_resp_t, decltype(&api_upload_task_file_resp_free)>),
+      uploadTaskFile,
+      (char *token, char *taskID, binary_t *binary),
+      (override));
+    MOCK_METHOD((std::unique_ptr<upload_task_info_200_response_t,
+                                 decltype(&upload_task_info_200_response_free)>),
+                uploadTaskInfo,
+                (char *token, char *taskID),
+                (override));
 };
 
 TEST(OSTreeRepoTest, searchRemote_Search)
@@ -834,6 +1186,124 @@ TEST(OSTreeRepoTest, searchRemote_Search)
     EXPECT_EQ(result->size(), 1);
     EXPECT_EQ((*result)[0].id, "com.example.cpp");
     EXPECT_EQ((*result)[0].version, "1.0.0");
+    EXPECT_EQ((*result)[0].schemaVersion, PACKAGE_INFO_VERSION);
+    EXPECT_EQ((*result)[0].arch, std::vector<std::string>{ "x86_64" });
+    EXPECT_EQ((*result)[0].size, 0);
+}
+
+TEST(OSTreeRepoTest, searchRemote_SkipMissingRequired)
+{
+    TempDir tempDir;
+    OSTreeRepoMock mockRepo(tempDir.path());
+    repo::OSTreeRepo &repo = mockRepo;
+
+    auto fuzzyRef = package::FuzzyReference::parse("com.example.app");
+    auto repoConfig = api::types::v1::Repo{ .name = "test", .url = "http://localhost:8080" };
+    auto client = apiClient_create_with_base_path(repoConfig.url.c_str(), nullptr, nullptr);
+    auto clientAPI = new MockClientAPIWrapper(client);
+
+    std::vector<AppData> test_data = {
+        { .app_id = "com.example.ok",
+          .arch = "x86_64",
+          .base = "base",
+          .channel = "main",
+          .kind = "app",
+          .module = "binary",
+          .name = "name",
+          .version = "1.0.0" },
+        { .app_id = "com.example.bad",
+          .arch = "x86_64",
+          .base = nullptr,
+          .channel = "main",
+          .kind = "app",
+          .module = "binary",
+          .name = "name",
+          .version = "1.0.0" },
+    };
+    auto resp = create_response_from_raw_data(test_data);
+
+    EXPECT_CALL(*clientAPI, fuzzySearch(_))
+      .WillOnce(Return(std::unique_ptr<fuzzy_search_app_200_response_t,
+                                       decltype(&fuzzy_search_app_200_response_free)>(
+        resp,
+        &fuzzy_search_app_200_response_free)));
+    EXPECT_CALL(mockRepo, createClientV2(repoConfig.url))
+      .WillOnce(Return(std::unique_ptr<ClientAPIWrapper>(clientAPI)));
+
+    auto result = repo.searchRemote(*fuzzyRef, repoConfig);
+
+    EXPECT_TRUE(result.has_value());
+    EXPECT_EQ(result->size(), 1);
+    EXPECT_EQ((*result)[0].id, "com.example.ok");
+}
+
+TEST(OSTreeRepoTest, searchRemote_SkipNullEntry)
+{
+    TempDir tempDir;
+    OSTreeRepoMock mockRepo(tempDir.path());
+    repo::OSTreeRepo &repo = mockRepo;
+
+    auto fuzzyRef = package::FuzzyReference::parse("com.example.app");
+    auto repoConfig = api::types::v1::Repo{ .name = "test", .url = "http://localhost:8080" };
+    auto client = apiClient_create_with_base_path(repoConfig.url.c_str(), nullptr, nullptr);
+    auto clientAPI = new MockClientAPIWrapper(client);
+
+    list_t *list = list_createList();
+    list_addElement(list, nullptr);
+    auto resp = fuzzy_search_app_200_response_create(200, list, nullptr, nullptr);
+
+    EXPECT_CALL(*clientAPI, fuzzySearch(_))
+      .WillOnce(Return(std::unique_ptr<fuzzy_search_app_200_response_t,
+                                       decltype(&fuzzy_search_app_200_response_free)>(
+        resp,
+        &fuzzy_search_app_200_response_free)));
+    EXPECT_CALL(mockRepo, createClientV2(repoConfig.url))
+      .WillOnce(Return(std::unique_ptr<ClientAPIWrapper>(clientAPI)));
+
+    auto result = repo.searchRemote(*fuzzyRef, repoConfig);
+
+    EXPECT_TRUE(result.has_value());
+    EXPECT_TRUE(result->empty());
+}
+
+TEST(OSTreeRepoTest, searchRemote_MissingOptionalFields)
+{
+    TempDir tempDir;
+    OSTreeRepoMock mockRepo(tempDir.path());
+    repo::OSTreeRepo &repo = mockRepo;
+
+    auto fuzzyRef = package::FuzzyReference::parse("com.example.app");
+    auto repoConfig = api::types::v1::Repo{ .name = "test", .url = "http://localhost:8080" };
+    auto client = apiClient_create_with_base_path(repoConfig.url.c_str(), nullptr, nullptr);
+    auto clientAPI = new MockClientAPIWrapper(client);
+
+    std::vector<AppData> test_data = { { .app_id = "com.example.cpp",
+                                         .arch = "x86_64",
+                                         .base = "base",
+                                         .channel = "main",
+                                         .description = nullptr,
+                                         .kind = "app",
+                                         .module = "binary",
+                                         .name = "name",
+                                         .runtime = nullptr,
+                                         .version = "1.0.0" } };
+    auto resp = create_response_from_raw_data(test_data);
+
+    EXPECT_CALL(*clientAPI, fuzzySearch(_))
+      .WillOnce(Return(std::unique_ptr<fuzzy_search_app_200_response_t,
+                                       decltype(&fuzzy_search_app_200_response_free)>(
+        resp,
+        &fuzzy_search_app_200_response_free)));
+    EXPECT_CALL(mockRepo, createClientV2(repoConfig.url))
+      .WillOnce(Return(std::unique_ptr<ClientAPIWrapper>(clientAPI)));
+
+    auto result = repo.searchRemote(*fuzzyRef, repoConfig);
+
+    EXPECT_TRUE(result.has_value());
+    EXPECT_EQ(result->size(), 1);
+    EXPECT_FALSE((*result)[0].description.has_value());
+    EXPECT_FALSE((*result)[0].runtime.has_value());
+    EXPECT_EQ((*result)[0].schemaVersion, PACKAGE_INFO_VERSION);
 }
 
 TEST(OSTreeRepoTest, BuildPullRefCandidatesFallbackToRuntimeForBinary)
@@ -1205,6 +1675,981 @@ TEST(OSTreeRepoTest, matchRemoteByPriority_UseHighestPriority)
 
 } // namespace
 
+namespace {
+
+TEST_F(RepoTest, exportAppBinariesCreatesDefaultAppidScript)
+{
+    TempDir tempDir;
+    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+
+    api::types::v1::RepositoryCacheLayersItem item{
+        .commit = "bin-commit",
+        .info =
+          api::types::v1::PackageInfoV2{
+            .command = std::vector<std::string>{ "myapp" },
+            .id = "com.example.app",
+            .kind = "app",
+            .packageInfoV2Module = "binary",
+          },
+    };
+
+    auto entriesDir = tempDir.path() / "entries";
+    auto result = ostreeRepo->exportAppBinaries(entriesDir, item);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    auto binDir = entriesDir / "bin";
+    // A single script named after the appid is exported; nothing else.
+    EXPECT_TRUE(fs::exists(binDir / "com.example.app"));
+    EXPECT_FALSE(fs::exists(binDir / "mytool"));
+    // The entries/share dir referenced by the environment injection is ensured.
+    EXPECT_TRUE(fs::is_directory(entriesDir / "share"));
+
+    // Verify script content uses the full command array
+    std::ifstream defaultScript(binDir / "com.example.app");
+    std::string content((std::istreambuf_iterator<char>(defaultScript)),
+                        std::istreambuf_iterator<char>());
+    EXPECT_NE(content.find("exec ll-cli run 'com.example.app' -- 'myapp' \"$@\""),
+              std::string::npos);
+}
+
+TEST_F(RepoTest, exportAppBinariesExportsFullCommandArray)
+{
+    TempDir tempDir;
+    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+
+    api::types::v1::RepositoryCacheLayersItem item{
+        .commit = "bin-commit",
+        .info =
+          api::types::v1::PackageInfoV2{
+            .command = std::vector<std::string>{ "myapp", "--no-gui", "--verbose" },
+            .id = "com.example.app",
+            .kind = "app",
+            .packageInfoV2Module = "binary",
+          },
+    };
+
+    auto entriesDir = tempDir.path() / "entries";
+    auto result = ostreeRepo->exportAppBinaries(entriesDir, item);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    auto binDir = entriesDir / "bin";
+    EXPECT_TRUE(fs::exists(binDir / "com.example.app"));
+
+    // Verify the entire command array is included in the script
+    std::ifstream defaultScript(binDir / "com.example.app");
+    std::string content((std::istreambuf_iterator<char>(defaultScript)),
+                        std::istreambuf_iterator<char>());
+    EXPECT_NE(
+      content.find("exec ll-cli run 'com.example.app' -- 'myapp' '--no-gui' '--verbose' \"$@\""),
+      std::string::npos);
+}
+
+TEST_F(RepoTest, exportAppBinariesSkipsWhenCommandEmpty)
+{
+    TempDir tempDir;
+    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+
+    api::types::v1::RepositoryCacheLayersItem item{
+        .commit = "no-cmd-commit",
+        .info =
+          api::types::v1::PackageInfoV2{
+            .id = "com.example.nocmd",
+            .kind = "app",
+            .packageInfoV2Module = "binary",
+          },
+    };
+
+    auto entriesDir = tempDir.path() / "entries";
+    // A previous version of the layer exported a wrapper for this app; upgrading to
+    // a command-less layer must clean the stale wrapper up.
+    auto binDir = entriesDir / "bin";
+    auto appBinDir = binDir / "apps" / "com.example.nocmd" / "bin";
+    fs::create_directories(appBinDir);
+    std::ofstream(appBinDir / "com.example.nocmd")
+      << "#!/usr/bin/env sh\nexec ll-cli run com.example.nocmd -- 'myapp' \"$@\"\n";
+    fs::create_symlink("apps/com.example.nocmd/bin/com.example.nocmd",
+                       binDir / "com.example.nocmd");
+
+    auto result = ostreeRepo->exportAppBinaries(entriesDir, item);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    // No scripts should be created when command is empty, and the stale wrapper from a
+    // previous version must be removed along with its script directory.
+    EXPECT_FALSE(fs::exists(binDir / "com.example.nocmd"));
+    EXPECT_FALSE(fs::is_symlink(binDir / "com.example.nocmd"));
+    EXPECT_FALSE(fs::exists(appBinDir));
+}
+
+TEST_F(RepoTest, exportAppBinariesSkipsNonBinaryModule)
+{
+    TempDir tempDir;
+    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+
+    api::types::v1::RepositoryCacheLayersItem item{
+        .commit = "develop-commit",
+        .info =
+          api::types::v1::PackageInfoV2{
+            .command = std::vector<std::string>{ "myapp" },
+            .id = "com.example.develop",
+            .kind = "app",
+            .packageInfoV2Module = "develop",
+          },
+    };
+
+    auto entriesDir = tempDir.path() / "entries";
+    auto result = ostreeRepo->exportAppBinaries(entriesDir, item);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    // The wrapper is owned by the binary module; non-binary modules must not create it.
+    EXPECT_FALSE(fs::exists(entriesDir / "bin" / "com.example.develop"));
+}
+
+TEST_F(RepoTest, exportAppBinariesIdempotentUpsert)
+{
+    TempDir tempDir;
+    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+
+    auto entriesDir = tempDir.path() / "entries";
+    auto binDir = entriesDir / "bin";
+    const std::string scriptPath = (binDir / "com.example.upsert").string();
+
+    auto makeItem = [](const std::vector<std::string> &command) {
+        return api::types::v1::RepositoryCacheLayersItem{
+            .commit = "upsert-commit",
+            .info =
+              api::types::v1::PackageInfoV2{
+                .command = command,
+                .id = "com.example.upsert",
+                .kind = "app",
+                .packageInfoV2Module = "binary",
+              },
+        };
+    };
+
+    // First export creates the wrapper
+    auto result = ostreeRepo->exportAppBinaries(entriesDir, makeItem({ "myapp" }));
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_TRUE(fs::exists(scriptPath));
+
+    // Same command again: idempotent no-op, content unchanged
+    result = ostreeRepo->exportAppBinaries(entriesDir, makeItem({ "myapp" }));
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    {
+        std::ifstream script(scriptPath);
+        std::string content((std::istreambuf_iterator<char>(script)),
+                            std::istreambuf_iterator<char>());
+        EXPECT_NE(content.find("exec ll-cli run 'com.example.upsert' -- 'myapp' \"$@\""),
+                  std::string::npos);
+    }
+
+    // Changed command: the wrapper is overwritten to reflect the new command
+    result = ostreeRepo->exportAppBinaries(entriesDir, makeItem({ "newcmd", "--flag" }));
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    {
+        std::ifstream script(scriptPath);
+        std::string content((std::istreambuf_iterator<char>(script)),
+                            std::istreambuf_iterator<char>());
+        EXPECT_NE(content.find("exec ll-cli run 'com.example.upsert' -- 'newcmd' '--flag' \"$@\""),
+                  std::string::npos);
+        // the old command must be gone
+        EXPECT_EQ(content.find("'myapp'"), std::string::npos);
+    }
+}
+
+TEST_F(RepoTest, unexportAppEntriesRemovesBinaryScripts)
+{
+    TempDir tempDir;
+    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+
+    const std::string commit = "unexport-bin-commit";
+    auto layerDir = tempDir.path() / "layers" / commit;
+    fs::create_directories(layerDir);
+
+    // Write info.json (all required fields for PackageInfoV2) and a cache with a single
+    // layer for the app. Unexporting it is the last layer removal.
+    nlohmann::json infoJson = {
+        { "arch", nlohmann::json::array({ "x86_64" }) },
+        { "base", "org.deepin.base/23.0.0" },
+        { "channel", "main" },
+        { "command", nlohmann::json::array({ "myapp" }) },
+        { "id", "com.example.unexport" },
+        { "kind", "app" },
+        { "module", "binary" },
+        { "name", "Test Unexport" },
+        { "schema_version", "2" },
+        { "size", 0 },
+        { "version", "1.0.0" },
+    };
+    std::ofstream(layerDir / "info.json") << infoJson.dump();
+
+    nlohmann::json layer{ { "commit", commit }, { "repo", "stable" }, { "info", infoJson } };
+    nlohmann::json cache;
+    cache["config"] = nlohmann::json::object(
+      { { "defaultRepo", "" }, { "repos", nlohmann::json::array() }, { "version", 2 } });
+    cache["layers"] = nlohmann::json::array({ layer });
+    cache["ll-version"] = "1.0.0";
+    cache["version"] = "2";
+    std::ofstream(tempDir.path() / "states.json") << cache.dump();
+    ASSERT_TRUE(ostreeRepo->initCache(false).has_value());
+
+    auto entriesDir = tempDir.path() / "entries";
+    auto binDir = entriesDir / "bin";
+    auto appBinDir = binDir / "apps" / "com.example.unexport" / "bin";
+    fs::create_directories(appBinDir);
+
+    // Create the appid-named wrapper script and its symlink in entries/bin/
+    std::ofstream(appBinDir / "com.example.unexport")
+      << "#!/usr/bin/env sh\nexec ll-cli run com.example.unexport -- 'myapp' \"$@\"\n";
+    fs::create_symlink("apps/com.example.unexport/bin/com.example.unexport",
+                       binDir / "com.example.unexport");
+
+    EXPECT_TRUE(fs::exists(binDir / "com.example.unexport"));
+    EXPECT_TRUE(fs::is_symlink(binDir / "com.example.unexport"));
+    EXPECT_TRUE(fs::exists(appBinDir / "com.example.unexport"));
+
+    auto result = ostreeRepo->unexportAppEntries(entriesDir, { layerDir });
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    // The wrapper symlink and the per-app script directory are removed.
+    EXPECT_FALSE(fs::exists(binDir / "com.example.unexport"));
+    EXPECT_FALSE(fs::is_symlink(binDir / "com.example.unexport"));
+    EXPECT_FALSE(fs::exists(appBinDir));
+}
+
+TEST_F(RepoTest, unexportKeepsWrapperWhenAnotherLayerOfSameAppRemains)
+{
+    TempDir tempDir;
+    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+
+    // Two layers of the same app id (e.g. an upgrade from v1 to v2).
+    const std::string oldCommit = "unexport-old-commit";
+    const std::string newCommit = "unexport-new-commit";
+    auto oldLayerDir = tempDir.path() / "layers" / oldCommit;
+    auto newLayerDir = tempDir.path() / "layers" / newCommit;
+    fs::create_directories(oldLayerDir);
+    fs::create_directories(newLayerDir);
+
+    nlohmann::json infoJson = {
+        { "arch", nlohmann::json::array({ "x86_64" }) },
+        { "base", "org.deepin.base/23.0.0" },
+        { "channel", "main" },
+        { "command", nlohmann::json::array({ "newapp" }) },
+        { "id", "com.example.upgrade" },
+        { "kind", "app" },
+        { "module", "binary" },
+        { "name", "Test Upgrade" },
+        { "schema_version", "2" },
+        { "size", 0 },
+        { "version", "2.0.0" },
+    };
+    std::ofstream(oldLayerDir / "info.json") << infoJson.dump();
+
+    nlohmann::json oldLayer{ { "commit", oldCommit }, { "repo", "stable" }, { "info", infoJson } };
+    nlohmann::json newLayer{ { "commit", newCommit }, { "repo", "stable" }, { "info", infoJson } };
+    nlohmann::json cache;
+    cache["config"] = nlohmann::json::object(
+      { { "defaultRepo", "" }, { "repos", nlohmann::json::array() }, { "version", 2 } });
+    cache["layers"] = nlohmann::json::array({ oldLayer, newLayer });
+    cache["ll-version"] = "1.0.0";
+    cache["version"] = "2";
+    std::ofstream(tempDir.path() / "states.json") << cache.dump();
+    ASSERT_TRUE(ostreeRepo->initCache(false).has_value());
+
+    auto entriesDir = tempDir.path() / "entries";
+    auto binDir = entriesDir / "bin";
+    auto appBinDir = binDir / "apps" / "com.example.upgrade" / "bin";
+    fs::create_directories(appBinDir);
+    std::ofstream(appBinDir / "com.example.upgrade")
+      << "#!/usr/bin/env sh\nexec ll-cli run com.example.upgrade -- 'newapp' \"$@\"\n";
+    fs::create_symlink("apps/com.example.upgrade/bin/com.example.upgrade",
+                       binDir / "com.example.upgrade");
+
+    // Unexport only the old layer, as an upgrade does after apply(new).
+    auto result = ostreeRepo->unexportAppEntries(entriesDir, { oldLayerDir });
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    // The wrapper must be kept because the new version still exists.
+    EXPECT_TRUE(fs::exists(binDir / "com.example.upgrade"));
+    EXPECT_TRUE(fs::is_symlink(binDir / "com.example.upgrade"));
+    EXPECT_TRUE(fs::exists(appBinDir / "com.example.upgrade"));
+}
+
+TEST_F(RepoTest, unexportRemovesWrapperWhenAllLayersOfAppRemoved)
+{
+    TempDir tempDir;
+    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+
+    // Two modules (binary + develop) of one app, both removed in the same unexport batch.
+    const std::string binCommit = "unexport-bin-module";
+    const std::string devCommit = "unexport-develop-module";
+    auto binLayerDir = tempDir.path() / "layers" / binCommit;
+    auto devLayerDir = tempDir.path() / "layers" / devCommit;
+    fs::create_directories(binLayerDir);
+    fs::create_directories(devLayerDir);
+
+    auto makeInfo = [](const std::string &module) {
+        return nlohmann::json{
+            { "arch", nlohmann::json::array({ "x86_64" }) },
+            { "base", "org.deepin.base/23.0.0" },
+            { "channel", "main" },
+            { "command", nlohmann::json::array({ "myapp" }) },
+            { "id", "com.example.modules" },
+            { "kind", "app" },
+            { "module", module },
+            { "name", "Test Modules" },
+            { "schema_version", "2" },
+            { "size", 0 },
+            { "version", "1.0.0" },
+        };
+    };
+    std::ofstream(binLayerDir / "info.json") << makeInfo("binary").dump();
+    std::ofstream(devLayerDir / "info.json") << makeInfo("develop").dump();
+
+    nlohmann::json binLayer{ { "commit", binCommit },
+                             { "repo", "stable" },
+                             { "info", makeInfo("binary") } };
+    nlohmann::json devLayer{ { "commit", devCommit },
+                             { "repo", "stable" },
+                             { "info", makeInfo("develop") } };
+    nlohmann::json cache;
+    cache["config"] = nlohmann::json::object(
+      { { "defaultRepo", "" }, { "repos", nlohmann::json::array() }, { "version", 2 } });
+    cache["layers"] = nlohmann::json::array({ binLayer, devLayer });
+    cache["ll-version"] = "1.0.0";
+    cache["version"] = "2";
+    std::ofstream(tempDir.path() / "states.json") << cache.dump();
+    ASSERT_TRUE(ostreeRepo->initCache(false).has_value());
+
+    auto entriesDir = tempDir.path() / "entries";
+    auto binDir = entriesDir / "bin";
+    auto appBinDir = binDir / "apps" / "com.example.modules" / "bin";
+    fs::create_directories(appBinDir);
+    std::ofstream(appBinDir / "com.example.modules")
+      << "#!/usr/bin/env sh\nexec ll-cli run com.example.modules -- 'myapp' \"$@\"\n";
+    fs::create_symlink("apps/com.example.modules/bin/com.example.modules",
+                       binDir / "com.example.modules");
+
+    // Both layers are removed together: this is the last layer of the app.
+    auto result = ostreeRepo->unexportAppEntries(entriesDir, { binLayerDir, devLayerDir });
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    EXPECT_FALSE(fs::exists(binDir / "com.example.modules"));
+    EXPECT_FALSE(fs::is_symlink(binDir / "com.example.modules"));
+    EXPECT_FALSE(fs::exists(appBinDir));
+}
+
 } // namespace
+} // namespace
+
+TEST_F(RepoTest, exportDirRewritesDesktopDbusSystemdAndContextMenuEntries)
+{
+    TempDir tempDir("repo_export_rewrite_");
+    const auto root = tempDir.path();
+    const auto source = root / "src";
+    const auto anchors = root / "anchors";
+    fs::create_directories(anchors);
+
+    const auto addHardLinkedSource = [&](const fs::path &relative, const std::string &content) {
+        const auto path = source / relative;
+        fs::create_directories(path.parent_path());
+        const auto origin = fs::path{ path.string() + ".linyaps.original" };
+        std::ofstream(path) << content;
+        std::ofstream(origin) << content;
+        fs::create_hard_link(origin, anchors / path.filename());
+    };
+
+    addHardLinkedSource("share/applications/app.desktop",
+                        "[Desktop Entry]\n"
+                        "Name=Example App\n"
+                        "Exec=/bin/echo %F\n"
+                        "Type=Application\n");
+    addHardLinkedSource("share/dbus-1/services/org.test.service",
+                        "[D-BUS Service]\n"
+                        "Name=org.test\n"
+                        "Exec=/bin/test\n");
+    addHardLinkedSource("share/systemd/user/test.service",
+                        "[Unit]\n"
+                        "Description=Test Service\n\n"
+                        "[Service]\n"
+                        "ExecStart=/bin/test\n"
+                        "ExecReload=/bin/test reload\n");
+    addHardLinkedSource("share/applications/context-menus/org.test.conf",
+                        "[Desktop Entry]\n"
+                        "Exec=/bin/context %U\n");
+    const auto alreadyRewritten = source / "share/systemd/user/prefixed.service";
+    fs::create_directories(alreadyRewritten.parent_path());
+    const auto alreadyRewrittenOrigin = fs::path{ alreadyRewritten.string() + ".linyaps.original" };
+    std::ofstream(alreadyRewritten)
+      << "[Service]\nExecStart=/usr/bin/ll-cli run org.test.app -- /bin/test\n";
+    std::ofstream(alreadyRewrittenOrigin)
+      << "[Service]\nExecStart=/usr/bin/ll-cli run org.test.app -- /bin/test\n";
+    fs::create_hard_link(alreadyRewrittenOrigin, anchors / alreadyRewritten.filename());
+
+    const auto config =
+      api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
+    MockOstreeRepo repo(root / "repo", config);
+    const auto entries = root / "repo" / "entries";
+    fs::create_directories(entries);
+    repo.wrapGetOverlayShareDirFunc = [entries]() {
+        return entries / "share";
+    };
+
+    auto result = repo.exportDir("org.test.app", source, entries, "", 10);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    std::ifstream desktop(source / "share/applications/app.desktop");
+    const std::string desktopContent((std::istreambuf_iterator<char>(desktop)),
+                                     std::istreambuf_iterator<char>());
+    EXPECT_THAT(desktopContent, ::testing::HasSubstr("run org.test.app"));
+    EXPECT_THAT(desktopContent, ::testing::HasSubstr("--file %F"));
+    EXPECT_THAT(desktopContent, ::testing::HasSubstr("X-linglong=org.test.app"));
+    EXPECT_THAT(desktopContent, ::testing::HasSubstr("TryExec="));
+
+    std::ifstream dbus(source / "share/dbus-1/services/org.test.service");
+    const std::string dbusContent((std::istreambuf_iterator<char>(dbus)),
+                                  std::istreambuf_iterator<char>());
+    EXPECT_THAT(dbusContent, ::testing::HasSubstr("run org.test.app -- /bin/test"));
+
+    std::ifstream systemd(source / "share/systemd/user/test.service");
+    const std::string systemdContent((std::istreambuf_iterator<char>(systemd)),
+                                     std::istreambuf_iterator<char>());
+    EXPECT_THAT(systemdContent, ::testing::HasSubstr("ExecStart="));
+    EXPECT_THAT(systemdContent, ::testing::HasSubstr("run org.test.app -- /bin/test"));
+    EXPECT_THAT(systemdContent, ::testing::HasSubstr("ExecReload="));
+    EXPECT_THAT(systemdContent, ::testing::HasSubstr("run org.test.app -- /bin/test reload"));
+
+    std::ifstream contextMenu(source / "share/applications/context-menus/org.test.conf");
+    const std::string contextMenuContent((std::istreambuf_iterator<char>(contextMenu)),
+                                         std::istreambuf_iterator<char>());
+    EXPECT_THAT(contextMenuContent, ::testing::HasSubstr("run org.test.app"));
+    EXPECT_THAT(contextMenuContent, ::testing::HasSubstr("--url %U"));
+
+    std::ifstream prefixed(source / "share/systemd/user/prefixed.service");
+    const std::string prefixedContent((std::istreambuf_iterator<char>(prefixed)),
+                                      std::istreambuf_iterator<char>());
+    EXPECT_THAT(prefixedContent, ::testing::HasSubstr("run org.test.app -- /bin/test"));
+}
+
+} // namespace linglong::repo::test
+
+namespace linglong::repo::test {
+
+namespace {
+
+using ::testing::_;
+using ::testing::Invoke;
+
+using SignInPtr = std::unique_ptr<sign_in_200_response_t, decltype(&sign_in_200_response_free)>;
+using NewTaskPtr = std::unique_ptr<new_upload_task_id_200_response_t,
+                                   decltype(&new_upload_task_id_200_response_free)>;
+using UploadFilePtr =
+  std::unique_ptr<api_upload_task_file_resp_t, decltype(&api_upload_task_file_resp_free)>;
+using UploadInfoPtr =
+  std::unique_ptr<upload_task_info_200_response_t, decltype(&upload_task_info_200_response_free)>;
+
+SignInPtr makeSignInResponse(int code, const std::string &msg = {})
+{
+    return SignInPtr{ sign_in_200_response_create(code,
+                                                  response_sign_in_create(strdup("test")),
+                                                  msg.empty() ? nullptr : strdup(msg.c_str()),
+                                                  nullptr),
+                      &sign_in_200_response_free };
+}
+
+NewTaskPtr makeNewTaskResponse(int code,
+                               const std::string &id = "task-1",
+                               const std::string &msg = {})
+{
+    return NewTaskPtr{ new_upload_task_id_200_response_create(
+                         code,
+                         response_new_upload_task_resp_create(strdup(id.c_str())),
+                         msg.empty() ? nullptr : strdup(msg.c_str()),
+                         nullptr),
+                       &new_upload_task_id_200_response_free };
+}
+
+UploadFilePtr makeUploadFileResponse(int code, const std::string &msg = {})
+{
+    return UploadFilePtr{ api_upload_task_file_resp_create(
+                            code,
+                            response_upload_task_resp_create(strdup("watch-1")),
+                            msg.empty() ? nullptr : strdup(msg.c_str()),
+                            nullptr),
+                          &api_upload_task_file_resp_free };
+}
+
+UploadInfoPtr makeUploadInfoResponse(int code,
+                                     const std::string &status = "complete",
+                                     const std::string &msg = {})
+{
+    return UploadInfoPtr{ upload_task_info_200_response_create(
+                            code,
+                            response_upload_task_status_info_create(strdup(status.c_str())),
+                            msg.empty() ? nullptr : strdup(msg.c_str()),
+                            nullptr),
+                          &upload_task_info_200_response_free };
+}
+
+class PushRepoMock : public repo::OSTreeRepo
+{
+public:
+    PushRepoMock(const std::filesystem::path &path,
+                 api::types::v1::RepoConfigV2 config =
+                   api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 })
+        : repo::OSTreeRepo(path, std::move(config))
+    {
+    }
+
+    MOCK_METHOD(utils::error::Result<package::LayerDir>,
+                getLayerDir,
+                (const package::Reference &ref, const std::string &module),
+                (override, const, noexcept));
+    MOCK_METHOD(std::unique_ptr<ClientAPIWrapper>,
+                createClientV2,
+                (const std::string &url),
+                (override, const));
+};
+
+class LatestRepoMock : public repo::OSTreeRepo
+{
+public:
+    LatestRepoMock(const std::filesystem::path &path)
+        : repo::OSTreeRepo(
+            path, api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 })
+    {
+    }
+
+    MOCK_METHOD(utils::error::Result<repo::RemotePackages>,
+                matchRemoteByPriority,
+                (const package::FuzzyReference &fuzzyRef,
+                 const std::optional<api::types::v1::Repo> &repo),
+                (override, const, noexcept));
+};
+
+std::filesystem::path makeLayerDirectory(const TempDir &tempDir,
+                                         const std::string &name = "layer",
+                                         const std::string &id = "org.example.app",
+                                         const std::string &version = "1.0.0.0")
+{
+    const auto layer = tempDir.path() / name;
+    std::filesystem::create_directories(layer / "files");
+    std::ofstream(layer / "files" / "demo") << "demo";
+    api::types::v1::PackageInfoV2 info{
+        .arch = std::vector<std::string>{ "x86_64" },
+        .channel = "main",
+        .id = id,
+        .kind = "runtime",
+        .packageInfoV2Module = "binary",
+        .version = version,
+    };
+    std::ofstream(layer / "info.json") << nlohmann::json(info).dump();
+    return layer;
+}
+
+std::vector<std::string> listRefCommits(const std::filesystem::path &ostreeRepoDir)
+{
+    std::vector<std::string> commits;
+    g_autoptr(GError) gErr = nullptr;
+    g_autoptr(GFile) repoPath = g_file_new_for_path(ostreeRepoDir.c_str());
+    g_autoptr(OstreeRepo) ostreeRepo = ostree_repo_new(repoPath);
+    EXPECT_NE(ostree_repo_open(ostreeRepo, nullptr, &gErr), FALSE)
+      << (gErr == nullptr ? std::string{} : std::string{ gErr->message });
+
+    g_autoptr(GHashTable) refs = nullptr;
+    EXPECT_NE(ostree_repo_list_refs(ostreeRepo, nullptr, &refs, nullptr, &gErr), FALSE)
+      << (gErr == nullptr ? std::string{} : std::string{ gErr->message });
+    if (refs == nullptr) {
+        return commits;
+    }
+
+    GHashTableIter iter;
+    gpointer key = nullptr;
+    gpointer value = nullptr;
+    g_hash_table_iter_init(&iter, refs);
+    while (g_hash_table_iter_next(&iter, &key, &value) != FALSE) {
+        commits.emplace_back(static_cast<const char *>(value));
+    }
+    return commits;
+}
+
+apiClient_t *makeClient()
+{
+    return apiClient_create_with_base_path("http://localhost", nullptr, nullptr);
+}
+
+utils::error::Result<package::LayerDir> makeLayerResult(const std::filesystem::path &path)
+{
+    return package::LayerDir{ path };
+}
+
+} // namespace
+
+TEST(OSTreeRepoTest, PushToRemoteUploadsLayerAndWaitsForCompletion)
+{
+    TempDir tempDir;
+    PushRepoMock mockRepo(tempDir.path());
+    const auto layer = makeLayerDirectory(tempDir);
+    auto reference = package::Reference::parse("main:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(reference) << reference.error().message();
+
+    auto clientAPI = new MockClientAPIWrapper(makeClient());
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).WillOnce(Invoke([layer]() {
+        return makeLayerResult(layer);
+    }));
+    EXPECT_CALL(*clientAPI, signIn(_)).WillOnce(Return(makeSignInResponse(200)));
+    EXPECT_CALL(*clientAPI, newUploadTaskID(_, _)).WillOnce(Return(makeNewTaskResponse(200)));
+    EXPECT_CALL(*clientAPI, uploadTaskFile(_, _, _)).WillOnce(Return(makeUploadFileResponse(200)));
+    EXPECT_CALL(*clientAPI, uploadTaskInfo(_, _)).WillOnce(Return(makeUploadInfoResponse(200)));
+    EXPECT_CALL(mockRepo, createClientV2("http://localhost"))
+      .WillOnce(Return(std::unique_ptr<ClientAPIWrapper>(clientAPI)));
+
+    auto result = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+
+    ASSERT_TRUE(result) << result.error().message();
+}
+
+TEST(OSTreeRepoTest, PushToRemoteReportsMissingLayer)
+{
+    LINGLONG_TRACE("push missing layer test");
+    TempDir tempDir;
+    PushRepoMock mockRepo(tempDir.path());
+    auto reference = package::Reference::parse("main:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(reference) << reference.error().message();
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary"))
+      .WillOnce(Return(LINGLONG_ERR("layer not found")));
+    EXPECT_CALL(mockRepo, createClientV2(_)).Times(0);
+
+    auto result = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message().find("layer not found"), std::string::npos);
+}
+
+TEST(OSTreeRepoTest, PushToRemoteReportsAuthenticationFailures)
+{
+    const std::string sentinelUsername = "sentinel-user-should-not-leak";
+    const std::string sentinelPassword = "sentinel-password-should-not-leak";
+    utils::EnvironmentVariableGuard usernameGuard("LINGLONG_USERNAME", sentinelUsername);
+    utils::EnvironmentVariableGuard passwordGuard("LINGLONG_PASSWORD", sentinelPassword);
+    TempDir tempDir;
+    PushRepoMock mockRepo(tempDir.path());
+    const auto layer = makeLayerDirectory(tempDir);
+    auto reference = package::Reference::parse("main:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(reference) << reference.error().message();
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).Times(2).WillRepeatedly(Invoke([layer]() {
+        return makeLayerResult(layer);
+    }));
+    EXPECT_CALL(mockRepo, createClientV2("http://localhost"))
+      .Times(2)
+      .WillOnce([](const std::string &) {
+          auto *client = new MockClientAPIWrapper(makeClient());
+          EXPECT_CALL(*client, signIn(_))
+            .WillOnce(Return(SignInPtr{ nullptr, &sign_in_200_response_free }));
+          return std::unique_ptr<ClientAPIWrapper>(client);
+      })
+      .WillOnce([](const std::string &) {
+          auto *client = new MockClientAPIWrapper(makeClient());
+          EXPECT_CALL(*client, signIn(_)).WillOnce(Return(makeSignInResponse(401, "denied")));
+          return std::unique_ptr<ClientAPIWrapper>(client);
+      });
+
+    auto nullResponse = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+    ASSERT_FALSE(nullResponse);
+    const auto &nullMessage = nullResponse.error().message();
+    EXPECT_NE(nullMessage.find("sign error(repository stable): cannot send request to remote "
+                               "server"),
+              std::string::npos)
+      << nullMessage;
+    EXPECT_EQ(nullResponse.error().code(), -1);
+    EXPECT_EQ(nullMessage.find(sentinelUsername), std::string::npos) << nullMessage;
+    EXPECT_EQ(nullMessage.find(sentinelPassword), std::string::npos) << nullMessage;
+
+    auto denied = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+    ASSERT_FALSE(denied);
+    const auto &deniedMessage = denied.error().message();
+    EXPECT_NE(deniedMessage.find("sign error(repository stable): denied"), std::string::npos)
+      << deniedMessage;
+    EXPECT_EQ(denied.error().code(), -1);
+    EXPECT_EQ(deniedMessage.find(sentinelUsername), std::string::npos) << deniedMessage;
+    EXPECT_EQ(deniedMessage.find(sentinelPassword), std::string::npos) << deniedMessage;
+}
+
+TEST(OSTreeRepoTest, PushReportsDefaultRepositoryNameInAuthError)
+{
+    const std::string sentinelUsername = "sentinel-user-should-not-leak";
+    const std::string sentinelPassword = "sentinel-password-should-not-leak";
+    utils::EnvironmentVariableGuard usernameGuard("LINGLONG_USERNAME", sentinelUsername);
+    utils::EnvironmentVariableGuard passwordGuard("LINGLONG_PASSWORD", sentinelPassword);
+    TempDir tempDir;
+    api::types::v1::RepoConfigV2 config{
+        .defaultRepo = "mockalias",
+        .repos = { api::types::v1::Repo{ .alias = "mockalias",
+                                         .name = "mockdefault",
+                                         .priority = 0,
+                                         .url = "http://localhost" } },
+        .version = 2,
+    };
+    PushRepoMock mockRepo(tempDir.path(), config);
+    const auto layer = makeLayerDirectory(tempDir);
+    auto reference = package::Reference::parse("main:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(reference) << reference.error().message();
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).WillOnce(Invoke([layer]() {
+        return makeLayerResult(layer);
+    }));
+    auto *clientAPI = new MockClientAPIWrapper(makeClient());
+    EXPECT_CALL(*clientAPI, signIn(_)).WillOnce(Return(makeSignInResponse(401, "denied")));
+    EXPECT_CALL(mockRepo, createClientV2("http://localhost"))
+      .WillOnce(Return(std::unique_ptr<ClientAPIWrapper>(clientAPI)));
+
+    auto result = mockRepo.push(*reference, "binary");
+
+    ASSERT_FALSE(result);
+    const auto &message = result.error().message();
+    EXPECT_NE(message.find("sign error(repository mockdefault): denied"), std::string::npos)
+      << message;
+    EXPECT_EQ(message.find("mockalias"), std::string::npos) << message;
+    EXPECT_EQ(message.find(sentinelUsername), std::string::npos) << message;
+    EXPECT_EQ(message.find(sentinelPassword), std::string::npos) << message;
+    EXPECT_EQ(result.error().code(), -1);
+}
+
+TEST(OSTreeRepoTest, PushToRemoteReportsTaskCreationAndUploadFailures)
+{
+    TempDir tempDir;
+    PushRepoMock mockRepo(tempDir.path());
+    const auto layer = makeLayerDirectory(tempDir);
+    auto reference = package::Reference::parse("main:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(reference) << reference.error().message();
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).Times(4).WillRepeatedly(Invoke([layer]() {
+        return makeLayerResult(layer);
+    }));
+    EXPECT_CALL(mockRepo, createClientV2("http://localhost"))
+      .Times(4)
+      .WillOnce([](const std::string &) {
+          auto *client = new MockClientAPIWrapper(makeClient());
+          EXPECT_CALL(*client, signIn(_)).WillOnce(Return(makeSignInResponse(200)));
+          EXPECT_CALL(*client, newUploadTaskID(_, _))
+            .WillOnce(Return(NewTaskPtr{ nullptr, &new_upload_task_id_200_response_free }));
+          return std::unique_ptr<ClientAPIWrapper>(client);
+      })
+      .WillOnce([](const std::string &) {
+          auto *client = new MockClientAPIWrapper(makeClient());
+          EXPECT_CALL(*client, signIn(_)).WillOnce(Return(makeSignInResponse(200)));
+          EXPECT_CALL(*client, newUploadTaskID(_, _))
+            .WillOnce(Return(makeNewTaskResponse(500, "task-1", "server busy")));
+          return std::unique_ptr<ClientAPIWrapper>(client);
+      })
+      .WillOnce([](const std::string &) {
+          auto *client = new MockClientAPIWrapper(makeClient());
+          EXPECT_CALL(*client, signIn(_)).WillOnce(Return(makeSignInResponse(200)));
+          EXPECT_CALL(*client, newUploadTaskID(_, _)).WillOnce(Return(makeNewTaskResponse(200)));
+          EXPECT_CALL(*client, uploadTaskFile(_, _, _))
+            .WillOnce(Return(UploadFilePtr{ nullptr, &api_upload_task_file_resp_free }));
+          return std::unique_ptr<ClientAPIWrapper>(client);
+      })
+      .WillOnce([](const std::string &) {
+          auto *client = new MockClientAPIWrapper(makeClient());
+          EXPECT_CALL(*client, signIn(_)).WillOnce(Return(makeSignInResponse(200)));
+          EXPECT_CALL(*client, newUploadTaskID(_, _)).WillOnce(Return(makeNewTaskResponse(200)));
+          EXPECT_CALL(*client, uploadTaskFile(_, _, _))
+            .WillOnce(Return(makeUploadFileResponse(500, "disk full")));
+          return std::unique_ptr<ClientAPIWrapper>(client);
+      });
+
+    auto missingTask = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+    ASSERT_FALSE(missingTask);
+    EXPECT_NE(missingTask.error().message().find("create task error"), std::string::npos);
+
+    auto taskError = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+    ASSERT_FALSE(taskError);
+    EXPECT_NE(taskError.error().message().find("create task error: server busy"),
+              std::string::npos);
+
+    auto missingUpload = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+    ASSERT_FALSE(missingUpload);
+    EXPECT_NE(missingUpload.error().message().find("upload file error(task-1)"), std::string::npos);
+
+    auto uploadError = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+    ASSERT_FALSE(uploadError);
+    EXPECT_NE(uploadError.error().message().find("upload file error(task-1): disk full"),
+              std::string::npos);
+}
+
+TEST(OSTreeRepoTest, PushToRemoteReportsUploadStatusFailures)
+{
+    TempDir tempDir;
+    PushRepoMock mockRepo(tempDir.path());
+    const auto layer = makeLayerDirectory(tempDir);
+    auto reference = package::Reference::parse("main:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(reference) << reference.error().message();
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).Times(3).WillRepeatedly(Invoke([layer]() {
+        return makeLayerResult(layer);
+    }));
+    EXPECT_CALL(mockRepo, createClientV2("http://localhost"))
+      .Times(3)
+      .WillOnce([](const std::string &) {
+          auto *client = new MockClientAPIWrapper(makeClient());
+          EXPECT_CALL(*client, signIn(_)).WillOnce(Return(makeSignInResponse(200)));
+          EXPECT_CALL(*client, newUploadTaskID(_, _)).WillOnce(Return(makeNewTaskResponse(200)));
+          EXPECT_CALL(*client, uploadTaskFile(_, _, _))
+            .WillOnce(Return(makeUploadFileResponse(200)));
+          EXPECT_CALL(*client, uploadTaskInfo(_, _))
+            .WillOnce(Return(UploadInfoPtr{ nullptr, &upload_task_info_200_response_free }));
+          return std::unique_ptr<ClientAPIWrapper>(client);
+      })
+      .WillOnce([](const std::string &) {
+          auto *client = new MockClientAPIWrapper(makeClient());
+          EXPECT_CALL(*client, signIn(_)).WillOnce(Return(makeSignInResponse(200)));
+          EXPECT_CALL(*client, newUploadTaskID(_, _)).WillOnce(Return(makeNewTaskResponse(200)));
+          EXPECT_CALL(*client, uploadTaskFile(_, _, _))
+            .WillOnce(Return(makeUploadFileResponse(200)));
+          EXPECT_CALL(*client, uploadTaskInfo(_, _))
+            .WillOnce(Return(makeUploadInfoResponse(500, "failed", "server error")));
+          return std::unique_ptr<ClientAPIWrapper>(client);
+      })
+      .WillOnce([](const std::string &) {
+          auto *client = new MockClientAPIWrapper(makeClient());
+          EXPECT_CALL(*client, signIn(_)).WillOnce(Return(makeSignInResponse(200)));
+          EXPECT_CALL(*client, newUploadTaskID(_, _)).WillOnce(Return(makeNewTaskResponse(200)));
+          EXPECT_CALL(*client, uploadTaskFile(_, _, _))
+            .WillOnce(Return(makeUploadFileResponse(200)));
+          EXPECT_CALL(*client, uploadTaskInfo(_, _))
+            .WillOnce(Return(makeUploadInfoResponse(200, "failed")));
+          return std::unique_ptr<ClientAPIWrapper>(client);
+      });
+
+    auto missingInfo = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+    ASSERT_FALSE(missingInfo);
+    EXPECT_NE(missingInfo.error().message().find("get upload info error(task-1)"),
+              std::string::npos);
+
+    auto infoError = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+    ASSERT_FALSE(infoError);
+    EXPECT_NE(infoError.error().message().find("get upload info error(task-1): server error"),
+              std::string::npos);
+
+    auto failed = mockRepo.pushToRemote("stable", "http://localhost", *reference, "binary");
+    ASSERT_FALSE(failed);
+    EXPECT_NE(failed.error().message().find("An error occurred on the remote server(task-1)"),
+              std::string::npos);
+}
+
+TEST(OSTreeRepoTest, CleanKeepsReservedRefsAndRemovesOthers)
+{
+    TempDir tempDir;
+    const auto repoRoot = tempDir.path() / "repo-root";
+    std::filesystem::create_directories(repoRoot);
+    auto repo = OSTreeRepo::create(repoRoot, createRepoConfig());
+    ASSERT_TRUE(repo) << repo.error().message();
+
+    const auto reservedLayer =
+      makeLayerDirectory(tempDir, "reserved-layer", "org.example.keep", "1.0.0.0");
+    const auto removedLayer =
+      makeLayerDirectory(tempDir, "removed-layer", "org.example.drop", "1.0.0.0");
+    auto reserved = repo->get()->importLayerDir(package::LayerDir{ reservedLayer });
+    ASSERT_TRUE(reserved) << reserved.error().message();
+    auto removed = repo->get()->importLayerDir(package::LayerDir{ removedLayer });
+    ASSERT_TRUE(removed) << removed.error().message();
+
+    const auto ostreeRepoDir = repo->get()->getRepoDir() / "repo";
+    auto before = listRefCommits(ostreeRepoDir);
+    ASSERT_EQ(before.size(), 2);
+    EXPECT_THAT(before, ::testing::UnorderedElementsAre(reserved->commit, removed->commit));
+
+    auto kept = repo->get()->clean({ *reserved });
+    ASSERT_TRUE(kept) << kept.error().message();
+    auto afterReservedClean = listRefCommits(ostreeRepoDir);
+    ASSERT_EQ(afterReservedClean.size(), 1);
+    EXPECT_EQ(afterReservedClean.front(), reserved->commit);
+
+    auto empty = repo->get()->clean({});
+    ASSERT_TRUE(empty) << empty.error().message();
+    EXPECT_TRUE(listRefCommits(ostreeRepoDir).empty());
+}
+
+TEST(OSTreeRepoTest, LatestRemoteReferenceReturnsNewestPackageRepo)
+{
+    TempDir tempDir;
+    LatestRepoMock mockRepo(tempDir.path());
+    const auto makePackage = [](const std::string &version) {
+        return api::types::v1::PackageInfoV2{
+            .arch = std::vector<std::string>{ "x86_64" },
+            .channel = "main",
+            .id = "org.example.app",
+            .kind = "app",
+            .version = version,
+        };
+    };
+    repo::RemotePackages packages;
+    packages.addPackages(api::types::v1::Repo{ .name = "stable", .url = "https://example.com" },
+                         { makePackage("1.0.0.0"), makePackage("3.0.0.0") });
+    packages.addPackages(api::types::v1::Repo{ .name = "beta", .url = "https://beta.example.com" },
+                         { makePackage("2.0.0.0") });
+    auto fuzzy = package::FuzzyReference::parse("org.example.app");
+    ASSERT_TRUE(fuzzy) << fuzzy.error().message();
+    EXPECT_CALL(mockRepo, matchRemoteByPriority(_, _))
+      .WillOnce(Return(::testing::ByMove(std::move(packages))));
+
+    auto result = mockRepo.latestRemoteReference(*fuzzy);
+
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(result->repo.name, "stable");
+    EXPECT_EQ(result->reference.toString(), "main:org.example.app/3.0.0.0/x86_64");
+}
+
+TEST(OSTreeRepoTest, LatestRemoteReferencePropagatesErrors)
+{
+    LINGLONG_TRACE("latest remote reference error test");
+    TempDir tempDir;
+    LatestRepoMock mockRepo(tempDir.path());
+    auto fuzzy = package::FuzzyReference::parse("org.example.app");
+    ASSERT_TRUE(fuzzy) << fuzzy.error().message();
+    EXPECT_CALL(mockRepo, matchRemoteByPriority(_, _))
+      .WillOnce(Return(LINGLONG_ERR("remote unavailable")));
+
+    auto result = mockRepo.latestRemoteReference(*fuzzy);
+
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message().find("remote unavailable"), std::string::npos);
+}
+
+TEST(OSTreeRepoTest, LatestRemoteReferenceRejectsEmptyResultsAndInvalidPackages)
+{
+    TempDir tempDir;
+    LatestRepoMock mockRepo(tempDir.path());
+    auto fuzzy = package::FuzzyReference::parse("org.example.app");
+    ASSERT_TRUE(fuzzy) << fuzzy.error().message();
+
+    EXPECT_CALL(mockRepo, matchRemoteByPriority(_, _))
+      .WillOnce(Return(::testing::ByMove(repo::RemotePackages{})))
+      .WillOnce([](const package::FuzzyReference &, const std::optional<api::types::v1::Repo> &) {
+          repo::RemotePackages packages;
+          packages.addPackages(
+            api::types::v1::Repo{ .name = "stable" },
+            { api::types::v1::PackageInfoV2{ .id = "org.example.app", .version = "1.0.0.0" } });
+          return packages;
+      });
+
+    auto empty = mockRepo.latestRemoteReference(*fuzzy);
+    ASSERT_FALSE(empty);
+    EXPECT_NE(empty.error().message().find("packages is empty"), std::string::npos);
+
+    auto invalid = mockRepo.latestRemoteReference(*fuzzy);
+    ASSERT_FALSE(invalid);
+    EXPECT_NE(invalid.error().message().find("missing architecture"), std::string::npos);
+}
 
 } // namespace linglong::repo::test

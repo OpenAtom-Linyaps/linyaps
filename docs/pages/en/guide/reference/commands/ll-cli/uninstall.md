@@ -1,3 +1,6 @@
+---
+description: "ll-cli-uninstall - Uninstall applications or runtimes"
+---
 % ll-cli-uninstall 1
 
 ## NAME

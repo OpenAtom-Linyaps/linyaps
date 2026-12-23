@@ -1,3 +1,6 @@
+---
+description: "ll-builder-push - 推送如意玲珑应用到远程仓库"
+---
 % ll-builder-push 1
 
 ## NAME

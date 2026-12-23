@@ -2,25 +2,36 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
+find_package(CURL 7.58.0 REQUIRED)
+
 pfl_add_library(
   MERGED_HEADER_PLACEMENT
   DISABLE_INSTALL
   LIBRARY_TYPE
   STATIC
   SOURCES
-  src/linglong/builder/builder_releases.qrc
   # find -regex '\./src/.+\.[ch]\(pp\)?\(\.in\)?' -type f -printf '%P\n'| sort
   src/linglong/adaptors/package_manager/package_manager1.cpp
   src/linglong/adaptors/package_manager/package_manager1.h
   src/linglong/adaptors/task/task1.cpp
   src/linglong/adaptors/task/task1.h
+  src/linglong/builder/builder_directory.cpp
+  src/linglong/builder/builder_directory.h
+  src/linglong/builder/builder_script.cpp
+  src/linglong/builder/builder_script.h
   src/linglong/builder/config.cpp
   src/linglong/builder/config.h
   src/linglong/builder/linglong_builder.cpp
   src/linglong/builder/linglong_builder.h
   src/linglong/builder/printer.h
+  src/linglong/builder/source_cache.cpp
+  src/linglong/builder/source_cache.h
   src/linglong/builder/source_fetcher.cpp
   src/linglong/builder/source_fetcher.h
+  src/linglong/builder/project_lock.cpp
+  src/linglong/builder/project_lock.h
+  src/linglong/builder/project_validation.cpp
+  src/linglong/builder/project_validation.h
   src/linglong/cli/cli.cpp
   src/linglong/cli/cli.h
   src/linglong/cli/cli_printer.cpp
@@ -46,6 +57,8 @@ pfl_add_library(
   src/linglong/common/global/initialize.h
   src/linglong/common/serialize/json.cpp
   src/linglong/common/serialize/json.h
+  src/linglong/common/version.cpp.in
+  src/linglong/common/version.h
   src/linglong/extension/extension.cpp
   src/linglong/extension/extension.h
   src/linglong/package/architecture.cpp
@@ -97,6 +110,8 @@ pfl_add_library(
   src/linglong/repo/client_factory.h
   src/linglong/repo/config.cpp
   src/linglong/repo/config.h
+  src/linglong/repo/http2.cpp
+  src/linglong/repo/http2.h
   src/linglong/repo/migrate.cpp
   src/linglong/repo/migrate.h
   src/linglong/repo/ostree_repo.cpp
@@ -105,6 +120,8 @@ pfl_add_library(
   src/linglong/repo/remote_packages.h
   src/linglong/repo/repo_cache.cpp
   src/linglong/repo/repo_cache.h
+  src/linglong/runtime/cdi_config.cpp
+  src/linglong/runtime/cdi_config.h
   src/linglong/runtime/container_builder.cpp
   src/linglong/runtime/container_builder.h
   src/linglong/runtime/container.cpp
@@ -131,7 +148,6 @@ pfl_add_library(
   linglong::api
   PkgConfig::glib2
   PkgConfig::ostree1
-  PkgConfig::systemd
   PkgConfig::ELF
   Qt${QT_VERSION_MAJOR}::Core
   Qt${QT_VERSION_MAJOR}::DBus
@@ -141,7 +157,8 @@ pfl_add_library(
   linglong::oci-cfg-generators
   CLI11::CLI11
   ${YAML_CPP}
-  PkgConfig::uuid)
+  PkgConfig::uuid
+  CURL::libcurl)
 
 if(LINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT)
   # pkg_get_variable() cannot reliably get variables in a .pc file if those

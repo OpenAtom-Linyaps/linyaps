@@ -1,3 +1,6 @@
+---
+description: "介绍 Runtime 的查看、清理、依赖分析、覆盖和强制卸载"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

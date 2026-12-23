@@ -1,3 +1,6 @@
+---
+description: "ll-cli-kill - 停止运行的应用程序"
+---
 % ll-cli-kill 1
 
 ## NAME

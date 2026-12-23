@@ -1,3 +1,6 @@
+---
+description: "ll-cli-repo - Display or modify current repository information"
+---
 % ll-cli-repo 1
 
 ## NAME

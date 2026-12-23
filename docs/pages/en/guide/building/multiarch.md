@@ -1,3 +1,6 @@
+---
+description: "Supported architectures, per-architecture project config, build commands, and cross-building"
+---
 # Linyaps Multi-Architecture Build Guide
 
 ## Supported Architectures

@@ -1,3 +1,6 @@
+---
+description: "ll-builder-extract - 将如意玲珑 layer 文件解压到目录"
+---
 % ll-builder-extract 1
 
 ## NAME

@@ -296,7 +296,49 @@ TEST(Error, NoBacktrace)
     ASSERT_FALSE(res.has_value());
     auto msg = res.error().message();
     ASSERT_FALSE(strings::contains(msg, "trace")) << msg;
-    ASSERT_TRUE(strings::contains(msg, "error")) << msg;
+    ASSERT_EQ(msg, "error");
+}
+
+TEST(Error, NoBacktraceJoinsRootCause)
+{
+    auto res = []() -> Result<void> {
+        auto inner = []() -> Result<void> {
+            LINGLONG_TRACE("download source");
+            return LINGLONG_ERR("connection refused");
+        };
+
+        LINGLONG_TRACE("build project");
+        auto innerRes = inner();
+        if (!innerRes) {
+            return LINGLONG_ERR("stage fetch source error", std::move(innerRes));
+        }
+
+        return LINGLONG_OK;
+    }();
+
+    ASSERT_FALSE(res.has_value());
+    ASSERT_EQ(res.error().message(), "stage fetch source error: connection refused");
+}
+
+TEST(Error, NoBacktraceDoesNotRepeatMessage)
+{
+    auto res = []() -> Result<void> {
+        auto inner = []() -> Result<void> {
+            LINGLONG_TRACE("download source");
+            return LINGLONG_ERR("failed");
+        };
+
+        LINGLONG_TRACE("build project");
+        auto innerRes = inner();
+        if (!innerRes) {
+            return LINGLONG_ERR("failed", std::move(innerRes));
+        }
+
+        return LINGLONG_OK;
+    }();
+
+    ASSERT_FALSE(res.has_value());
+    ASSERT_EQ(res.error().message(), "failed");
 }
 
 TEST(Error, DefaultError)
@@ -314,7 +356,7 @@ TEST(Error, DefaultError)
     ASSERT_FALSE(res2.has_value());
     auto msg = res2.error().message();
     ASSERT_FALSE(strings::contains(msg, "trace")) << msg;
-    ASSERT_TRUE(strings::contains(msg, "error 1")) << msg;
+    ASSERT_EQ(msg, "error 1");
     ASSERT_EQ(res2.error().code(), 1);
 
     auto res3 = [&res1]() -> Result<void> {
@@ -324,6 +366,6 @@ TEST(Error, DefaultError)
     ASSERT_FALSE(res3.has_value());
     msg = res3.error().message();
     ASSERT_FALSE(strings::contains(msg, "trace")) << msg;
-    ASSERT_TRUE(strings::contains(msg, "error 3")) << msg;
+    ASSERT_EQ(msg, "error 3: error 1");
     ASSERT_EQ(res3.error().code(), 1);
 }

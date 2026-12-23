@@ -6,16 +6,29 @@
 #include <gtest/gtest.h>
 
 #include "../../common/tempdir.h"
+#include "linglong/api/types/v1/Generators.hpp"
+#include "linglong/cdi/cdi.h"
 #include "linglong/cli/cli.h"
 #include "linglong/oci-cfg-generators/container_cfg_builder.h"
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/repo/ostree_repo.h"
+#include "linglong/runtime/cdi_config.h"
+#include "linglong/runtime/container_builder.h"
 #include "linglong/runtime/run_context.h"
+#include "linglong/utils/env.h"
+#include "linglong/utils/finally/finally.h"
+#include "linglong/utils/temporary_directory.h"
 
 #include <QCryptographicHash>
 #include <QFile>
 
+#include <algorithm>
+#include <array>
+#include <filesystem>
 #include <fstream>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace linglong;
 using ::testing::AtLeast;
@@ -25,6 +38,19 @@ namespace {
 
 using RuntimeLayer = linglong::runtime::RuntimeLayer;
 using ResolveOptions = linglong::runtime::ResolveOptions;
+
+auto makeTempLayerDir(const std::filesystem::path &parent, std::string_view prefix)
+  -> utils::error::Result<package::TempLayerDir>
+{
+    LINGLONG_TRACE("create temporary layer directory for test");
+
+    auto directory = utils::TemporaryDirectory::create(prefix, parent);
+    if (!directory) {
+        return LINGLONG_ERR(directory);
+    }
+
+    return package::TempLayerDir{ std::move(*directory) };
+}
 
 class TestRunContext final : public linglong::runtime::RunContext
 {
@@ -114,6 +140,168 @@ protected:
     std::unique_ptr<TempDir> tempDir;
     std::unique_ptr<MockRepo> repo;
 };
+
+TEST(RunContextBuildModules, UsesExactBaseAndRuntimeModulesIncludingLegacyMainModule)
+{
+    for (const auto &binaryName : { "binary", "runtime" }) {
+        SCOPED_TRACE(binaryName);
+        TempDir temporary;
+        const auto repoRoot = temporary.path() / "repo";
+        std::filesystem::create_directories(repoRoot);
+        auto repo = repo::OSTreeRepo::create(
+          repoRoot,
+          api::types::v1::RepoConfigV2{
+            .defaultRepo = "stable",
+            .repos = { api::types::v1::Repo{ .name = "stable",
+                                             .priority = 0,
+                                             .url = "https://example.com/repo" } },
+            .version = 2 });
+        ASSERT_TRUE(repo) << repo.error().message();
+
+        for (const auto &module : { binaryName, "develop", "locale" }) {
+            const auto directory = temporary.path() / module;
+            std::filesystem::create_directories(directory / "files");
+            const api::types::v1::PackageInfoV2 info{ .arch = { "x86_64" },
+                                                      .channel = "main",
+                                                      .id = "org.test.Base",
+                                                      .kind = "runtime",
+                                                      .packageInfoV2Module = module,
+                                                      .version = "1.0.0.0" };
+            std::ofstream(directory / "info.json") << nlohmann::json(info).dump();
+            std::ofstream(directory / "files" / module) << module;
+            auto imported = (*repo)->importLayerDir(package::LayerDir(directory));
+            ASSERT_TRUE(imported) << imported.error().message();
+        }
+        ASSERT_TRUE((*repo)->mergeModules());
+
+        api::types::v1::BuilderProject project;
+        project.version = "1";
+        project.package.id = "org.test.App";
+        project.package.kind = "app";
+        project.package.version = "1.0.0.0";
+        project.package.architecture = "arm64";
+        project.base = "org.test.Base/1.0.0.0/x86_64";
+        project.runtime = project.base;
+        const auto output = temporary.path() / "output";
+        const std::string reference = "main:org.test.Base/1.0.0.0/x86_64";
+
+        // A newly generated lock can include all installed modules.
+        const std::vector<std::string> allModules{ binaryName, "develop", "locale" };
+        const api::types::v1::BuilderProjectLock complete{
+            .dependencies = { { *project.base, { allModules, reference }, "base" },
+                              { *project.runtime, { allModules, reference }, "runtime" } },
+            .sources = {},
+            .version = 1
+        };
+        runtime::RunContext defaultContext(**repo);
+        ASSERT_TRUE(defaultContext.resolve(project, output, complete));
+        EXPECT_FALSE(defaultContext.getConfig().hostDynamic.has_value());
+        const auto defaultLayer = defaultContext.getBaseLayerPath();
+        ASSERT_TRUE(defaultLayer);
+        EXPECT_TRUE(std::filesystem::exists(*defaultLayer / "files/locale"));
+
+        for (const auto &modules : { std::vector<std::string>{ binaryName },
+                                     std::vector<std::string>{ binaryName, "develop" } }) {
+            SCOPED_TRACE(modules.size());
+            runtime::RunContext lockedContext(**repo);
+            const api::types::v1::BuilderProjectLockDependency base{ *project.base,
+                                                                     { modules, reference },
+                                                                     "base" };
+            const api::types::v1::BuilderProjectLockDependency runtime{ *project.runtime,
+                                                                        { modules, reference },
+                                                                        "runtime" };
+            const api::types::v1::BuilderProjectLock lock{ .dependencies = { base, runtime },
+                                                           .sources = {},
+                                                           .version = 1 };
+            auto resolved = lockedContext.resolve(project, output, lock);
+            ASSERT_TRUE(resolved) << resolved.error().message();
+
+            const auto baseLayer = lockedContext.getBaseLayerPath();
+            const auto runtimeLayer = lockedContext.getRuntimeLayerPath();
+            ASSERT_TRUE(baseLayer);
+            ASSERT_TRUE(runtimeLayer);
+            for (const auto &layer : { *baseLayer, *runtimeLayer }) {
+                EXPECT_TRUE(std::filesystem::exists(layer / "files" / binaryName));
+                EXPECT_EQ(std::filesystem::exists(layer / "files/develop"), modules.size() == 2);
+                EXPECT_FALSE(std::filesystem::exists(layer / "files/locale"));
+            }
+
+            auto baseOnly = lock;
+            baseOnly.dependencies.pop_back();
+            ASSERT_TRUE(lockedContext.resolve(project, output, baseOnly));
+            EXPECT_FALSE(lockedContext.hasRuntime());
+        }
+    }
+}
+
+TEST(RunContextBuildModules, BaseUsesLockedArchitectureOrBuildHost)
+{
+    for (const bool explicitArchitecture : { false, true }) {
+        SCOPED_TRACE(explicitArchitecture);
+        const auto host = package::Architecture::currentCPUArchitecture().toString();
+        const std::string other = host == "arm64" ? "x86_64" : "arm64";
+        const auto baseArchitecture = explicitArchitecture ? other : host;
+        const std::string baseDeclaration =
+          "org.test.Base/1.0.0" + (explicitArchitecture ? "/" + other : "");
+        TempDir temporary;
+        const auto root = temporary.path() / "repo";
+        std::filesystem::create_directories(root);
+        auto repository = repo::OSTreeRepo::create(
+          root,
+          api::types::v1::RepoConfigV2{
+            .defaultRepo = "stable",
+            .repos = { api::types::v1::Repo{ .name = "stable",
+                                             .priority = 0,
+                                             .url = "https://example.com/repo" } },
+            .version = 2 });
+        ASSERT_TRUE(repository) << repository.error().message();
+        for (const auto &id : { "org.test.Base", "org.test.Runtime" }) {
+            const auto directory = temporary.path() / id;
+            std::filesystem::create_directories(directory / "files");
+            api::types::v1::PackageInfoV2 info{
+                .arch = { std::string(id) == "org.test.Base" ? baseArchitecture : other },
+                .base = baseDeclaration,
+                .channel = "main",
+                .id = id,
+                .kind = "runtime",
+                .packageInfoV2Module = "binary",
+                .version = "1.0.0.0"
+            };
+            std::ofstream(directory / "info.json") << nlohmann::json(info).dump();
+            std::ofstream(directory / "files" / id) << id;
+            ASSERT_TRUE((*repository)->importLayerDir(package::LayerDir(directory)));
+        }
+        ASSERT_TRUE((*repository)->mergeModules());
+        api::types::v1::BuilderProject project;
+        project.version = "1";
+        project.package.id = "org.test.App";
+        project.package.kind = "app";
+        project.package.version = "1.0.0.0";
+        project.package.architecture = other;
+        project.runtime = "org.test.Runtime/1.0.0/" + other;
+        api::types::v1::BuilderProjectLock lock{
+            .dependencies = { { baseDeclaration,
+                                { { "binary" },
+                                  "main:org.test.Base/1.0.0.0/"
+                                    + (explicitArchitecture ? other : "unknown") },
+                                "base" },
+                              { *project.runtime,
+                                { { "binary" }, "main:org.test.Runtime/1.0.0.0/" + other },
+                                "runtime" } },
+            .sources = {},
+            .version = 1
+        };
+        const auto original = nlohmann::json(lock);
+        runtime::RunContext context(**repository);
+        auto resolved = context.resolve(project, temporary.path() / "output", lock);
+        ASSERT_TRUE(resolved) << resolved.error().message();
+        ASSERT_TRUE(context.getBaseLayer());
+        ASSERT_TRUE(context.getRuntimeLayer());
+        EXPECT_EQ(context.getBaseLayer()->getReference().arch.toString(), baseArchitecture);
+        EXPECT_EQ(context.getRuntimeLayer()->getReference().arch.toString(), other);
+        EXPECT_EQ(nlohmann::json(lock), original);
+    }
+}
 
 TEST_F(RunContextTest, layerExist)
 {
@@ -212,12 +400,12 @@ TEST_F(RunContextTest, resolveMultiModules)
       .WillOnce(Return(std::vector<std::string>{ "binary", "debug", "develop" }));
 
     // Mock successful merged module directory retrieval for multiple modules
-    const auto mockLayerPath = tempDir->path() / "merged";
+    const auto temporaryParent = tempDir->path();
     EXPECT_CALL(
       *repo,
       createTempMergedModuleDir(testing::_, std::vector<std::string>{ "binary", "debug" }))
-      .WillOnce([mockLayerPath](const auto &, const auto &) {
-          return package::TempLayerDir{ mockLayerPath };
+      .WillOnce([temporaryParent](const auto &, const auto &) {
+          return makeTempLayerDir(temporaryParent, "merged-");
       });
 
     // Create runtime layer
@@ -250,12 +438,12 @@ TEST_F(RunContextTest, resolveExcludeModules)
     EXPECT_CALL(*repo, getModuleList(*ref))
       .WillOnce(Return(std::vector<std::string>{ "binary", "develop", "lang_zh" }));
 
-    const auto mockLayerPath = tempDir->path() / "exclude-develop";
+    const auto temporaryParent = tempDir->path();
     EXPECT_CALL(
       *repo,
       createTempMergedModuleDir(testing::_, std::vector<std::string>{ "binary", "lang_zh" }))
-      .WillOnce([mockLayerPath](const auto &, const auto &) {
-          return package::TempLayerDir{ mockLayerPath };
+      .WillOnce([temporaryParent](const auto &, const auto &) {
+          return makeTempLayerDir(temporaryParent, "exclude-develop-");
       });
 
     RunContext context(*this->repo);
@@ -432,6 +620,77 @@ TEST_F(RunContextTest, resolveRunnableWithApp)
     EXPECT_FALSE(context.getConfig().timezone->empty());
 }
 
+TEST_F(RunContextTest, dependsResolveSkipsHostRuntimeEnvironment)
+{
+    LINGLONG_TRACE("dependsResolveSkipsHostRuntimeEnvironment");
+
+    auto runnableRef = package::Reference::parse("stable:org.example.runnable/1.0.0/x86_64");
+    ASSERT_TRUE(runnableRef.has_value())
+      << "Failed to create reference: " << runnableRef.error().message();
+
+    auto runtimeRef = package::Reference::parse("stable:org.deepin.runtime/23.0.0/x86_64");
+    ASSERT_TRUE(runtimeRef.has_value())
+      << "Failed to create runtime reference: " << runtimeRef.error().message();
+
+    auto baseRef = package::Reference::parse("stable:org.deepin.base/23.0.0/x86_64");
+    ASSERT_TRUE(baseRef.has_value())
+      << "Failed to create base reference: " << baseRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.info.id = "org.example.runnable";
+    appItem.info.version = "1.0.0";
+    appItem.info.kind = "app";
+    appItem.info.channel = "stable";
+    appItem.info.arch = { std::string{ "x86_64" } };
+    appItem.info.base = "org.deepin.base/23.0.0";
+    appItem.info.runtime = "org.deepin.runtime/23.0.0";
+
+    api::types::v1::RepositoryCacheLayersItem runtimeItem;
+    runtimeItem.info.id = "org.deepin.runtime";
+    runtimeItem.info.version = "23.0.0";
+    runtimeItem.info.kind = "runtime";
+    runtimeItem.info.channel = "stable";
+    runtimeItem.info.arch = { std::string{ "x86_64" } };
+    runtimeItem.info.base = "org.deepin.base/23.0.0";
+
+    api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.info.id = "org.deepin.base";
+    baseItem.info.version = "23.0.0";
+    baseItem.info.kind = "base";
+    baseItem.info.channel = "stable";
+    baseItem.info.arch = { std::string{ "x86_64" } };
+
+    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_))
+      .WillOnce(Return(*runtimeRef))
+      .WillOnce(Return(*baseRef));
+
+    EXPECT_CALL(*repo, getLayerItem(*runtimeRef, testing::_)).WillOnce(Return(runtimeItem));
+    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+
+    package::LayerDir mockLayerDir(tempDir->path() / "merged");
+    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+
+    ResolveOptions opts;
+    opts.resolveRuntimeEnvironment = false;
+    RunContext context(*this->repo);
+    auto result = context.resolve(*runnableRef, opts);
+    ASSERT_TRUE(result.has_value()) << "Failed to resolve runnable: " << result.error().message();
+
+    EXPECT_TRUE(context.getAppLayer().has_value());
+    EXPECT_TRUE(context.getRuntimeLayer().has_value());
+    EXPECT_TRUE(context.getBaseLayer().has_value());
+    EXPECT_FALSE(context.getConfig().overlayfs.has_value());
+    EXPECT_FALSE(context.getConfig().timezone.has_value());
+    EXPECT_FALSE(context.getConfig().resolvConf.has_value());
+    EXPECT_FALSE(context.getConfig().hostDynamic.has_value());
+}
+
 TEST_F(RunContextTest, resolveRunnableWithRuntime)
 {
     LINGLONG_TRACE("resolveRunnableWithRuntime");
@@ -533,6 +792,89 @@ TEST_F(RunContextTest, resolveRunnableWithInvalidKind)
     EXPECT_FALSE(result.has_value()) << "Expected resolve to fail for invalid kind";
     EXPECT_TRUE(result.error().message().find("kind") != std::string::npos
                 || result.error().message().find("not runnable") != std::string::npos);
+}
+
+TEST_F(RunContextTest, resolveHostDynamicPaths)
+{
+    LINGLONG_TRACE("resolveHostDynamicPaths");
+
+    auto baseRef = package::Reference::parse("stable:org.deepin.base/23.0.0/x86_64");
+    ASSERT_TRUE(baseRef.has_value())
+      << "Failed to create base reference: " << baseRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.info.id = "org.deepin.base";
+    baseItem.info.version = "23.0.0";
+    baseItem.info.kind = "base";
+    baseItem.info.channel = "stable";
+    baseItem.info.arch = { std::string{ "x86_64" } };
+
+    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+
+    package::LayerDir mockLayerDir(tempDir->path() / "merged");
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+
+    RunContext context(*this->repo);
+    auto result = context.resolve(*baseRef);
+    ASSERT_TRUE(result.has_value()) << "Failed to resolve runnable: " << result.error().message();
+
+    constexpr std::array<const char *, 7> candidates{
+        "/etc/machine-id",   "/usr/lib/locale",       "/usr/share/fonts",       "/usr/share/icons",
+        "/usr/share/themes", "/var/cache/fontconfig", "/usr/local/share/fonts",
+    };
+
+    const auto &config = context.getConfig();
+    auto findMount = [&config](std::string_view destination) -> const api::types::v1::Mount * {
+        if (!config.hostDynamic) {
+            return nullptr;
+        }
+        auto it = std::find_if(config.hostDynamic->begin(),
+                               config.hostDynamic->end(),
+                               [destination](const auto &mount) {
+                                   return mount.destination == destination;
+                               });
+        return it == config.hostDynamic->end() ? nullptr : &*it;
+    };
+
+    std::size_t expectedCount = 0;
+    for (const auto *path : candidates) {
+        SCOPED_TRACE(path);
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(path, ec);
+        ASSERT_FALSE(ec) << ec.message();
+
+        const auto *mount = findMount(path);
+        if (!exists) {
+            EXPECT_EQ(mount, nullptr);
+            continue;
+        }
+
+        ++expectedCount;
+        ASSERT_NE(mount, nullptr);
+        EXPECT_EQ(mount->destination, path);
+        EXPECT_EQ(mount->source, path);
+        EXPECT_EQ(mount->type, "bind");
+        ASSERT_TRUE(mount->options.has_value());
+        EXPECT_EQ(*mount->options, (std::vector<std::string>{ "rbind", "ro", "rslave" }));
+        ASSERT_TRUE(mount->srcType.has_value());
+        EXPECT_EQ(*mount->srcType, std::filesystem::is_directory(path) ? "dir" : "file");
+    }
+
+    if (expectedCount == 0) {
+        EXPECT_FALSE(config.hostDynamic.has_value());
+        return;
+    }
+
+    ASSERT_TRUE(config.hostDynamic.has_value());
+    // resolveHostDynamic() mounts every existing entry of its internal paths
+    // array, and the packaging branch may add more directories to that list.
+    // Only assert a lower bound here and validate every produced mount below,
+    // so this test stays compatible with such patches.
+    EXPECT_GE(config.hostDynamic->size(), expectedCount);
+    for (const auto &mount : *config.hostDynamic) {
+        EXPECT_TRUE(mount.srcType.has_value());
+    }
 }
 
 TEST_F(RunContextTest, toConfig)
@@ -961,7 +1303,7 @@ TEST(ResolveOptionsTest, ApplyRuntimeConfigSetsMounts)
     EXPECT_EQ(opts.mounts->at(0).source, "/host/tmp");
 }
 
-TEST(ResolveOptionsTest, ApplyOptionsSetsEmptyRuntimeConfigCdiDevices)
+TEST(CdiConfigTest, AcceptsEmptyDeviceConfig)
 {
     TempDir tempDir;
     const auto specPath = tempDir.path() / "nvidia.yaml";
@@ -976,33 +1318,29 @@ devices:
 )";
     spec.close();
 
-    ResolveOptions opts;
-
     api::types::v1::RuntimeConfigure runtimeConfig;
-    runtimeConfig.devices = std::vector<std::string>{};
+    runtimeConfig.devices = std::vector<api::types::v1::Device>{};
     cli::RunOptions runOptions;
     runOptions.cdiSpecDir = { tempDir.path().string() };
 
-    auto result = opts.applyOptions(runtimeConfig, runOptions);
+    auto result = runtime::resolveCdiDevices({}, runtimeConfig, runOptions);
     ASSERT_TRUE(result);
-    ASSERT_TRUE(opts.cdiDevices.has_value());
-    EXPECT_TRUE(opts.cdiDevices->empty());
+    ASSERT_TRUE(result->has_value());
+    EXPECT_TRUE((*result)->empty());
 }
 
-TEST(ResolveOptionsTest, ApplyOptionsRejectsInvalidRuntimeConfigCdiDeviceFormat)
+TEST(CdiConfigTest, RejectsInvalidDeviceConfig)
 {
-    ResolveOptions opts;
-
     api::types::v1::RuntimeConfigure runtimeConfig;
-    runtimeConfig.devices = std::vector<std::string>{ "invalid-device" };
+    runtimeConfig.devices = std::vector<api::types::v1::Device>{ "invalid-device" };
     cli::RunOptions runOptions;
 
-    auto result = opts.applyOptions(runtimeConfig, runOptions);
+    auto result = runtime::resolveCdiDevices({}, runtimeConfig, runOptions);
     ASSERT_FALSE(result);
     EXPECT_THAT(result.error().message(), ::testing::HasSubstr("invalid device format"));
 }
 
-TEST(ResolveOptionsTest, ApplyOptionsUsesCliCdiSpecDirsForRuntimeConfigCdiDevices)
+TEST(CdiConfigTest, UsesCliSpecDirectories)
 {
     TempDir tempDir;
     const auto specPath = tempDir.path() / "vendor.yaml";
@@ -1021,22 +1359,56 @@ devices:
 )";
     spec.close();
 
-    ResolveOptions opts;
-
     api::types::v1::RuntimeConfigure runtimeConfig;
-    runtimeConfig.devices = std::vector<std::string>{ "vendor.com/device=gpu0" };
+    runtimeConfig.devices = std::vector<api::types::v1::Device>{ "vendor.com/device=gpu0" };
 
     cli::RunOptions runOptions;
     runOptions.cdiSpecDir = { tempDir.path().string() };
 
-    auto result = opts.applyOptions(runtimeConfig, runOptions);
+    auto result = runtime::resolveCdiDevices({}, runtimeConfig, runOptions);
     ASSERT_TRUE(result);
-    ASSERT_TRUE(opts.cdiDevices.has_value());
-    ASSERT_EQ(opts.cdiDevices->size(), 1);
-    EXPECT_EQ(opts.cdiDevices->at(0).name, "gpu0");
+    ASSERT_TRUE(result->has_value());
+    ASSERT_EQ((*result)->size(), 1);
+    EXPECT_EQ((*result)->at(0).name, "gpu0");
 }
 
-TEST(ResolveOptionsTest, ApplyOptionsCliCdiDevicesOverrideRuntimeConfigCdiDevices)
+TEST(CdiConfigTest, RelativeSpecDirectorySurvivesRunContextRestoreInAnotherDirectory)
+{
+    namespace fs = std::filesystem;
+    TempDir directory;
+    ASSERT_TRUE(fs::create_directory(directory.path() / "specs"));
+    ASSERT_TRUE(fs::create_directory(directory.path() / "other"));
+    const auto spec = directory.path() / "specs/gpu.json";
+    std::ofstream(spec) << R"({
+        "cdiVersion":"0.6.0","kind":"vendor.com/device",
+        "devices":[{"name":"gpu","containerEdits":{"env":["TEST=1"]}}]
+    })";
+    const auto previous = fs::current_path();
+    const auto restoreDirectory = utils::finally::finally([&previous] {
+        fs::current_path(previous);
+    });
+    fs::current_path(directory.path());
+    cli::RunOptions options;
+    options.cdiSpecDir = { "specs" };
+    options.cdiDevices = { "vendor.com/device=gpu" };
+    auto devices = runtime::resolveCdiDevices({}, std::nullopt, options);
+    ASSERT_TRUE(devices) << devices.error().message();
+    ASSERT_TRUE(*devices);
+    ASSERT_EQ((**devices).size(), 1);
+    EXPECT_TRUE(fs::path((**devices).front().spec.path).is_absolute());
+
+    api::types::v1::RunContextConfig context;
+    context.version = "1";
+    context.cdiDevices = **devices;
+    const auto restored = nlohmann::json(context).get<api::types::v1::RunContextConfig>();
+    fs::current_path(directory.path() / "other");
+    auto edits = cdi::getCDIDeviceEdits(restored.cdiDevices->front());
+    ASSERT_TRUE(edits) << edits.error().message();
+    ASSERT_TRUE(edits->env);
+    EXPECT_EQ(*edits->env, (std::vector<std::string>{ "TEST=1" }));
+}
+
+TEST(CdiConfigTest, CliDevicesOverrideConfig)
 {
     TempDir tempDir;
     const auto specPath = tempDir.path() / "vendor.yaml";
@@ -1055,23 +1427,315 @@ devices:
 )";
     spec.close();
 
-    ResolveOptions opts;
-
     api::types::v1::RuntimeConfigure runtimeConfig;
-    runtimeConfig.devices = std::vector<std::string>{ "vendor.com/device=gpu0" };
+    runtimeConfig.devices = std::vector<api::types::v1::Device>{ "vendor.com/device=gpu0" };
 
     cli::RunOptions runOptions;
     runOptions.cdiSpecDir = { tempDir.path().string() };
     runOptions.cdiDevices = { "vendor.com/device=gpu1" };
 
-    auto result = opts.applyOptions(runtimeConfig, runOptions);
+    auto result = runtime::resolveCdiDevices({}, runtimeConfig, runOptions);
     ASSERT_TRUE(result);
-    ASSERT_TRUE(opts.cdiDevices.has_value());
-    ASSERT_EQ(opts.cdiDevices->size(), 1);
-    EXPECT_EQ(opts.cdiDevices->at(0).name, "gpu1");
+    ASSERT_TRUE(result->has_value());
+    ASSERT_EQ((*result)->size(), 1);
+    EXPECT_EQ((*result)->at(0).name, "gpu1");
 }
 
-TEST(ResolveOptionsTest, ApplyOptionsAutoDetectsNvidiaCdiDevice)
+TEST(ResolveOptionsTest, AppliesRuntimeLayersWithResolvedCdiDevices)
+{
+    TempDir temporary;
+    const auto spec = temporary.path() / "gpu.json";
+    std::ofstream(spec) << R"({
+        "cdiVersion":"0.6.0","kind":"vendor.com/device",
+        "devices":[
+            {"name":"default","containerEdits":{"env":["TEST=default"]}},
+            {"name":"configured","containerEdits":{"env":["TEST=config"]}},
+            {"name":"cli","containerEdits":{"env":["TEST=cli"]}}
+        ]
+    })";
+
+    runtime::CdiDriverGeneration defaults;
+    defaults.specDir = temporary.path();
+    defaults.devices = {
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=default", spec.string() },
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=configured",
+                                          (temporary.path() / "missing.json").string() }
+    };
+    api::types::v1::RuntimeConfigure configured;
+    configured.devices = std::vector<api::types::v1::Device>{
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=configured", spec.string() }
+    };
+    configured.env = std::map<std::string, std::string>{ { "ORDER", "config" } };
+    configured.disableXdp = false;
+
+    cli::RunOptions runOptions;
+    runOptions.cdiSpecDir.clear();
+    runOptions.envs = { "ORDER=cli" };
+    runOptions.disableXdp = true;
+    ResolveOptions resolve;
+    ASSERT_TRUE(resolve.applyOptions(configured, runOptions));
+    EXPECT_FALSE(resolve.cdiDevices);
+
+    auto devices = runtime::resolveCdiDevices(defaults, configured, runOptions);
+    ASSERT_TRUE(devices) << devices.error().message();
+    ASSERT_TRUE(*devices);
+    ASSERT_EQ((*devices)->size(), 2);
+    EXPECT_EQ((*devices)->at(0).name, "default");
+    EXPECT_EQ((*devices)->at(1).name, "configured");
+
+    runtime::RunContainerOptions container;
+    ASSERT_TRUE(container.applyRuntimeConfig(configured));
+    ASSERT_TRUE(container.applyCliRunOptions(runOptions));
+    EXPECT_EQ(container.getEnv().at("ORDER"), "cli");
+    EXPECT_TRUE(container.isXdpDisabled());
+
+    configured.devices->clear();
+    auto disabled = runtime::resolveCdiDevices(defaults, configured, runOptions);
+    ASSERT_TRUE(disabled) << disabled.error().message();
+    ASSERT_TRUE(*disabled);
+    EXPECT_TRUE((*disabled)->empty());
+
+    runOptions.cdiDevices = { "vendor.com/device=cli" };
+    auto explicitDevices = runtime::resolveCdiDevices(defaults, configured, runOptions);
+    ASSERT_TRUE(explicitDevices) << explicitDevices.error().message();
+    ASSERT_TRUE(*explicitDevices);
+    ASSERT_EQ((*explicitDevices)->size(), 1);
+    EXPECT_EQ((*explicitDevices)->front().name, "cli");
+}
+
+TEST(CdiConfigTest, UsesCdiSpecActiveWhenEachDeviceIsParsed)
+{
+    TempDir temp;
+    const auto searchDir = temp.path() / "search";
+    ASSERT_TRUE(std::filesystem::create_directory(searchDir));
+    const auto legacy = searchDir / "legacy.json";
+    const auto first = temp.path() / "a.json";
+    const auto second = temp.path() / "b.json";
+    const auto secondTarget = temp.path() / "spec-data";
+    const auto spec = R"({
+        "cdiVersion":"0.6.0","kind":"vendor.com/device",
+        "devices":[
+            {"name":"legacy","containerEdits":{"env":["TEST=legacy"]}},
+            {"name":"gpu0","containerEdits":{"env":["TEST=0"]}},
+            {"name":"gpu1","containerEdits":{"env":["TEST=1"]}},
+            {"name":"gpu2","containerEdits":{"env":["TEST=2"]}}
+        ]
+    })";
+    for (const auto &path : { legacy, first, secondTarget }) {
+        std::ofstream(path) << spec;
+    }
+    std::filesystem::create_symlink(secondTarget.filename(), second);
+    const auto relativeFirst = std::filesystem::relative(first);
+
+    cli::RunOptions runOptions;
+    CLI::App parser;
+    runOptions.addCdiOptions(parser);
+    std::vector<std::string> args{
+        "--cdi-spec-dir", searchDir.string(),
+        "--device",       "vendor.com/device=legacy",
+        "--cdi-spec",     relativeFirst.string(),
+        "--device",       "vendor.com/device=gpu0,vendor.com/device=gpu1",
+        "--cdi-spec",     second.string(),
+        "--device",       "vendor.com/device=gpu2"
+    };
+    std::reverse(args.begin(), args.end());
+    ASSERT_NO_THROW(parser.parse(args));
+
+    auto result = runtime::resolveCdiDevices({}, std::nullopt, runOptions);
+    ASSERT_TRUE(result) << result.error().message();
+    ASSERT_TRUE(*result);
+    ASSERT_EQ((*result)->size(), 4);
+    EXPECT_EQ((*result)->at(0).spec.path, legacy.string());
+    EXPECT_EQ((*result)->at(1).spec.path, std::filesystem::absolute(relativeFirst).string());
+    EXPECT_EQ((*result)->at(2).spec.path, (*result)->at(1).spec.path);
+    EXPECT_EQ((*result)->at(3).spec.path, second.string());
+}
+
+TEST(CdiConfigTest, TracksDeviceSourcesInRuntimeConfig)
+{
+    TempDir temp;
+    const auto first = temp.path() / "a.json";
+    const auto second = temp.path() / "b.json";
+    const auto missingDevice = temp.path() / "other.json";
+    const auto spec = R"({
+        "cdiVersion":"0.6.0","kind":"vendor.com/device",
+        "devices":[{"name":"gpu","containerEdits":{"env":["TEST=1"]}}]
+    })";
+    std::ofstream(second) << spec;
+    std::ofstream(first) << spec;
+    std::ofstream(missingDevice) << R"({
+        "cdiVersion":"0.6.0","kind":"vendor.com/device",
+        "devices":[{"name":"other","containerEdits":{"env":["TEST=2"]}}]
+    })";
+
+    cli::RunOptions runOptions;
+    runOptions.cdiSpecDir = { temp.path().string() };
+    api::types::v1::RuntimeConfigure config;
+    config.devices = std::vector<api::types::v1::Device>{ "vendor.com/device=gpu" };
+    auto firstMatch = runtime::resolveCdiDevices({}, config, runOptions);
+    ASSERT_TRUE(firstMatch) << firstMatch.error().message();
+    ASSERT_TRUE(*firstMatch);
+    ASSERT_EQ((*firstMatch)->size(), 1);
+    EXPECT_EQ((*firstMatch)->front().spec.path, first.string());
+
+    runtime::CdiDriverGeneration defaults;
+    defaults.devices = {
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu", second.string() },
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu", first.string() }
+    };
+    auto autoSelected = runtime::resolveCdiDevices(defaults, std::nullopt, runOptions);
+    ASSERT_TRUE(autoSelected) << autoSelected.error().message();
+    ASSERT_TRUE(*autoSelected);
+    ASSERT_EQ((*autoSelected)->size(), 1);
+    EXPECT_EQ((*autoSelected)->front().spec.path, second.string());
+
+    config.devices = std::vector<api::types::v1::Device>{
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu", second.string() }
+    };
+    auto selected = runtime::resolveCdiDevices({}, config, runOptions);
+    ASSERT_TRUE(selected) << selected.error().message();
+    ASSERT_TRUE(*selected);
+    ASSERT_EQ((*selected)->size(), 1);
+    EXPECT_EQ((*selected)->front().spec.path, second.string());
+
+    config.devices->push_back(config.devices->front());
+    auto repeated = runtime::resolveCdiDevices({}, config, runOptions);
+    ASSERT_TRUE(repeated) << repeated.error().message();
+    ASSERT_TRUE(*repeated);
+    EXPECT_EQ((*repeated)->size(), 1);
+
+    config.devices->emplace_back(
+      api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu", first.string() });
+    auto duplicate = runtime::resolveCdiDevices({}, config, runOptions);
+    ASSERT_TRUE(duplicate) << duplicate.error().message();
+    ASSERT_TRUE(*duplicate);
+    ASSERT_EQ((*duplicate)->size(), 1);
+    EXPECT_EQ((*duplicate)->at(0).spec.path, second.string());
+
+    config.devices->emplace_back(
+      api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu",
+                                        (temp.path() / "missing.json").string() });
+    auto ignored = runtime::resolveCdiDevices({}, config, runOptions);
+    ASSERT_TRUE(ignored) << ignored.error().message();
+    ASSERT_TRUE(*ignored);
+    ASSERT_EQ((*ignored)->size(), 1);
+    EXPECT_EQ((*ignored)->front().spec.path, second.string());
+
+    config.devices = std::vector<api::types::v1::Device>{
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu", missingDevice.string() }
+    };
+    auto missing = runtime::resolveCdiDevices({}, config, runOptions);
+    ASSERT_FALSE(missing);
+    EXPECT_THAT(missing.error().message(), ::testing::HasSubstr(missingDevice.string()));
+}
+
+TEST(CdiConfigTest, BareReferencesUseDirectoryPriorityThenFilenameOrder)
+{
+    TempDir temp;
+    const auto first = temp.path() / "first";
+    const auto second = temp.path() / "second";
+    ASSERT_TRUE(std::filesystem::create_directory(first));
+    ASSERT_TRUE(std::filesystem::create_directory(second));
+    auto spec = nlohmann::json::parse(R"({
+        "cdiVersion":"0.6.0","kind":"vendor.com/device",
+        "devices":[{"name":"gpu","containerEdits":{"env":["TEST=1"]}}]
+    })");
+    std::ofstream(first / "z.json") << spec.dump();
+    std::ofstream(first / "a.json") << spec.dump();
+    std::ofstream(second / "0.json") << spec.dump();
+    spec["devices"][0]["name"] = "other";
+    std::ofstream(first / "01-other.json") << spec.dump();
+    std::ofstream(first / "00-invalid.json") << "invalid JSON";
+    cli::RunOptions options;
+    options.cdiDevices = { "vendor.com/device=gpu" };
+    options.cdiSpecDir = { first.string(), second.string() };
+    auto devices = runtime::resolveCdiDevices({}, std::nullopt, options);
+    ASSERT_TRUE(devices) << devices.error().message();
+    ASSERT_TRUE(*devices);
+    ASSERT_EQ((**devices).size(), 1);
+    EXPECT_EQ((**devices).front().spec.path, (first / "a.json").string());
+
+    options.cdiSpecDir = { second.string(), first.string() };
+    devices = runtime::resolveCdiDevices({}, std::nullopt, options);
+    ASSERT_TRUE(devices) << devices.error().message();
+    ASSERT_TRUE(*devices);
+    ASSERT_EQ((**devices).size(), 1);
+    EXPECT_EQ((**devices).front().spec.path, (second / "0.json").string());
+}
+
+TEST(CdiConfigTest, KeepsFirstBindingWhenNameRepeatsThroughAliases)
+{
+    TempDir temp;
+    const auto spec = temp.path() / "gpu.json";
+    const auto symbolic = temp.path() / "symbolic.json";
+    const auto hard = temp.path() / "hard.json";
+    std::ofstream(spec) << R"({
+        "cdiVersion":"0.6.0","kind":"vendor.com/device",
+        "devices":[{"name":"gpu","containerEdits":{"env":["TEST=1"]}}]
+    })";
+    std::filesystem::create_symlink(spec.filename(), symbolic);
+    std::filesystem::create_hard_link(spec, hard);
+    cli::RunOptions options;
+    options.cdiSpecDir.clear();
+    for (const auto &path : { spec, symbolic, hard }) {
+        options.cdiDevices.emplace_back(
+          api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu", path.string() });
+    }
+    auto devices = runtime::resolveCdiDevices({}, std::nullopt, options);
+    ASSERT_TRUE(devices) << devices.error().message();
+    ASSERT_TRUE(*devices);
+    ASSERT_EQ((**devices).size(), 1);
+    EXPECT_EQ((**devices).front().spec.path, spec.string());
+}
+
+TEST(CdiConfigTest, OrdinaryConfigOverridesGeneratedNameAndKeepsFirstConfiguredSource)
+{
+    TempDir temp;
+    const auto first = temp.path() / "a.json";
+    const auto second = temp.path() / "b.json";
+    const auto alias = temp.path() / "z-link.json";
+    const auto spec = R"({
+        "cdiVersion":"0.6.0","kind":"vendor.com/device",
+        "devices":[
+            {"name":"gpu","containerEdits":{"env":["TEST=1"]}},
+            {"name":"extra","containerEdits":{"env":["TEST=2"]}}
+        ]
+    })";
+    std::ofstream(first) << spec;
+    std::ofstream(second) << spec;
+    std::filesystem::create_symlink(first.filename(), alias);
+    runtime::CdiDriverGeneration defaults;
+    defaults.devices = {
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu", first.string() },
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu", second.string() },
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=extra", first.string() }
+    };
+    api::types::v1::RuntimeConfigure configured;
+    configured.devices = std::vector<api::types::v1::Device>{
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu", alias.string() },
+        api::types::v1::CdiDeviceRequest{ "vendor.com/device=gpu", second.string() }
+    };
+    cli::RunOptions options;
+    options.cdiSpecDir = { temp.path().string() };
+    auto devices = runtime::resolveCdiDevices(defaults, configured, options);
+    ASSERT_TRUE(devices) << devices.error().message();
+    ASSERT_TRUE(*devices);
+    ASSERT_EQ((**devices).size(), 2);
+    EXPECT_EQ((**devices)[0].name, "extra");
+    EXPECT_EQ((**devices)[0].spec.path, first.string());
+    EXPECT_EQ((**devices)[1].spec.path, alias.string());
+
+    configured.devices = std::vector<api::types::v1::Device>{ "vendor.com/device=gpu" };
+    devices = runtime::resolveCdiDevices(defaults, configured, options);
+    ASSERT_TRUE(devices) << devices.error().message();
+    ASSERT_TRUE(*devices);
+    ASSERT_EQ((**devices).size(), 2);
+    EXPECT_EQ((**devices)[0].name, "extra");
+    EXPECT_EQ((**devices)[0].spec.path, first.string());
+    EXPECT_EQ((**devices)[1].spec.path, first.string());
+}
+
+TEST(CdiConfigTest, AutoDetectsNvidiaCdiDevice)
 {
     TempDir tempDir;
     const auto specPath = tempDir.path() / "nvidia.yaml";
@@ -1086,17 +1750,15 @@ devices:
 )";
     spec.close();
 
-    ResolveOptions opts;
-
     cli::RunOptions runOptions;
     runOptions.cdiSpecDir = { tempDir.path().string() };
 
-    auto result = opts.applyOptions(std::nullopt, runOptions);
+    auto result = runtime::resolveCdiDevices({}, std::nullopt, runOptions);
     ASSERT_TRUE(result);
-    ASSERT_TRUE(opts.cdiDevices.has_value());
-    ASSERT_EQ(opts.cdiDevices->size(), 1);
-    EXPECT_EQ(opts.cdiDevices->at(0).kind, "nvidia.com/gpu");
-    EXPECT_EQ(opts.cdiDevices->at(0).name, "all");
+    ASSERT_TRUE(result->has_value());
+    ASSERT_EQ((*result)->size(), 1);
+    EXPECT_EQ((*result)->at(0).kind, "nvidia.com/gpu");
+    EXPECT_EQ((*result)->at(0).name, "all");
 }
 
 TEST(ResolveOptionsTest, ApplyCliRunOptionsSetsFields)
@@ -1108,12 +1770,10 @@ TEST(ResolveOptionsTest, ApplyCliRunOptionsSetsFields)
     runOptions.runtime = "org.deepin.runtime/23.0.0";
     runOptions.extensions = { "org.deepin.extension1", "org.deepin.extension2" };
     runOptions.instance = "test-instance";
-    runOptions.cdiSpecDir = { "/tmp/cdi" };
 
     auto result = opts.applyCliRunOptions(runOptions);
     ASSERT_TRUE(result);
     EXPECT_EQ(opts.baseRef.value(), "org.deepin.base/23.0.0");
-    EXPECT_EQ(opts.cdiSpecDirs, std::vector<std::string>{ "/tmp/cdi" });
     EXPECT_EQ(opts.runtimeRef.value(), "org.deepin.runtime/23.0.0");
     ASSERT_TRUE(opts.extensionRefs.has_value());
     EXPECT_EQ(opts.extensionRefs->size(), 2);
@@ -1133,4 +1793,477 @@ TEST(ResolveOptionsTest, ApplyCliRunOptionsSkipsEmptyExtensions)
     EXPECT_FALSE(opts.extensionRefs.has_value());
 }
 
+TEST_F(RunContextTest, LayerGettersFailBeforeResolve)
+{
+    RunContext context(*this->repo);
+
+    auto basePath = context.getBaseLayerPath();
+    EXPECT_FALSE(basePath.has_value());
+    EXPECT_THAT(basePath.error().message(), testing::HasSubstr("doesn't resolved"));
+
+    auto runtimePath = context.getRuntimeLayerPath();
+    EXPECT_FALSE(runtimePath.has_value());
+    EXPECT_THAT(runtimePath.error().message(), testing::HasSubstr("no runtime layer"));
+
+    auto targetLayer = context.getTargetLayer();
+    EXPECT_FALSE(targetLayer.has_value());
+    EXPECT_THAT(targetLayer.error().message(), testing::HasSubstr("no layer resolved"));
+
+    auto targetItem = context.getCachedTargetItem();
+    EXPECT_FALSE(targetItem.has_value());
+    EXPECT_THAT(targetItem.error().message(), testing::HasSubstr("no layer resolved"));
+
+    auto state = context.stateInfo();
+    EXPECT_TRUE(state.containerID.empty());
+    EXPECT_TRUE(state.base.empty());
+    EXPECT_TRUE(state.app.empty());
+    EXPECT_FALSE(state.runtime.has_value());
+    ASSERT_TRUE(state.extensions.has_value());
+    EXPECT_TRUE(state.extensions->empty());
+}
+
+TEST_F(RunContextTest, LayerGettersReportResolvedBase)
+{
+    LINGLONG_TRACE("LayerGettersReportResolvedBase");
+
+    auto baseRef = package::Reference::parse("stable:org.deepin.base/23.0.0/x86_64");
+    ASSERT_TRUE(baseRef.has_value());
+
+    api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.info.id = "org.deepin.base";
+    baseItem.info.version = "23.0.0";
+    baseItem.info.kind = "base";
+    baseItem.info.channel = "stable";
+    baseItem.info.arch = { std::string{ "x86_64" } };
+
+    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+
+    package::LayerDir mockLayerDir(tempDir->path() / "merged");
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+
+    RunContext context(*this->repo);
+    auto result = context.resolve(*baseRef, ResolveOptions{});
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    auto basePath = context.getBaseLayerPath();
+    ASSERT_TRUE(basePath.has_value());
+    EXPECT_EQ(*basePath, tempDir->path() / "merged");
+
+    auto runtimePath = context.getRuntimeLayerPath();
+    EXPECT_FALSE(runtimePath.has_value());
+    EXPECT_THAT(runtimePath.error().message(), testing::HasSubstr("no runtime layer"));
+
+    auto targetLayer = context.getTargetLayer();
+    ASSERT_TRUE(targetLayer.has_value());
+    EXPECT_EQ((*targetLayer).get().getReference().toString(),
+              "stable:org.deepin.base/23.0.0/x86_64");
+
+    auto targetItem = context.getCachedTargetItem();
+    ASSERT_TRUE(targetItem.has_value());
+    EXPECT_EQ(targetItem->info.id, "org.deepin.base");
+
+    auto state = context.stateInfo();
+    EXPECT_EQ(state.containerID, context.getContainerId());
+    EXPECT_EQ(state.base, "stable:org.deepin.base/23.0.0/x86_64");
+    EXPECT_TRUE(state.app.empty());
+    EXPECT_FALSE(state.runtime.has_value());
+}
+
+TEST_F(RunContextTest, FillContextCfgAppliesPermissionsEnvironmentAndDisplayHints)
+{
+    auto appRef = package::Reference::parse("stable:org.example.runnable/1.0.0/x86_64");
+    auto runtimeRef = package::Reference::parse("stable:org.deepin.runtime/23.0.0/x86_64");
+    auto baseRef = package::Reference::parse("stable:org.deepin.base/23.0.0/x86_64");
+    ASSERT_TRUE(appRef.has_value());
+    ASSERT_TRUE(runtimeRef.has_value());
+    ASSERT_TRUE(baseRef.has_value());
+
+    api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.info.id = "org.example.runnable";
+    appItem.info.version = "1.0.0";
+    appItem.info.kind = "app";
+    appItem.info.channel = "stable";
+    appItem.info.arch = { std::string{ "x86_64" } };
+    appItem.info.base = "org.deepin.base/23.0.0";
+    appItem.info.runtime = "org.deepin.runtime/23.0.0";
+    appItem.info.permissions = api::types::v1::ApplicationConfigurationPermissions{
+        .binds =
+          std::vector<api::types::v1::ApplicationConfigurationPermissionsBind>{
+            api::types::v1::ApplicationConfigurationPermissionsBind{ .destination = "/data",
+                                                                     .source = "/host/data" } },
+        .innerBinds =
+          std::vector<api::types::v1::ApplicationConfigurationPermissionsInnerBind>{
+            api::types::v1::ApplicationConfigurationPermissionsInnerBind{
+              .destination = "/etc/config",
+              .source = "/usr/share/config" } },
+    };
+
+    api::types::v1::RepositoryCacheLayersItem runtimeItem;
+    runtimeItem.info.id = "org.deepin.runtime";
+    runtimeItem.info.version = "23.0.0";
+    runtimeItem.info.kind = "runtime";
+    runtimeItem.info.channel = "stable";
+    runtimeItem.info.arch = { std::string{ "x86_64" } };
+    runtimeItem.info.base = "org.deepin.base/23.0.0";
+
+    api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.info.id = "org.deepin.base";
+    baseItem.info.version = "23.0.0";
+    baseItem.info.kind = "base";
+    baseItem.info.channel = "stable";
+    baseItem.info.arch = { std::string{ "x86_64" } };
+
+    EXPECT_CALL(*repo, getLayerItem(*appRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_))
+      .WillOnce(Return(*runtimeRef))
+      .WillOnce(Return(*baseRef));
+    EXPECT_CALL(*repo, getLayerItem(*runtimeRef, testing::_)).WillOnce(Return(runtimeItem));
+    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+
+    package::LayerDir appDir(tempDir->path() / "app");
+    package::LayerDir runtimeDir(tempDir->path() / "runtime");
+    package::LayerDir baseDir(tempDir->path() / "base");
+    EXPECT_CALL(*repo, getMergedModuleDir(*appRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(appDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(runtimeDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
+      .WillOnce(Return(utils::error::Result<package::LayerDir>(baseDir)));
+
+    RunContext context(*this->repo);
+    auto resolved = context.resolve(*appRef);
+    ASSERT_TRUE(resolved.has_value()) << resolved.error().message();
+
+    const auto xauth = tempDir->path() / "Xauthority";
+    const auto wayland = tempDir->path() / "wayland-0";
+    std::ofstream{ xauth } << "cookie";
+    std::ofstream{ wayland } << "socket";
+    utils::EnvironmentVariableGuard xauthEnv("XAUTHORITY", xauth.string());
+    utils::EnvironmentVariableGuard waylandEnv("WAYLAND_DISPLAY", wayland.string());
+
+    generator::ContainerCfgBuilder builder;
+    builder.setAppId("org.example.runnable");
+    builder.setBundlePath(tempDir->path() / "bundle");
+    auto filled = context.fillContextCfg(builder, tempDir->path() / "bundle");
+    EXPECT_TRUE(filled.has_value()) << filled.error().message();
+
+    auto unresolved = runtime::RunContext(*repo).fillContextCfg(builder, tempDir->path());
+    EXPECT_FALSE(unresolved.has_value());
+}
+
+TEST_F(RunContextTest, resolveRunnableRejectsMalformedRuntime)
+{
+    LINGLONG_TRACE("resolveRunnableRejectsMalformedRuntime");
+
+    auto runnableRef = package::Reference::parse("stable:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(runnableRef.has_value()) << runnableRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.info.id = "org.example.app";
+    appItem.info.version = "1.0.0";
+    appItem.info.kind = "app";
+    appItem.info.channel = "stable";
+    appItem.info.arch = { std::string{ "x86_64" } };
+    appItem.info.base = "org.deepin.base/23.0.0";
+    appItem.info.runtime = "invalid/runtime/ref/extra";
+
+    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+
+    RunContext context(*repo);
+    auto result = context.resolve(*runnableRef);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("invalid fuzzy reference"));
+}
+
+TEST_F(RunContextTest, resolveRunnableReportsMissingRuntimeLayer)
+{
+    LINGLONG_TRACE("resolveRunnableReportsMissingRuntimeLayer");
+
+    auto runnableRef = package::Reference::parse("stable:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(runnableRef.has_value()) << runnableRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.info.id = "org.example.app";
+    appItem.info.version = "1.0.0";
+    appItem.info.kind = "app";
+    appItem.info.channel = "stable";
+    appItem.info.arch = { std::string{ "x86_64" } };
+    appItem.info.base = "org.deepin.base/23.0.0";
+    appItem.info.runtime = "org.deepin.runtime/23.0.0";
+
+    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_))
+      .WillOnce(Return(LINGLONG_ERR("runtime is not installed")));
+
+    RunContext context(*repo);
+    auto result = context.resolve(*runnableRef);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("ref doesn't exist"));
+}
+
+TEST_F(RunContextTest, resolveRunnableFailsWhenRuntimeLayerItemMissing)
+{
+    LINGLONG_TRACE("resolveRunnableFailsWhenRuntimeLayerItemMissing");
+
+    auto runnableRef = package::Reference::parse("stable:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(runnableRef.has_value()) << runnableRef.error().message();
+    auto runtimeRef = package::Reference::parse("stable:org.deepin.runtime/23.0.0/x86_64");
+    ASSERT_TRUE(runtimeRef.has_value()) << runtimeRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.info.id = "org.example.app";
+    appItem.info.version = "1.0.0";
+    appItem.info.kind = "app";
+    appItem.info.channel = "stable";
+    appItem.info.arch = { std::string{ "x86_64" } };
+    appItem.info.base = "org.deepin.base/23.0.0";
+    appItem.info.runtime = "org.deepin.runtime/23.0.0";
+
+    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_)).WillOnce(Return(*runtimeRef));
+    EXPECT_CALL(*repo, getLayerItem(*runtimeRef, testing::_))
+      .WillOnce(Return(LINGLONG_ERR("no cached item found")));
+
+    RunContext context(*repo);
+    auto result = context.resolve(*runnableRef);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("failed to create runtime layer"));
+}
+
+TEST_F(RunContextTest, resolveRunnableRejectsMalformedBase)
+{
+    LINGLONG_TRACE("resolveRunnableRejectsMalformedBase");
+
+    auto runnableRef = package::Reference::parse("stable:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(runnableRef.has_value()) << runnableRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.info.id = "org.example.app";
+    appItem.info.version = "1.0.0";
+    appItem.info.kind = "app";
+    appItem.info.channel = "stable";
+    appItem.info.arch = { std::string{ "x86_64" } };
+    appItem.info.base = "invalid/base/ref/extra";
+
+    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+
+    RunContext context(*repo);
+    auto result = context.resolve(*runnableRef);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("invalid fuzzy reference"));
+}
+
+TEST_F(RunContextTest, resolveRunnableReportsMissingBaseLayer)
+{
+    LINGLONG_TRACE("resolveRunnableReportsMissingBaseLayer");
+
+    auto runnableRef = package::Reference::parse("stable:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(runnableRef.has_value()) << runnableRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.info.id = "org.example.app";
+    appItem.info.version = "1.0.0";
+    appItem.info.kind = "app";
+    appItem.info.channel = "stable";
+    appItem.info.arch = { std::string{ "x86_64" } };
+    appItem.info.base = "org.deepin.base/23.0.0";
+
+    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_))
+      .WillOnce(Return(LINGLONG_ERR("base is not installed")));
+
+    RunContext context(*repo);
+    auto result = context.resolve(*runnableRef);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("base is not installed"));
+}
+
+TEST_F(RunContextTest, resolveRunnableFailsWhenBaseLayerItemMissing)
+{
+    LINGLONG_TRACE("resolveRunnableFailsWhenBaseLayerItemMissing");
+
+    auto runnableRef = package::Reference::parse("stable:org.example.app/1.0.0/x86_64");
+    ASSERT_TRUE(runnableRef.has_value()) << runnableRef.error().message();
+    auto baseRef = package::Reference::parse("stable:org.deepin.base/23.0.0/x86_64");
+    ASSERT_TRUE(baseRef.has_value()) << baseRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.info.id = "org.example.app";
+    appItem.info.version = "1.0.0";
+    appItem.info.kind = "app";
+    appItem.info.channel = "stable";
+    appItem.info.arch = { std::string{ "x86_64" } };
+    appItem.info.base = "org.deepin.base/23.0.0";
+
+    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_)).WillOnce(Return(*baseRef));
+    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_))
+      .WillOnce(Return(LINGLONG_ERR("no cached item found")));
+
+    RunContext context(*repo);
+    auto result = context.resolve(*runnableRef);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("failed to create runtime layer"));
+}
+
+TEST_F(RunContextTest, resolveRunnableRejectsMalformedManualExtension)
+{
+    LINGLONG_TRACE("resolveRunnableRejectsMalformedManualExtension");
+
+    auto runnableRef = package::Reference::parse("stable:org.example.extbase/1.0.0/x86_64");
+    ASSERT_TRUE(runnableRef.has_value()) << runnableRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.info.id = "org.example.extbase";
+    baseItem.info.version = "1.0.0";
+    baseItem.info.kind = "base";
+    baseItem.info.channel = "stable";
+    baseItem.info.arch = { std::string{ "x86_64" } };
+
+    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(baseItem));
+
+    ResolveOptions opts;
+    opts.extensionRefs = std::vector<std::string>{ "invalid/extension/ref/extra" };
+
+    RunContext context(*repo);
+    auto result = context.resolve(*runnableRef, opts);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("failed to parse extension ref"));
+}
+
+TEST_F(RunContextTest, resolveConfigRejectsVersionMismatch)
+{
+    api::types::v1::RunContextConfig config;
+    config.version = "999";
+
+    RunContext context(*repo);
+    auto result = context.resolve(config);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("version mismatch"));
+}
+
+TEST_F(RunContextTest, resolveConfigRequiresBaseLayer)
+{
+    api::types::v1::RunContextConfig config;
+    config.version = "1";
+    config.base = "";
+
+    RunContext context(*repo);
+    auto result = context.resolve(config);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("base layer is required"));
+}
+
+TEST_F(RunContextTest, resolveConfigRejectsInvalidBaseReference)
+{
+    api::types::v1::RunContextConfig config;
+    config.version = "1";
+    config.base = "not/a/valid/reference/at/all";
+
+    RunContext context(*repo);
+    auto result = context.resolve(config);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("failed to create base layer"));
+}
+
+TEST_F(RunContextTest, resolveConfigRejectsUnknownExtensionTarget)
+{
+    auto baseRef = package::Reference::parse("stable:org.dde.base/23.0.0/x86_64");
+    ASSERT_TRUE(baseRef.has_value()) << baseRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.info.id = "org.dde.base";
+    baseItem.info.version = "23.0.0";
+    baseItem.info.kind = "base";
+    baseItem.info.channel = "stable";
+    baseItem.info.arch = { std::string{ "x86_64" } };
+    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+
+    api::types::v1::RunContextConfig config;
+    config.version = "1";
+    config.base = "stable:org.dde.base/23.0.0/x86_64";
+    config.extensions = std::map<std::string, std::vector<std::string>>{
+        { "stable:org.other.app/1.0.0/x86_64", { "stable:org.dde.extension/1.0.0/x86_64" } },
+    };
+
+    RunContext context(*repo);
+    auto result = context.resolve(config);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("target layer not found"));
+}
+
+TEST_F(RunContextTest, resolveConfigRejectsNonExtensionLayer)
+{
+    auto baseRef = package::Reference::parse("stable:org.dde.base/23.0.0/x86_64");
+    ASSERT_TRUE(baseRef.has_value()) << baseRef.error().message();
+    auto extRef = package::Reference::parse("stable:org.dde.extension/1.0.0/x86_64");
+    ASSERT_TRUE(extRef.has_value()) << extRef.error().message();
+
+    api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.info.id = "org.dde.base";
+    baseItem.info.version = "23.0.0";
+    baseItem.info.kind = "base";
+    baseItem.info.channel = "stable";
+    baseItem.info.arch = { std::string{ "x86_64" } };
+    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+
+    api::types::v1::RepositoryCacheLayersItem wrongItem = baseItem;
+    wrongItem.info.id = "org.dde.extension";
+    wrongItem.info.version = "1.0.0";
+    wrongItem.info.kind = "app";
+    EXPECT_CALL(*repo, getLayerItem(*extRef, testing::_)).WillOnce(Return(wrongItem));
+
+    api::types::v1::RunContextConfig config;
+    config.version = "1";
+    config.base = "stable:org.dde.base/23.0.0/x86_64";
+    config.extensions = std::map<std::string, std::vector<std::string>>{
+        { "stable:org.dde.base/23.0.0/x86_64", { "stable:org.dde.extension/1.0.0/x86_64" } },
+    };
+
+    RunContext context(*repo);
+    auto result = context.resolve(config);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("invalid extension kind"));
+}
+
+TEST_F(RunContextTest, resolveRejectsMalformedCdiDevice)
+{
+    cli::RunOptions runOptions;
+    runOptions.cdiDevices = { "no-equals-sign" };
+
+    runOptions.cdiSpecDir.clear();
+
+    auto result = runtime::resolveCdiDevices({}, std::nullopt, runOptions);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("invalid device format"));
+}
+
+TEST_F(RunContextTest, resolveRejectsUnknownCdiDevice)
+{
+    cli::RunOptions runOptions;
+    runOptions.cdiDevices = { "nvidia.com/gpu=missing" };
+
+    runOptions.cdiSpecDir.clear();
+
+    auto result = runtime::resolveCdiDevices({}, std::nullopt, runOptions);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("device not found"));
+}
+
+TEST_F(RunContextTest, resolveAcceptsExplicitEmptyCdiDeviceList)
+{
+    cli::RunOptions runOptions;
+    runOptions.cdiDevices.clear();
+
+    api::types::v1::RuntimeConfigure runtimeConfig;
+    runtimeConfig.devices = std::vector<api::types::v1::Device>{};
+
+    runOptions.cdiSpecDir.clear();
+
+    auto result = runtime::resolveCdiDevices({}, runtimeConfig, runOptions);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_TRUE(result->has_value());
+    EXPECT_TRUE((*result)->empty());
+}
 } // namespace

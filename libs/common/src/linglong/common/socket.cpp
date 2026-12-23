@@ -141,7 +141,7 @@ tl::expected<void, std::string> sendFdWithPayload(int socketFd, int fd, const st
     return {};
 }
 
-tl::expected<int, std::string> createUnixSocket(std::string_view path)
+tl::expected<int, std::string> createUnixSocket(std::string_view path, int type)
 {
     if (path.empty()) {
         return tl::make_unexpected("Path cannot be empty");
@@ -168,14 +168,18 @@ tl::expected<int, std::string> createUnixSocket(std::string_view path)
             return tl::make_unexpected("Path too long");
         }
 
-        std::filesystem::remove(path);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        if (ec) {
+            return tl::make_unexpected("Failed to remove existing socket: " + ec.message());
+        }
         std::copy(path.cbegin(), path.cend(), addr.sun_path);
         addr.sun_path[path.size()] = '\0';
 
         addr_len = sizeof(struct sockaddr_un);
     }
 
-    auto fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    auto fd = ::socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return tl::make_unexpected("Socket creation failed: " + error::errorString(errno));
     }

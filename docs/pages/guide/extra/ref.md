@@ -1,3 +1,6 @@
+---
+description: "组件：组件通常等同于其他系统中的 artifacts/component/module/package 等，在玲珑中，我们使用 layer 来表示一个组件"
+---
 # 引用（Ref）
 
 ## 定义
@@ -34,7 +37,7 @@ org.deepin.calculator 为 ID，1.2.2 为版本，x86_64 为架构。
 | channel | 小写字母 + 下划线                                                                          |
 | id      | 英文倒置域名                                                                               |
 | version | 4 位数字，使用`.`分隔。不足 4 位的补 0，超过 4 位的将后续的数字字符串拼接到第 4 位数字中。 |
-| arch    | 架构描述字符串，目前支持 x86_64/arm/loongarch                                              |
+| arch    | 架构描述字符串，目前支持 x86_64/arm64/loongarch64/loong64/sw64/mips64/riscv64          |
 
 ## 使用
 

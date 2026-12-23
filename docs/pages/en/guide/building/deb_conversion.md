@@ -1,3 +1,6 @@
+---
+description: "Unpacking a deb, organizing files, adding dependencies, and producing a Linglong app"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

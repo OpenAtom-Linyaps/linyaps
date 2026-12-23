@@ -1,3 +1,6 @@
+---
+description: "What Linglong is for, its features, use cases, and how to read the documentation"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

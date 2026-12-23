@@ -35,7 +35,18 @@ std::wstring subwstr(std::wstring wstr, int width)
 
 void CLIPrinter::printErr(const utils::error::Error &err)
 {
-    std::cerr << "Error " << err.code() << ": " << err.message() << std::endl;
+    std::string codeText = std::to_string(err.code());
+    switch (static_cast<utils::error::ErrorCode>(err.code())) {
+    case utils::error::ErrorCode::PermissionDenied:
+        codeText = "PermissionDenied";
+        break;
+    case utils::error::ErrorCode::Canceled:
+        codeText = "Canceled";
+        break;
+    default:
+        break;
+    }
+    std::cerr << "Error " << codeText << ": " << err.message() << std::endl;
 }
 
 void CLIPrinter::printPruneResult(const std::vector<api::types::v1::PackageInfoV2> &list)
@@ -47,6 +58,9 @@ void CLIPrinter::printPruneResult(const std::vector<api::types::v1::PackageInfoV
     std::cout << "Unused base or runtime:" << std::endl;
     for (const auto &info : list) {
         auto ref = package::Reference::fromPackageInfo(info);
+        if (!ref) {
+            continue;
+        }
         std::cout << ref->toString() << std::endl;
     }
     std::cout << list.size() << " unused base or runtime have been removed." << std::endl;
@@ -108,29 +122,6 @@ void CLIPrinter::printSearchResult(
     if (list.empty()) {
         std::cerr << _("No packages found in the remote repo.") << std::endl;
         return;
-    }
-
-    // 搜索结果排序, 优先级为 repo > id > channel > module > version, 高版本在前
-    for (auto &[repo, packages] : list) {
-        std::sort(packages.begin(), packages.end(), [](const auto &lhs, const auto &rhs) {
-            if (lhs.id != rhs.id)
-                return lhs.id < rhs.id;
-            if (lhs.channel != rhs.channel)
-                return lhs.channel < rhs.channel;
-            if (lhs.packageInfoV2Module != rhs.packageInfoV2Module)
-                return lhs.packageInfoV2Module < rhs.packageInfoV2Module;
-
-            auto lhsVer = package::Version::parse(lhs.version.c_str());
-            if (!lhsVer) {
-                return false;
-            }
-            auto rhsVer = package::Version::parse(rhs.version.c_str());
-            if (!rhsVer) {
-                return false;
-            }
-
-            return *lhsVer > *rhsVer;
-        });
     }
 
     std::cout << "\033[38;5;214m" << std::left << adjustDisplayWidth(qUtf8Printable(_("ID")), 43)
@@ -309,9 +300,11 @@ void CLIPrinter::printUpgradeList(std::vector<api::types::v1::UpgradeListResult>
     std::size_t idLen{ 0 }, installedLen{ 0 };
 
     std::for_each(list.cbegin(), list.cend(), [&idLen, &installedLen](const auto &info) {
-        idLen = std::max(idLen, info.id.size()) + 2;
-        installedLen = std::max(installedLen, info.oldVersion.size()) + 2;
+        idLen = std::max(idLen, info.id.size());
+        installedLen = std::max(installedLen, info.oldVersion.size());
     });
+    idLen += 2;
+    installedLen += 2;
 
     std::cout << "\033[38;5;214m" << std::left << std::setw(idLen)
               << adjustDisplayWidth(qUtf8Printable(_("ID")), idLen) << std::setw(installedLen)
@@ -416,7 +409,7 @@ void CLIPrinter::printDepends(const std::vector<DependsNode> &trees)
 
 void CLIPrinter::printMessage(const std::string &message)
 {
-    std::cout << message << std::endl;
+    std::cerr << message << std::endl;
 }
 
 void CLIPrinter::finishProgress()

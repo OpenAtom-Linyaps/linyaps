@@ -1,3 +1,6 @@
+---
+description: "How Linglong works: package types, runtime environment, storage and containers, and architecture"
+---
 # Basic Concepts
 
 This chapter explains how Linyaps works from four perspectives: package kinds, runtime environments, storage and containers, and system architecture. You do not need to master every detail before building your first application. Refer to the relevant sections as needed when choosing a Base or Runtime or diagnosing driver, dependency, container, or repository issues.

@@ -1,27 +1,550 @@
 // SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "../../common/tempdir.h"
 #include "../mocks/linglong_builder_mock.h"
+#include "common/test_process.h"
+#include "configure.h"
+#include "linglong/api/types/v1/Generators.hpp"
+#include "linglong/builder/builder_directory.h"
 #include "linglong/builder/linglong_builder.h"
+#include "linglong/builder/source_cache.h"
+#include "linglong/utils/cmd.h"
+#include "linglong/utils/env.h"
 #include "linglong/utils/error/error.h"
+#include "linglong/utils/file.h"
 
+#include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
 
+using linglong::test::TestProcess;
+
+TEST(LinglongBuilder, YamlPathPreservesFileSymlinksForExplicitAndDefaultLookup)
+{
+    TempDir workingDir;
+    TempDir sharedConfig;
+    const auto target = sharedConfig.path() / "app.yaml";
+    const auto manifest = workingDir.path() / "linglong.yaml";
+    std::ofstream(target) << "shared configuration";
+    std::filesystem::create_symlink(target, manifest);
+
+    const auto implicit = linglong::builder::getProjectYamlPath(workingDir.path(), {});
+    const auto explicitPath = linglong::builder::getProjectYamlPath(workingDir.path(), manifest);
+    const auto relativePath = linglong::builder::getProjectYamlPath(
+      workingDir.path(),
+      std::filesystem::relative(workingDir.path()) / "linglong.yaml");
+    ASSERT_TRUE(implicit);
+    ASSERT_TRUE(explicitPath);
+    ASSERT_TRUE(relativePath);
+    EXPECT_EQ(*implicit, manifest);
+    EXPECT_EQ(*explicitPath, manifest);
+    EXPECT_EQ(*relativePath, manifest);
+    EXPECT_EQ(linglong::builder::projectLockPath(*implicit), workingDir.path() / "linglong.lock");
+    EXPECT_EQ(linglong::builder::projectLockPath(*explicitPath),
+              workingDir.path() / "linglong.lock");
+
+    std::ifstream input(*explicitPath);
+    std::string content;
+    std::getline(input, content);
+    EXPECT_EQ(content, "shared configuration");
+
+    const auto alias = sharedConfig.path() / "project-alias";
+    std::filesystem::create_directory_symlink(workingDir.path(), alias);
+    const auto aliased = linglong::builder::getProjectYamlPath(alias, alias / "linglong.yaml");
+    ASSERT_TRUE(aliased);
+    EXPECT_EQ(*aliased, manifest);
+}
+
+TEST(LinglongBuilder, YamlPathPrefersArchitectureEntryAndRejectsMissingFiles)
+{
+    TempDir workingDir;
+    TempDir sharedConfig;
+    const auto target = sharedConfig.path() / "app.yaml";
+    const auto manifest = workingDir.path()
+      / ("linglong." + linglong::package::Architecture::currentCPUArchitecture().toString()
+         + ".yaml");
+    std::ofstream(target) << "shared configuration";
+    std::ofstream(workingDir.path() / "linglong.yaml") << "fallback configuration";
+    std::filesystem::create_symlink(target, manifest);
+
+    const auto implicit = linglong::builder::getProjectYamlPath(workingDir.path(), {});
+    const auto explicitPath = linglong::builder::getProjectYamlPath(workingDir.path(), manifest);
+    ASSERT_TRUE(implicit);
+    ASSERT_TRUE(explicitPath);
+    EXPECT_EQ(*implicit, manifest);
+    EXPECT_EQ(*explicitPath, manifest);
+
+    EXPECT_FALSE(
+      linglong::builder::getProjectYamlPath(workingDir.path(), workingDir.path() / "missing.yaml"));
+    EXPECT_FALSE(linglong::builder::getProjectYamlPath(workingDir.path(),
+                                                       workingDir.path() / "missing-directory"
+                                                         / "linglong.yaml"));
+    const auto brokenLink = workingDir.path() / "broken.yaml";
+    std::filesystem::create_symlink(sharedConfig.path() / "missing.yaml", brokenLink);
+    EXPECT_FALSE(linglong::builder::getProjectYamlPath(workingDir.path(), brokenLink));
+}
+
+TEST(LinglongBuilder, BuilderLocksYamlEntryDirectoryAcrossWorkingDirectories)
+{
+    TempDir workingDir;
+    TempDir sharedConfig;
+    const auto yamlDirectory = workingDir.path() / "config";
+    const auto manifest = yamlDirectory / "linglong.yaml";
+    const auto target = sharedConfig.path() / "app.yaml";
+    std::filesystem::create_directory(yamlDirectory);
+    std::ofstream(target) << "shared configuration";
+    std::filesystem::create_symlink(target, manifest);
+
+    {
+        linglong::builder::BuilderMock builder(workingDir.path());
+        builder.projectYamlFile = manifest.string();
+        ASSERT_TRUE(builder.cleanBuildArtifacts());
+        ASSERT_TRUE(builder.cleanBuildArtifacts());
+
+        for (const auto &directory : { workingDir.path(), yamlDirectory }) {
+            TestProcess competing(
+              { "builder", "operation-conflict", directory.string(), manifest.string(), "clean" });
+            ASSERT_EQ(competing.wait(), 0) << competing.stderrOutput();
+        }
+
+        // The target's directory has its own resource lock and remains independent.
+        auto independent =
+          linglong::builder::BuilderDirectoryLayout(sharedConfig.path()).lockProject();
+        ASSERT_TRUE(independent) << independent.error().message();
+    }
+
+    auto projectLock = linglong::builder::BuilderDirectoryLayout(workingDir.path()).lockProject();
+    auto yamlLock = linglong::builder::BuilderDirectoryLayout(yamlDirectory).lockProject();
+    ASSERT_TRUE(projectLock) << projectLock.error().message();
+    ASSERT_TRUE(yamlLock) << yamlLock.error().message();
+}
+
+TEST(LinglongBuilder, BuilderDeduplicatesWorkingAndYamlDirectoryAliases)
+{
+    TempDir workingDir;
+    TempDir aliases;
+    const auto alias = aliases.path() / "project";
+    std::filesystem::create_directory_symlink(workingDir.path(), alias);
+    linglong::builder::BuilderMock builder(workingDir.path());
+    builder.projectYamlFile = (alias / "linglong.yaml").string();
+
+    ASSERT_TRUE(builder.cleanBuildArtifacts());
+    ASSERT_TRUE(builder.cleanBuildArtifacts());
+}
+
+TEST(LinglongBuilder, BuilderReleasesWorkingDirectoryLockWhenYamlDirectoryIsBusy)
+{
+    TempDir workingDir;
+    const auto yamlDirectory = workingDir.path() / "config";
+    std::filesystem::create_directory(yamlDirectory);
+    auto held = linglong::builder::BuilderDirectoryLayout(yamlDirectory).lockProject();
+    ASSERT_TRUE(held);
+
+    TestProcess competing(
+      { "builder", "yaml-conflict", workingDir.path().string(), yamlDirectory.string() });
+    ASSERT_EQ(competing.wait(), 0) << competing.stderrOutput();
+}
+
+TEST(LinglongBuilder, ProjectLockRejectsConcurrentProcessesAndDirectoryAliases)
+{
+    TempDir workingDir;
+    TempDir otherProject;
+    const auto project = workingDir.path() / "project";
+    const auto alias = workingDir.path() / "alias";
+    std::filesystem::create_directory(project);
+    std::filesystem::create_directory_symlink(project, alias);
+
+    auto lock = linglong::builder::BuilderDirectoryLayout(project).lockProject();
+    ASSERT_TRUE(lock) << lock.error().message();
+    ASSERT_TRUE(lock->isLocked());
+
+    for (const auto &path : { project, project / ".", alias }) {
+        TestProcess competing(
+          { "builder", "check-conflict", path.string(), otherProject.path().string() });
+        ASSERT_EQ(competing.wait(), 0) << competing.stderrOutput();
+    }
+}
+
+TEST(LinglongBuilder, ProjectLockSurvivesCleanAndCanBeAcquiredAfterRelease)
+{
+    TempDir workingDir;
+    linglong::builder::BuilderDirectoryLayout directories(workingDir.path());
+    ASSERT_TRUE(directories.ensureRoot());
+    std::ofstream(directories.root() / "state") << "build state";
+
+    std::optional<linglong::utils::filelock::FileLock> held;
+    auto lock = directories.lockProject();
+    ASSERT_TRUE(lock) << lock.error().message();
+    held.emplace(std::move(*lock));
+
+    ASSERT_TRUE(directories.clean());
+    EXPECT_FALSE(std::filesystem::exists(directories.root()));
+    EXPECT_TRUE(std::filesystem::is_regular_file(workingDir.path() / ".ll-builder.lock"));
+
+    TestProcess competing({ "builder", "check-conflict", workingDir.path().string() });
+    ASSERT_EQ(competing.wait(), 0) << competing.stderrOutput();
+
+    held.reset();
+    auto acquired = directories.lockProject();
+    ASSERT_TRUE(acquired) << acquired.error().message();
+    EXPECT_TRUE(acquired->isLocked());
+}
+
+TEST(LinglongBuilder, ProjectLockIsReleasedWhenProcessExits)
+{
+    TempDir workingDir;
+    linglong::builder::BuilderDirectoryLayout directories(workingDir.path());
+    TestProcess child({ "builder", "lock-and-exit", workingDir.path().string() });
+    ASSERT_EQ(child.wait(), 0) << child.stderrOutput();
+
+    ASSERT_TRUE(std::filesystem::is_regular_file(workingDir.path() / ".ll-builder.lock"));
+    auto acquired = directories.lockProject();
+    ASSERT_TRUE(acquired) << acquired.error().message();
+    EXPECT_TRUE(acquired->isLocked());
+}
+
+TEST(LinglongBuilder, ProjectOperationsRejectBusyProjectBeforeDoingWork)
+{
+    TempDir workingDir;
+    auto lock = linglong::builder::BuilderDirectoryLayout(workingDir.path()).lockProject();
+    ASSERT_TRUE(lock);
+
+    for (const auto *operation : { "build",
+                                   "clean",
+                                   "run",
+                                   "export-uab",
+                                   "export-layer",
+                                   "push",
+                                   "generate-lock",
+                                   "update-lock" }) {
+        SCOPED_TRACE(operation);
+        TestProcess competing(
+          { "builder", "operation-conflict", workingDir.path().string(), "", operation });
+        ASSERT_EQ(competing.wait(), 0) << competing.stderrOutput();
+    }
+    EXPECT_FALSE(std::filesystem::exists(workingDir.path() / "linglong"));
+    EXPECT_FALSE(std::filesystem::exists(workingDir.path() / ".uabBuild"));
+}
+
+TEST(LinglongBuilder, BuilderReusesProjectLockUntilItsResourcesAreDestroyed)
+{
+    TempDir workingDir;
+    linglong::builder::BuilderDirectoryLayout directories(workingDir.path());
+    {
+        linglong::builder::BuilderMock builder(linglong::api::types::v1::BuilderProject{},
+                                               workingDir.path());
+        // A failed operation still leaves the instance holding its project lock.
+        EXPECT_FALSE(builder.build());
+        ASSERT_TRUE(builder.cleanBuildArtifacts());
+        ASSERT_TRUE(builder.cleanBuildArtifacts());
+
+        TestProcess competing({ "builder", "check-conflict", workingDir.path().string() });
+        ASSERT_EQ(competing.wait(), 0) << competing.stderrOutput();
+    }
+
+    auto acquired = directories.lockProject();
+    ASSERT_TRUE(acquired) << acquired.error().message();
+    EXPECT_TRUE(acquired->isLocked());
+}
+
+TEST(LinglongBuilder, LockedBuildRejectsMissingLockBeforeCreatingState)
+{
+    // Include the preparation error in build()'s stage error message.
+    linglong::utils::EnvironmentVariableGuard backtrace("LINYAPS_BACKTRACE", "1");
+    TempDir workingDir;
+    linglong::api::types::v1::BuilderProject project;
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+    linglong::builder::BuilderBuildOptions options;
+    options.locked = true;
+    builder.setBuildOptions(options);
+
+    auto result = builder.build();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message().find("does not exist"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(workingDir.path() / "linglong"));
+}
+
+TEST(LinglongBuilder, LockedBuildRejectsSkipFetchBeforeCreatingState)
+{
+    linglong::utils::EnvironmentVariableGuard backtrace("LINYAPS_BACKTRACE", "1");
+    TempDir workingDir;
+    linglong::builder::BuilderMock builder(linglong::api::types::v1::BuilderProject{},
+                                           workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+    linglong::builder::BuilderBuildOptions options;
+    options.locked = true;
+    options.skipFetchSource = true;
+    builder.setBuildOptions(options);
+
+    auto result = builder.build();
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message().find("--locked cannot be combined with --skip-fetch-source"),
+              std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(workingDir.path() / "linglong"));
+}
+
+TEST(LinglongBuilder, NormalBuildWithoutLockContinuesProjectValidation)
+{
+    linglong::utils::EnvironmentVariableGuard backtrace("LINYAPS_BACKTRACE", "1");
+    TempDir workingDir;
+    linglong::api::types::v1::BuilderProject project;
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+
+    auto result = builder.build();
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message().find("invalid project info"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(workingDir.path() / "linglong"));
+}
+
+TEST(LinglongBuilder, BuildsRejectInvalidExistingLockBeforeCreatingState)
+{
+    linglong::utils::EnvironmentVariableGuard backtrace("LINYAPS_BACKTRACE", "1");
+    for (const int mode : { 0, 1, 2 }) {
+        SCOPED_TRACE(mode);
+        TempDir workingDir;
+        const auto manifest = workingDir.path() / "linglong.yaml";
+        std::ofstream(linglong::builder::projectLockPath(manifest)) << "invalid lock";
+        linglong::api::types::v1::BuilderProject project;
+        linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+        builder.projectYamlFile = manifest.string();
+        linglong::builder::BuilderBuildOptions options;
+        options.locked = mode == 1;
+        options.skipFetchSource = mode == 2;
+        builder.setBuildOptions(options);
+
+        auto result = builder.build();
+        ASSERT_FALSE(result);
+        EXPECT_NE(result.error().message().find("failed to read"), std::string::npos);
+        EXPECT_FALSE(std::filesystem::exists(workingDir.path() / "linglong"));
+    }
+}
+
+TEST(LinglongBuilder, GenerateLockRejectsExistingFileBeforeCreatingState)
+{
+    TempDir workingDir;
+    const auto manifest = workingDir.path() / "linglong.yaml";
+    const auto lockPath = linglong::builder::projectLockPath(manifest);
+    std::ofstream(lockPath) << "invalid lock";
+    linglong::api::types::v1::BuilderProject project;
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = manifest.string();
+
+    auto result = builder.processProjectLock(linglong::builder::ProjectLockMode::Generate);
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message().find("already exists"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(workingDir.path() / "linglong"));
+    std::ifstream lockFile(lockPath);
+    std::string content;
+    std::getline(lockFile, content);
+    EXPECT_EQ(content, "invalid lock");
+}
+
+TEST(LinglongBuilder, UpdateLockRequiresExistingFileBeforeCreatingState)
+{
+    TempDir workingDir;
+    linglong::api::types::v1::BuilderProject project;
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+
+    auto result = builder.processProjectLock(linglong::builder::ProjectLockMode::Update);
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message().find("does not exist"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(workingDir.path() / "linglong"));
+}
+
+TEST(LinglongBuilder, UpdateLockIgnoresOldContentAndPreservesItOnFailure)
+{
+    TempDir workingDir;
+    const auto manifest = workingDir.path() / "linglong.yaml";
+    const auto lockPath = linglong::builder::projectLockPath(manifest);
+    std::ofstream(lockPath) << "invalid lock";
+    linglong::api::types::v1::BuilderProject project;
+    linglong::api::types::v1::BuilderProjectSource source;
+    source.kind = "unsupported";
+    project.sources = std::vector{ source };
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = manifest.string();
+    linglong::utils::EnvironmentVariableGuard cache("LINGLONG_FETCH_CACHE",
+                                                    (workingDir.path() / "cache").string());
+
+    auto result = builder.processProjectLock(linglong::builder::ProjectLockMode::Update);
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message().find("unsupported source kind"), std::string::npos);
+    std::ifstream lockFile(lockPath);
+    std::string content;
+    std::getline(lockFile, content);
+    EXPECT_EQ(content, "invalid lock");
+}
+
+TEST(LinglongBuilder, SkipFetchPreservesManualSourcesDespiteExistingLock)
+{
+    TempDir workingDir;
+    const auto manifest = workingDir.path() / "linglong.yaml";
+    std::ofstream(manifest) << "version: 1\n";
+    const auto sourceDirectory = workingDir.path() / "linglong/sources";
+    std::filesystem::create_directories(sourceDirectory);
+    const auto manualSource = sourceDirectory / "manual-source";
+    std::ofstream(manualSource) << "local changes";
+    const auto lockPath = linglong::builder::projectLockPath(manifest);
+    std::ofstream(lockPath) << "invalid lock";
+
+    linglong::api::types::v1::BuilderProject project;
+    linglong::api::types::v1::BuilderProjectSource source;
+    source.kind = "git";
+    source.url = "https://example.com/source.git";
+    source.commit = "0123456789012345678901234567890123456789";
+    project.sources = std::vector{ source };
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = manifest.string();
+    linglong::builder::BuilderBuildOptions options;
+    options.skipFetchSource = true;
+    builder.setBuildOptions(options);
+
+    auto skipped = builder.buildStageFetchSource();
+    ASSERT_TRUE(skipped.has_value()) << skipped.error().message();
+    EXPECT_TRUE(std::filesystem::exists(manualSource));
+    std::ifstream lockFile(lockPath);
+    std::string lockContent;
+    std::getline(lockFile, lockContent);
+    EXPECT_EQ("invalid lock", lockContent);
+}
+
+TEST(LinglongBuilder, BuildOverlaysPreserveHistoryUntilDependenciesChange)
+{
+    TempDir workingDir;
+    linglong::builder::BuilderDirectoryLayout directories(workingDir.path());
+    const auto baseUpper = directories.buildBaseOverlay() / "upperdir";
+    const auto runtimeUpper = directories.buildRuntimeOverlay() / "upperdir";
+    auto prepared = linglong::builder::detail::prepareBuildOverlays(directories, "first", true);
+    ASSERT_TRUE(prepared) << prepared.error().message();
+    EXPECT_FALSE(*prepared);
+    ASSERT_TRUE(std::filesystem::is_directory(baseUpper));
+    ASSERT_TRUE(std::filesystem::is_directory(runtimeUpper));
+    std::ofstream(baseUpper / "installed-tool") << "APT installation";
+    std::ofstream(runtimeUpper / "build-history") << "build changes";
+    std::filesystem::create_directories(directories.sources());
+    std::ofstream(directories.sources() / "source") << "source changes";
+
+    auto reused = linglong::builder::detail::prepareBuildOverlays(directories, "first", true);
+    ASSERT_TRUE(reused) << reused.error().message();
+    EXPECT_TRUE(*reused);
+    EXPECT_TRUE(std::filesystem::exists(baseUpper / "installed-tool"));
+    EXPECT_TRUE(std::filesystem::exists(runtimeUpper / "build-history"));
+
+    auto changed = linglong::builder::detail::prepareBuildOverlays(directories, "second", true);
+    ASSERT_TRUE(changed) << changed.error().message();
+    EXPECT_FALSE(*changed);
+    EXPECT_TRUE(std::filesystem::is_directory(baseUpper));
+    EXPECT_TRUE(std::filesystem::is_directory(runtimeUpper));
+    EXPECT_FALSE(std::filesystem::exists(baseUpper / "installed-tool"));
+    EXPECT_FALSE(std::filesystem::exists(runtimeUpper / "build-history"));
+    EXPECT_TRUE(std::filesystem::exists(directories.sources() / "source"));
+    auto state = linglong::utils::readFile(directories.buildOverlayState());
+    ASSERT_TRUE(state);
+    EXPECT_EQ(*state, "second");
+
+    std::ofstream(baseUpper / "new-build-history") << "build changes";
+    ASSERT_TRUE(directories.clean());
+    EXPECT_FALSE(std::filesystem::exists(directories.overlays()));
+    auto cleaned = linglong::builder::detail::prepareBuildOverlays(directories, "second", true);
+    ASSERT_TRUE(cleaned);
+    EXPECT_FALSE(*cleaned);
+    EXPECT_FALSE(std::filesystem::exists(baseUpper / "new-build-history"));
+}
+
+TEST(LinglongBuilder, BuildOverlaysResetWhenRuntimeIsAddedOrRemoved)
+{
+    TempDir workingDir;
+    linglong::builder::BuilderDirectoryLayout directories(workingDir.path());
+    const auto baseUpper = directories.buildBaseOverlay() / "upperdir";
+    const auto runtimeOverlay = directories.buildRuntimeOverlay();
+    ASSERT_TRUE(linglong::builder::detail::prepareBuildOverlays(directories, "base", false));
+    std::ofstream(baseUpper / "old-history") << "base changes";
+    EXPECT_FALSE(std::filesystem::exists(runtimeOverlay));
+
+    auto added = linglong::builder::detail::prepareBuildOverlays(directories, "base-runtime", true);
+    ASSERT_TRUE(added);
+    EXPECT_FALSE(*added);
+    EXPECT_FALSE(std::filesystem::exists(baseUpper / "old-history"));
+    ASSERT_TRUE(std::filesystem::is_directory(runtimeOverlay / "upperdir"));
+    std::ofstream(runtimeOverlay / "upperdir/history") << "runtime changes";
+
+    auto removed = linglong::builder::detail::prepareBuildOverlays(directories, "base", false);
+    ASSERT_TRUE(removed);
+    EXPECT_FALSE(*removed);
+    EXPECT_FALSE(std::filesystem::exists(runtimeOverlay));
+}
+
+TEST(LinglongBuilder, BuildOverlaysResetWhenStateOrRequiredDirectoriesAreMissing)
+{
+    TempDir workingDir;
+    linglong::builder::BuilderDirectoryLayout directories(workingDir.path());
+    const auto baseUpper = directories.buildBaseOverlay() / "upperdir";
+    const auto runtimeUpper = directories.buildRuntimeOverlay() / "upperdir";
+    ASSERT_TRUE(linglong::builder::detail::prepareBuildOverlays(directories, "dependencies", true));
+    std::ofstream(baseUpper / "history") << "build changes";
+    ASSERT_TRUE(std::filesystem::remove(directories.buildOverlayState()));
+    auto unknown =
+      linglong::builder::detail::prepareBuildOverlays(directories, "dependencies", true);
+    ASSERT_TRUE(unknown);
+    EXPECT_FALSE(*unknown);
+    EXPECT_FALSE(std::filesystem::exists(baseUpper / "history"));
+
+    std::ofstream(baseUpper / "history") << "build changes";
+    ASSERT_TRUE(std::filesystem::remove(runtimeUpper));
+    auto incomplete =
+      linglong::builder::detail::prepareBuildOverlays(directories, "dependencies", true);
+    ASSERT_TRUE(incomplete);
+    EXPECT_FALSE(*incomplete);
+    EXPECT_FALSE(std::filesystem::exists(baseUpper / "history"));
+    EXPECT_TRUE(std::filesystem::is_directory(runtimeUpper));
+}
+
+TEST(LinglongBuilder, ResetsOverlaysWhenDependencyArchitectureChanges)
+{
+    TempDir temporary;
+    const linglong::builder::BuilderDirectoryLayout directories(temporary.path());
+    const linglong::builder::LockedDependency base{ "org.test.Base/1.0.0",
+                                                    { { "binary" }, "main:org.test.Base/1.0.0.0" },
+                                                    "base" };
+    auto lock = linglong::builder::completeProjectLock({}, base);
+    for (const auto &name : { "x86_64", "arm64" }) {
+        lock.dependencies[0].resolved.reference = base.resolved.reference + "/" + name;
+        auto state = linglong::builder::projectLockDependencyState(lock);
+        ASSERT_TRUE(state) << state.error().message();
+        auto prepared = linglong::builder::detail::prepareBuildOverlays(directories, *state, false);
+        ASSERT_TRUE(prepared) << prepared.error().message();
+        EXPECT_FALSE(*prepared);
+        const auto history = directories.buildBaseOverlay() / "upperdir/history";
+        EXPECT_FALSE(std::filesystem::exists(history));
+        std::ofstream(history) << name;
+        auto reused = linglong::builder::detail::prepareBuildOverlays(directories, *state, false);
+        ASSERT_TRUE(reused);
+        EXPECT_TRUE(*reused);
+        EXPECT_TRUE(std::filesystem::exists(history));
+    }
+}
+
 TEST(LinglongBuilder, installModule)
 {
     TempDir buildOutput;
-    ASSERT_TRUE(buildOutput.isValid());
     TempDir moduleOutput;
-    ASSERT_TRUE(moduleOutput.isValid());
 
     // Create test files and directories
     const auto &buildPath = buildOutput.path();
@@ -101,11 +624,8 @@ TEST(LinglongBuilder, installModule)
 TEST(LinglongBuilder, mergeOutput)
 {
     TempDir srcDir1;
-    ASSERT_TRUE(srcDir1.isValid());
     TempDir srcDir2;
-    ASSERT_TRUE(srcDir2.isValid());
     TempDir destDir;
-    ASSERT_TRUE(destDir.isValid());
 
     // Create test files and directories
     const auto &srcPath1 = srcDir1.path();
@@ -132,10 +652,11 @@ TEST(LinglongBuilder, mergeOutput)
     // Define merge targets
     std::vector<std::string> targets = { "bin/", "share/data1" };
 
-    linglong::builder::detail::mergeOutput({ srcPath1, srcPath2 },
-                                           destDir.path(),
-                                           targets,
-                                           { "lib/systemd" });
+    auto result = linglong::builder::detail::mergeOutput({ srcPath1, srcPath2 },
+                                                         destDir.path(),
+                                                         targets,
+                                                         { "lib/systemd" });
+    ASSERT_TRUE(result) << result.error().message();
 
     const auto &destPath = destDir.path();
     // Check files are merged
@@ -149,6 +670,39 @@ TEST(LinglongBuilder, mergeOutput)
     EXPECT_FALSE(std::filesystem::exists(destPath / "share/data2"));
     EXPECT_FALSE(std::filesystem::exists(destPath / ".wh.somefile"));
     EXPECT_FALSE(std::filesystem::exists(destPath / "lib/systemd/dbus.service"));
+}
+
+TEST(LinglongBuilder, mergeOutputReportsMissingSource)
+{
+    TempDir temporary;
+    const auto source = temporary.path() / "upper";
+    std::filesystem::create_directories(source / "bin");
+    std::ofstream(source / "bin/tool") << "tool";
+    const auto destination = temporary.path() / "output";
+
+    auto result = linglong::builder::detail::mergeOutput({ temporary.path() / "missing", source },
+                                                         destination,
+                                                         { "bin/" },
+                                                         {});
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message().find((temporary.path() / "missing").string()),
+              std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(destination));
+}
+
+TEST(LinglongBuilder, mergeOutputReportsCopyFailures)
+{
+    TempDir temporary;
+    const auto source = temporary.path() / "upper";
+    const auto destination = temporary.path() / "output";
+    std::filesystem::create_directories(source / "bin");
+    std::filesystem::create_directories(destination);
+    std::ofstream(source / "bin/tool") << "tool";
+    std::ofstream(destination / "bin") << "existing file";
+
+    auto result = linglong::builder::detail::mergeOutput({ source }, destination, { "bin/" }, {});
+    ASSERT_FALSE(result);
+    EXPECT_TRUE(std::filesystem::is_regular_file(destination / "bin"));
 }
 
 TEST(LinglongBuilder, UabExportFilename)
@@ -173,10 +727,50 @@ TEST(LinglongBuilder, LayerExportFilename)
     EXPECT_EQ(filename, "org.deepin.demo_1.0.0.0_arm64_binary.layer");
 };
 
+TEST(BuilderDirectoryLayout, ResetsStageDirectoriesAndPreservesCache)
+{
+    TempDir workingDir;
+    linglong::builder::BuilderDirectoryLayout directories(workingDir.path());
+
+    EXPECT_EQ(directories.root(), workingDir.path() / "linglong");
+    EXPECT_EQ(directories.cache(), directories.root() / "cache");
+    EXPECT_EQ(directories.sources(), directories.root() / "sources");
+    EXPECT_EQ(directories.buildOutput(), directories.root() / "output/_build");
+    EXPECT_EQ(directories.buildBaseOverlay(), directories.overlays() / "build_base");
+    EXPECT_EQ(directories.buildRuntimeOverlay(), directories.overlays() / "build_runtime");
+    EXPECT_EQ(directories.prepareBaseOverlay(), directories.overlays() / "prepare_base");
+    EXPECT_EQ(directories.prepareRuntimeOverlay(), directories.overlays() / "prepare_runtime");
+    EXPECT_EQ(directories.buildOverlayState(), directories.overlays() / "build_overlay.state");
+    EXPECT_EQ(directories.module("binary"), directories.root() / "output/binary");
+
+    ASSERT_TRUE(directories.ensureRoot());
+    EXPECT_TRUE(std::filesystem::exists(directories.root()));
+    EXPECT_FALSE(std::filesystem::exists(directories.cache()));
+
+    linglong::builder::SourceCacheLayout sourceCache(directories.cache());
+    ASSERT_TRUE(sourceCache.ensure());
+    EXPECT_TRUE(std::filesystem::exists(directories.cache()));
+    std::ofstream(directories.cache() / "persistent") << "cache";
+    std::filesystem::create_directories(directories.sources());
+    std::ofstream(directories.sources() / "stale") << "source";
+    ASSERT_TRUE(directories.resetSources());
+    EXPECT_TRUE(std::filesystem::exists(directories.sources()));
+    EXPECT_FALSE(std::filesystem::exists(directories.sources() / "stale"));
+    EXPECT_TRUE(std::filesystem::exists(directories.cache() / "persistent"));
+
+    std::filesystem::create_directories(directories.output());
+    std::ofstream(directories.output() / "stale") << "output";
+    ASSERT_TRUE(directories.resetOutput());
+    EXPECT_TRUE(std::filesystem::exists(directories.buildOutput()));
+    EXPECT_FALSE(std::filesystem::exists(directories.output() / "stale"));
+
+    ASSERT_TRUE(directories.clean());
+    EXPECT_FALSE(std::filesystem::exists(directories.root()));
+}
+
 TEST(LinglongBuilder, CleanNoBuildDir)
 {
     TempDir workingDir;
-    ASSERT_TRUE(workingDir.isValid());
 
     linglong::builder::BuilderMock builder(workingDir.path());
     auto result = builder.cleanBuildArtifacts();
@@ -187,7 +781,6 @@ TEST(LinglongBuilder, CleanNoBuildDir)
 TEST(LinglongBuilder, CleanNormal)
 {
     TempDir workingDir;
-    ASSERT_TRUE(workingDir.isValid());
 
     linglong::builder::BuilderMock builder(workingDir.path());
 
@@ -211,7 +804,6 @@ TEST(LinglongBuilder, CleanWithPermissionIssue)
     }
 
     TempDir workingDir;
-    ASSERT_TRUE(workingDir.isValid());
 
     linglong::builder::BuilderMock builder(workingDir.path());
 
@@ -233,4 +825,886 @@ TEST(LinglongBuilder, CleanWithPermissionIssue)
     auto result = builder.cleanBuildArtifacts();
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_FALSE(fs::exists(linglongDir));
+}
+
+namespace {
+
+linglong::api::types::v1::BuilderProject makeProjectForBuilderBehavior()
+{
+    linglong::api::types::v1::BuilderProject project;
+    project.build = "make demo";
+    project.version = "1";
+    project.package.id = "org.example.demo";
+    project.package.name = "Demo";
+    project.package.version = "1.0.0.0";
+    project.package.kind = "app";
+    project.package.description = "demo";
+    return project;
+}
+
+std::string readTextFile(const std::filesystem::path &path)
+{
+    std::ifstream input(path);
+    return { std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>() };
+}
+
+using ::testing::_;
+using ::testing::Invoke;
+using ::testing::Return;
+
+using NewTaskPtr = std::unique_ptr<new_upload_task_id_200_response_t,
+                                   decltype(&new_upload_task_id_200_response_free)>;
+using SignInPtr = std::unique_ptr<sign_in_200_response_t, decltype(&sign_in_200_response_free)>;
+
+class BuilderPushRepoMock : public linglong::repo::OSTreeRepo
+{
+public:
+    BuilderPushRepoMock(const std::filesystem::path &path,
+                        linglong::api::types::v1::RepoConfigV2 config)
+        : linglong::repo::OSTreeRepo(path, std::move(config))
+    {
+    }
+
+    MOCK_METHOD(linglong::utils::error::Result<linglong::package::LayerDir>,
+                getLayerDir,
+                (const linglong::package::Reference &ref, const std::string &module),
+                (override, const, noexcept));
+    MOCK_METHOD(std::unique_ptr<linglong::repo::ClientAPIWrapper>,
+                createClientV2,
+                (const std::string &url),
+                (override, const));
+};
+
+class BuilderPushClientMock : public linglong::repo::ClientAPIWrapper
+{
+public:
+    BuilderPushClientMock(apiClient_t *client)
+        : linglong::repo::ClientAPIWrapper(client)
+    {
+    }
+
+    MOCK_METHOD(SignInPtr, signIn, (request_auth_t * req), (override));
+    MOCK_METHOD(NewTaskPtr,
+                newUploadTaskID,
+                (char *token, schema_new_upload_task_req_t *req),
+                (override));
+};
+
+linglong::api::types::v1::RepoConfigV2 makeBuilderPushRepoConfig()
+{
+    return linglong::api::types::v1::RepoConfigV2{
+        .defaultRepo = "stable",
+        .repos = {
+            linglong::api::types::v1::Repo{ .alias = "corp",
+                                             .name = "company",
+                                             .priority = 100,
+                                             .url = "https://example.com/company" },
+            linglong::api::types::v1::Repo{ .alias = std::nullopt,
+                                             .name = "stable",
+                                             .priority = 0,
+                                             .url = "https://example.com/stable" },
+        },
+        .version = 2,
+    };
+}
+
+linglong::utils::error::Result<linglong::package::LayerDir>
+makeLayerResult(const std::filesystem::path &path)
+{
+    return linglong::package::LayerDir{ path };
+}
+
+void expectPushToUrl(BuilderPushRepoMock &mockRepo,
+                     const std::string &expectedUrl,
+                     std::string &receivedRepoName)
+{
+    auto *client = new BuilderPushClientMock(
+      apiClient_create_with_base_path("http://localhost", nullptr, nullptr));
+    EXPECT_CALL(*client, signIn(_))
+      .WillOnce(
+        Return(SignInPtr{ sign_in_200_response_create(200,
+                                                      response_sign_in_create(strdup("token")),
+                                                      nullptr,
+                                                      nullptr),
+                          &sign_in_200_response_free }));
+    EXPECT_CALL(*client, newUploadTaskID(_, _))
+      .WillOnce(Invoke([&receivedRepoName](char *, schema_new_upload_task_req_t *req) {
+          receivedRepoName = req->repo_name == nullptr ? "" : req->repo_name;
+          return NewTaskPtr{ nullptr, &new_upload_task_id_200_response_free };
+      }));
+    EXPECT_CALL(mockRepo, createClientV2(expectedUrl))
+      .WillOnce(Return(std::unique_ptr<linglong::repo::ClientAPIWrapper>(client)));
+}
+
+} // namespace
+
+TEST(LinglongBuilder, ExportUABRejectsMissingProjectWithoutRef)
+{
+    TempDir workingDir;
+    linglong::builder::BuilderMock builder(workingDir.path());
+
+    auto result = builder.exportUAB({});
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(),
+                ::testing::HasSubstr("not under project and --ref is not specified"));
+}
+
+TEST(LinglongBuilder, ExportLayerRejectsProjectWithoutImportedModules)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+
+    auto result = builder.exportLayer({});
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("no "));
+}
+
+TEST(LinglongBuilder, RuntimeCheckSkipsNonAppProject)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "runtime";
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+
+    auto result = builder.runtimeCheck();
+    EXPECT_TRUE(result) << result.error().message();
+}
+
+TEST(LinglongBuilder, BuildRejectsLockedBuildWithSkipFetchSource)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+    builder.setBuildOptions({ .skipFetchSource = true, .locked = true });
+
+    auto result = builder.build();
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("stage prepare error"));
+}
+
+TEST(LinglongBuilder, BuildRejectsAppWithoutCommand)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+
+    auto result = builder.build();
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("stage prepare error"));
+}
+
+TEST(LinglongBuilder, BuildRejectsDeprecatedInstallFile)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    project.command = std::vector<std::string>{ "/usr/bin/demo" };
+    std::ofstream(workingDir.path() / (project.package.id + ".install")) << "install";
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+
+    auto result = builder.build();
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("stage prepare error"));
+}
+
+TEST(LinglongBuilder, BuildRejectsInvalidProjectVersion)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    project.package.version = "not-a-version";
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+
+    auto result = builder.build();
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("stage prepare error"));
+}
+
+TEST(LinglongBuilder, BuildRejectsLockedBuildWithoutLockFile)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "extension";
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+    builder.setBuildOptions({ .locked = true });
+
+    auto result = builder.build();
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("stage prepare error"));
+}
+
+TEST(LinglongBuilder, PushRejectsBuilderWithoutProject)
+{
+    TempDir workingDir;
+    linglong::builder::BuilderMock builder(workingDir.path());
+
+    auto result = builder.push("binary");
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("not under project"));
+}
+
+TEST(LinglongBuilder, PushRequiresRepoNameWhenRepoUrlIsGiven)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+
+    auto result = builder.push("binary", "https://example.com/repo");
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("--repo-name is required"));
+}
+
+TEST(LinglongBuilder, PushRejectsUnknownRepoName)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    linglong::builder::BuilderMock builder(std::move(project), workingDir.path());
+
+    auto result = builder.push("binary", "", "missing-repo");
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("is not found in repo config"));
+}
+
+TEST(LinglongBuilder, PushResolvesAliasAndPassesCanonicalRepoName)
+{
+    TempDir workingDir;
+    TempDir repoDir;
+    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    auto project = makeProjectForBuilderBehavior();
+    auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
+    ASSERT_TRUE(ociCLI);
+    linglong::runtime::ContainerBuilder containerBuilder(**ociCLI);
+    linglong::api::types::v1::BuilderConfig cfg{ .repo = "", .version = 1 };
+    linglong::builder::Builder builder(std::move(project),
+                                       workingDir.path(),
+                                       mockRepo,
+                                       containerBuilder,
+                                       cfg);
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).WillOnce(Invoke([&workingDir]() {
+        return makeLayerResult(workingDir.path());
+    }));
+    std::string receivedRepoName;
+    expectPushToUrl(mockRepo, "https://example.com/company", receivedRepoName);
+
+    auto result = builder.push("binary", "", "corp");
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("create task error"));
+    EXPECT_EQ(receivedRepoName, "company");
+}
+
+TEST(LinglongBuilder, PushResolvesUnaliasedRepoByName)
+{
+    TempDir workingDir;
+    TempDir repoDir;
+    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    auto project = makeProjectForBuilderBehavior();
+    auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
+    ASSERT_TRUE(ociCLI);
+    linglong::runtime::ContainerBuilder containerBuilder(**ociCLI);
+    linglong::api::types::v1::BuilderConfig cfg{ .repo = "", .version = 1 };
+    linglong::builder::Builder builder(std::move(project),
+                                       workingDir.path(),
+                                       mockRepo,
+                                       containerBuilder,
+                                       cfg);
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).WillOnce(Invoke([&workingDir]() {
+        return makeLayerResult(workingDir.path());
+    }));
+    std::string receivedRepoName;
+    expectPushToUrl(mockRepo, "https://example.com/stable", receivedRepoName);
+
+    auto result = builder.push("binary", "", "stable");
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("create task error"));
+    EXPECT_EQ(receivedRepoName, "stable");
+}
+
+TEST(LinglongBuilder, PushRejectsCanonicalNameWhenRepoHasAlias)
+{
+    TempDir workingDir;
+    TempDir repoDir;
+    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    auto project = makeProjectForBuilderBehavior();
+    auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
+    ASSERT_TRUE(ociCLI);
+    linglong::runtime::ContainerBuilder containerBuilder(**ociCLI);
+    linglong::api::types::v1::BuilderConfig cfg{ .repo = "", .version = 1 };
+    linglong::builder::Builder builder(std::move(project),
+                                       workingDir.path(),
+                                       mockRepo,
+                                       containerBuilder,
+                                       cfg);
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).Times(0);
+    EXPECT_CALL(mockRepo, createClientV2(_)).Times(0);
+
+    auto result = builder.push("binary", "", "company");
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("is not found in repo config"));
+}
+
+TEST(LinglongBuilder, PushWithExplicitRepoUrlSkipsConfigLookup)
+{
+    TempDir workingDir;
+    TempDir repoDir;
+    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    auto project = makeProjectForBuilderBehavior();
+    auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
+    ASSERT_TRUE(ociCLI);
+    linglong::runtime::ContainerBuilder containerBuilder(**ociCLI);
+    linglong::api::types::v1::BuilderConfig cfg{ .repo = "", .version = 1 };
+    linglong::builder::Builder builder(std::move(project),
+                                       workingDir.path(),
+                                       mockRepo,
+                                       containerBuilder,
+                                       cfg);
+
+    EXPECT_CALL(mockRepo, getLayerDir(_, "binary")).Times(2).WillRepeatedly(Invoke([&workingDir]() {
+        return makeLayerResult(workingDir.path());
+    }));
+
+    {
+        std::string receivedRepoName;
+        expectPushToUrl(mockRepo, "https://override.example.com/repo", receivedRepoName);
+
+        auto result = builder.push("binary", "https://override.example.com/repo", "corp");
+        ASSERT_FALSE(result);
+        EXPECT_THAT(result.error().message(), ::testing::HasSubstr("create task error"));
+        EXPECT_EQ(receivedRepoName, "corp");
+    }
+
+    {
+        std::string receivedRepoName;
+        expectPushToUrl(mockRepo, "https://override.example.com/repo", receivedRepoName);
+
+        auto result = builder.push("binary", "https://override.example.com/repo", "unconfigured");
+        ASSERT_FALSE(result);
+        EXPECT_THAT(result.error().message(), ::testing::HasSubstr("create task error"));
+        EXPECT_EQ(receivedRepoName, "unconfigured");
+    }
+}
+
+TEST(LinglongBuilder, ExtractLayerRejectsMissingFile)
+{
+    TempDir workingDir;
+    auto result = linglong::builder::Builder::extractLayer(
+      QString::fromStdString((workingDir.path() / "missing.layer").string()),
+      QString::fromStdString((workingDir.path() / "out").string()));
+    EXPECT_FALSE(result);
+}
+
+TEST(LinglongBuilder, ImportLayerRejectsMissingPath)
+{
+    TempDir workingDir;
+    auto repoRoot = workingDir.path() / "repo";
+    ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
+    auto created = linglong::repo::OSTreeRepo::create(
+      repoRoot,
+      linglong::api::types::v1::RepoConfigV2{
+        .defaultRepo = "stable",
+        .repos = { linglong::api::types::v1::Repo{ .name = "stable",
+                                                   .url = "file:///nonexistent" } },
+        .version = 2,
+      });
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto repo = std::move(*created);
+
+    auto result =
+      linglong::builder::Builder::importLayer(*repo, workingDir.path() / "does-not-exist");
+    EXPECT_FALSE(result);
+}
+
+TEST(LinglongBuilder, ImportLayerRejectsDirectoryWithoutInfo)
+{
+    TempDir workingDir;
+    auto repoRoot = workingDir.path() / "repo";
+    ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
+    auto created = linglong::repo::OSTreeRepo::create(
+      repoRoot,
+      linglong::api::types::v1::RepoConfigV2{
+        .defaultRepo = "stable",
+        .repos = { linglong::api::types::v1::Repo{ .name = "stable",
+                                                   .url = "file:///nonexistent" } },
+        .version = 2,
+      });
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto repo = std::move(*created);
+
+    auto layerDir = workingDir.path() / "layer-no-info";
+    ASSERT_TRUE(std::filesystem::create_directories(layerDir / "files"));
+    std::ofstream(layerDir / "files" / "payload") << "content";
+
+    auto result = linglong::builder::Builder::importLayer(*repo, layerDir);
+    EXPECT_FALSE(result);
+}
+
+TEST(LinglongBuilder, ImportLayerImportsValidDirectory)
+{
+    TempDir workingDir;
+    auto repoRoot = workingDir.path() / "repo";
+    ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
+    auto created = linglong::repo::OSTreeRepo::create(
+      repoRoot,
+      linglong::api::types::v1::RepoConfigV2{
+        .defaultRepo = "stable",
+        .repos = { linglong::api::types::v1::Repo{ .name = "stable",
+                                                   .url = "file:///nonexistent" } },
+        .version = 2,
+      });
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto repo = std::move(*created);
+
+    auto layerDir = workingDir.path() / "layer";
+    ASSERT_TRUE(std::filesystem::create_directories(layerDir / "files"));
+    std::ofstream(layerDir / "files" / "payload") << "content";
+
+    linglong::api::types::v1::PackageInfoV2 info{
+        .arch = std::vector<std::string>{ "x86_64" },
+        .channel = "main",
+        .id = "org.example.imported",
+        .kind = "app",
+        .packageInfoV2Module = "binary",
+        .version = "1.0.0",
+    };
+    std::ofstream(layerDir / "info.json") << nlohmann::json(info).dump();
+
+    auto result = linglong::builder::Builder::importLayer(*repo, layerDir);
+    ASSERT_TRUE(result) << result.error().message();
+
+    auto ref = linglong::package::Reference::parse("main:org.example.imported/1.0.0/x86_64");
+    ASSERT_TRUE(ref.has_value());
+    auto resolved = repo->getLayerDir(*ref, "binary");
+    ASSERT_TRUE(resolved.has_value()) << resolved.error().message();
+}
+
+TEST(LinglongBuilder, ProcessProjectLockGenerateAndUpdateFetchGitSourceAndRecordLocalBase)
+{
+    TempDir workingDir;
+    const auto repoRoot = workingDir.path() / "repo";
+    ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
+    auto created = linglong::repo::OSTreeRepo::create(repoRoot,
+                                                      linglong::api::types::v1::RepoConfigV2{
+                                                        .defaultRepo = "stable",
+                                                        .repos = { linglong::api::types::v1::Repo{
+                                                          .name = "stable",
+                                                          .url = "file:///nonexistent",
+                                                        } },
+                                                        .version = 2,
+                                                      });
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto repo = std::move(*created);
+
+    const auto baseDir = workingDir.path() / "base-layer";
+    ASSERT_TRUE(std::filesystem::create_directories(baseDir / "files"));
+    std::ofstream(baseDir / "files" / "libbase.so") << "base payload";
+    linglong::api::types::v1::PackageInfoV2 baseInfo{
+        .arch = std::vector<std::string>{ "x86_64" },
+        .channel = "main",
+        .id = "org.example.base",
+        .kind = "runtime",
+        .packageInfoV2Module = "binary",
+        .version = "1.0.0",
+    };
+    std::ofstream(baseDir / "info.json") << nlohmann::json(baseInfo).dump();
+    auto imported = linglong::builder::Builder::importLayer(*repo, baseDir);
+    ASSERT_TRUE(imported) << imported.error().message();
+
+    const auto sourceDir = workingDir.path() / "source";
+    ASSERT_TRUE(std::filesystem::create_directories(sourceDir));
+    std::ofstream(sourceDir / "hello.txt") << "hello from git";
+    linglong::utils::Cmd git("git");
+    if (!git.exists()) {
+        GTEST_SKIP() << "git is not available";
+    }
+    ASSERT_TRUE(git.exec({ "-C", sourceDir.string(), "init", "-q" })) << "git init failed";
+    ASSERT_TRUE(git.exec({ "-C",
+                           sourceDir.string(),
+                           "-c",
+                           "user.name=linglong-test",
+                           "-c",
+                           "user.email=linglong-test@example.com",
+                           "add",
+                           "." }));
+    ASSERT_TRUE(git.exec({ "-C",
+                           sourceDir.string(),
+                           "-c",
+                           "user.name=linglong-test",
+                           "-c",
+                           "user.email=linglong-test@example.com",
+                           "commit",
+                           "-qm",
+                           "initial" }));
+    auto commit = git.exec({ "-C", sourceDir.string(), "rev-parse", "HEAD" });
+    ASSERT_TRUE(commit) << commit.error().message();
+    auto commitId = *commit;
+    while (!commitId.empty() && (commitId.back() == '\n' || commitId.back() == '\r')) {
+        commitId.pop_back();
+    }
+    ASSERT_FALSE(commitId.empty());
+
+    linglong::api::types::v1::BuilderProject project;
+    project.build = "true";
+    project.command = std::vector<std::string>{ "/bin/true" };
+    project.version = "1";
+    project.package.id = "org.example.lock";
+    project.package.name = "Lock";
+    project.package.version = "1.0.0";
+    project.package.kind = "app";
+    project.package.description = "lock generation";
+    project.base = "main:org.example.base/1.0.0/x86_64";
+    project.sources = std::vector<linglong::api::types::v1::BuilderProjectSource>{
+        linglong::api::types::v1::BuilderProjectSource{
+          .commit = commitId,
+          .kind = "git",
+          .name = "source",
+          .url = sourceDir.string(),
+        },
+    };
+
+    auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
+    ASSERT_TRUE(ociCLI);
+    linglong::runtime::ContainerBuilder containerBuilder(**ociCLI);
+    linglong::api::types::v1::BuilderConfig cfg{ .repo = "", .version = 1 };
+    linglong::builder::Builder builder(std::move(project),
+                                       workingDir.path(),
+                                       *repo,
+                                       containerBuilder,
+                                       cfg);
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+    builder.setBuildOptions(linglong::builder::BuilderBuildOptions{ .skipPullDepend = true });
+
+    auto generated = builder.processProjectLock(linglong::builder::ProjectLockMode::Generate);
+    ASSERT_TRUE(generated) << generated.error().message();
+
+    const auto lockPath = workingDir.path() / "linglong.lock";
+    ASSERT_TRUE(std::filesystem::exists(lockPath));
+    std::ifstream lockInput(lockPath);
+    const std::string lockContent{ std::istreambuf_iterator<char>(lockInput),
+                                   std::istreambuf_iterator<char>() };
+    EXPECT_NE(lockContent.find("org.example.base"), std::string::npos);
+    EXPECT_NE(lockContent.find(commitId), std::string::npos);
+
+    auto updated = builder.processProjectLock(linglong::builder::ProjectLockMode::Update);
+    EXPECT_TRUE(updated) << updated.error().message();
+}
+
+namespace linglong::test {
+
+int runBuilderHelper(const std::vector<std::string> &arguments)
+{
+    using namespace linglong::builder;
+    utils::EnvironmentVariableGuard backtrace("LINYAPS_BACKTRACE", "1");
+    const auto expectConflict = [](const auto &result) {
+        if (result) {
+            std::cerr << "operation succeeded while the project was locked\n";
+            return false;
+        }
+        const auto message = result.error().message();
+        if (message.find("already in use") == std::string::npos) {
+            std::cerr << message << '\n';
+            return false;
+        }
+        return true;
+    };
+
+    if ((arguments.size() == 2 || arguments.size() == 3) && arguments[0] == "check-conflict") {
+        if (!expectConflict(BuilderDirectoryLayout(arguments[1]).lockProject())) {
+            return 1;
+        }
+        if (arguments.size() == 3) {
+            auto independent = BuilderDirectoryLayout(arguments[2]).lockProject();
+            if (!independent) {
+                std::cerr << independent.error().message() << '\n';
+                return 1;
+            }
+            return independent->isLocked() ? 0 : 1;
+        }
+        return 0;
+    }
+
+    if (arguments.size() == 2 && arguments[0] == "lock-and-exit") {
+        auto lock = BuilderDirectoryLayout(arguments[1]).lockProject();
+        if (!lock || !lock->isLocked()) {
+            std::cerr << "failed to acquire project lock\n";
+            return 1;
+        }
+        // Verify kernel cleanup without running any destructors.
+        ::_exit(0);
+    }
+
+    if (arguments.size() == 3 && arguments[0] == "yaml-conflict") {
+        BuilderMock builder(arguments[1]);
+        builder.projectYamlFile = (std::filesystem::path(arguments[2]) / "linglong.yaml").string();
+        if (!expectConflict(builder.cleanBuildArtifacts())) {
+            return 1;
+        }
+
+        // The failed Builder is still alive; it must not retain the first lock.
+        auto released = BuilderDirectoryLayout(arguments[1]).lockProject();
+        if (!released) {
+            std::cerr << released.error().message() << '\n';
+            return 1;
+        }
+        return released->isLocked() ? 0 : 1;
+    }
+
+    if (arguments.size() == 4 && arguments[0] == "operation-conflict") {
+        BuilderMock builder(api::types::v1::BuilderProject{}, arguments[1]);
+        builder.projectYamlFile = arguments[2];
+        utils::error::Result<void> result;
+        const auto &operation = arguments[3];
+        if (operation == "build") {
+            result = builder.build();
+        } else if (operation == "clean") {
+            result = builder.cleanBuildArtifacts();
+        } else if (operation == "run") {
+            result = builder.run({}, {});
+        } else if (operation == "export-uab") {
+            result = builder.exportUAB({});
+        } else if (operation == "export-layer") {
+            result = builder.exportLayer({});
+        } else if (operation == "push") {
+            result = builder.push("binary");
+        } else if (operation == "generate-lock") {
+            result = builder.processProjectLock(ProjectLockMode::Generate);
+        } else if (operation == "update-lock") {
+            result = builder.processProjectLock(ProjectLockMode::Update);
+        } else {
+            std::cerr << "invalid builder operation\n";
+            return 2;
+        }
+        return expectConflict(result) ? 0 : 1;
+    }
+
+    std::cerr << "invalid builder helper arguments\n";
+    return 2;
+}
+
+} // namespace linglong::test
+
+namespace {
+
+class HelperPathBuilder : public linglong::builder::BuilderMock
+{
+public:
+    using BuilderMock::BuilderMock;
+
+    void setHelperPath(std::filesystem::path path) { helperPath = std::move(path); }
+
+    std::filesystem::path builderHelperPath() const override { return helperPath; }
+
+private:
+    std::filesystem::path helperPath;
+};
+
+} // namespace
+
+TEST(LinglongBuilder, DefaultBuilderHelperPathMatchesConfiguredHelper)
+{
+    TempDir workingDir;
+    linglong::builder::BuilderMock builder(workingDir.path());
+
+    EXPECT_EQ(builder.builderHelperPath(), std::filesystem::path{ LINGLONG_BUILDER_HELPER });
+}
+
+TEST(LinglongBuilder, PrepareReportsMissingOverriddenBuilderHelper)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "runtime";
+    HelperPathBuilder builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+    builder.setHelperPath(workingDir.path() / "missing-helper");
+
+    auto result = builder.buildStagePrepare();
+
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("builder helper doesn't exists"));
+}
+
+TEST(LinglongBuilder, PrepareUsesOverriddenBuilderHelperPath)
+{
+    TempDir workingDir;
+    const auto helper = workingDir.path() / "helper";
+    std::filesystem::create_directories(helper);
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "runtime";
+    HelperPathBuilder builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+    builder.setHelperPath(helper);
+
+    auto result = builder.buildStagePrepare();
+
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_TRUE(std::filesystem::exists(workingDir.path() / "linglong"));
+}
+
+TEST(LinglongBuilder, EntryScriptUsesOverriddenHelperPath)
+{
+    TempDir workingDir;
+    const auto helper = workingDir.path() / "helper";
+    std::filesystem::create_directories(helper);
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "runtime";
+    HelperPathBuilder builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+    builder.setHelperPath(helper);
+    ASSERT_TRUE(builder.buildStagePrepare()) << "failed to prepare builder state";
+
+    auto result = builder.generateEntryScript();
+
+    ASSERT_TRUE(result) << result.error().message();
+    const auto script = readTextFile(workingDir.path() / "linglong" / "entry.sh");
+    const auto expected = std::string{ "#!/bin/bash\n"
+                                       "set -e\n"
+                                       "\n"
+                                       "# This file is generated by `build` in linglong.yaml\n"
+                                       "# DO NOT EDIT IT\n"
+                                       "\n"
+                                       "# enable strip symbols\n"
+                                       "export CFLAGS=\"-g $CFLAGS\"\n"
+                                       "export CXXFLAGS=\"-g $CXXFLAGS\"\n"
+                                       "make demo\n"
+                                       "# POST BUILD PROCESS\n" }
+      + (helper / "symbols-strip.sh").string() + "\n" + (helper / "compile-schemas.sh").string()
+      + "\n";
+    EXPECT_EQ(script, expected);
+}
+
+TEST(LinglongBuilder, EntryScriptSkipsStripScriptWhenRequested)
+{
+    TempDir workingDir;
+    const auto helper = workingDir.path() / "helper";
+    std::filesystem::create_directories(helper);
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "runtime";
+    HelperPathBuilder builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+    builder.setHelperPath(helper);
+    builder.setBuildOptions({ .skipStripSymbols = true });
+    ASSERT_TRUE(builder.buildStagePrepare()) << "failed to prepare builder state";
+
+    auto result = builder.generateEntryScript();
+
+    ASSERT_TRUE(result) << result.error().message();
+    const auto script = readTextFile(workingDir.path() / "linglong" / "entry.sh");
+    EXPECT_THAT(script, ::testing::Not(::testing::HasSubstr("symbols-strip.sh")));
+    EXPECT_THAT(script, ::testing::HasSubstr((helper / "compile-schemas.sh").string()));
+}
+
+TEST(LinglongBuilder, BuildDependsScriptContainsAptPackages)
+{
+    TempDir workingDir;
+    const auto helper = workingDir.path() / "helper";
+    std::filesystem::create_directories(helper);
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "runtime";
+    project.buildext = linglong::api::types::v1::BuilderProjectBuildEXT{
+        .apt =
+          linglong::api::types::v1::Apt{
+            .buildDepends = std::vector<std::string>{ "cmake", "ninja-build" },
+          },
+    };
+    HelperPathBuilder builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+    builder.setHelperPath(helper);
+    ASSERT_TRUE(builder.buildStagePrepare()) << "failed to prepare builder state";
+
+    auto result = builder.generateBuildDependsScript();
+
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_TRUE(*result);
+    const auto script = readTextFile(workingDir.path() / "linglong" / "buildext.sh");
+    EXPECT_THAT(script,
+                ::testing::HasSubstr("apt -y install --no-install-recommends cmake ninja-build"));
+}
+
+TEST(LinglongBuilder, DependsScriptContainsAptPackages)
+{
+    TempDir workingDir;
+    const auto helper = workingDir.path() / "helper";
+    std::filesystem::create_directories(helper);
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "runtime";
+    project.buildext = linglong::api::types::v1::BuilderProjectBuildEXT{
+        .apt =
+          linglong::api::types::v1::Apt{
+            .depends = std::vector<std::string>{ "libfoo", "libbar" },
+          },
+    };
+    HelperPathBuilder builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+    builder.setHelperPath(helper);
+    ASSERT_TRUE(builder.buildStagePrepare()) << "failed to prepare builder state";
+
+    auto result = builder.generateDependsScript();
+
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_TRUE(*result);
+    const auto script = readTextFile(workingDir.path() / "linglong" / "buildext.sh");
+    EXPECT_THAT(script,
+                ::testing::HasSubstr("apt -o APT::Sandbox::User=root -y install "
+                                     "--no-install-recommends libfoo libbar"));
+}
+
+TEST(LinglongBuilder, DependsScriptsReturnFalseWithoutBuildExtension)
+{
+    TempDir workingDir;
+    const auto helper = workingDir.path() / "helper";
+    std::filesystem::create_directories(helper);
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "runtime";
+    HelperPathBuilder builder(std::move(project), workingDir.path());
+    builder.projectYamlFile = (workingDir.path() / "linglong.yaml").string();
+    builder.setHelperPath(helper);
+    ASSERT_TRUE(builder.buildStagePrepare()) << "failed to prepare builder state";
+
+    auto buildDepends = builder.generateBuildDependsScript();
+    auto depends = builder.generateDependsScript();
+
+    ASSERT_TRUE(buildDepends) << buildDepends.error().message();
+    ASSERT_TRUE(depends) << depends.error().message();
+    EXPECT_FALSE(*buildDepends);
+    EXPECT_FALSE(*depends);
+}
+
+namespace {
+
+class MissingHelperBuilderMock : public linglong::builder::BuilderMock
+{
+public:
+    using BuilderMock::BuilderMock;
+
+protected:
+    std::filesystem::path builderHelperPath() const override
+    {
+        return "/nonexistent/linglong/builder/helper";
+    }
+};
+
+} // namespace
+
+TEST(LinglongBuilder, BuildReportsMissingBuilderHelperForRuntimeProject)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "runtime";
+    MissingHelperBuilderMock builder(std::move(project), workingDir.path());
+
+    auto result = builder.build();
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("stage prepare error"));
+}
+
+TEST(LinglongBuilder, BuildReportsMissingBuilderHelperForExtensionProject)
+{
+    TempDir workingDir;
+    auto project = makeProjectForBuilderBehavior();
+    project.package.kind = "extension";
+    MissingHelperBuilderMock builder(std::move(project), workingDir.path());
+
+    auto result = builder.build();
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("stage prepare error"));
 }

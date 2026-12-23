@@ -1,3 +1,6 @@
+---
+description: "ll-builder-push - Push Linyaps applications to remote repository"
+---
 % ll-builder-push 1
 
 ## NAME

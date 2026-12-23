@@ -6,6 +6,8 @@
 
 #include "linglong/utils/error/error.h"
 
+#include <cstdint>
+
 namespace linglong::generator {
 class ContainerCfgBuilder;
 }

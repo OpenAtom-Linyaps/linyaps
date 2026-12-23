@@ -1,3 +1,6 @@
+---
+description: "玲珑应用打包规范：应用命名、依赖、构建与安装等强制性条款（使用 RFC 2119 用语）"
+---
 # 玲珑应用应用程序打包规范
 
 本文中的关键词**必须**、**禁止**、**必要的**、**应当**、**不应**、**推荐的**、**允许**以及**可选的**[^rfc2119-keywords]的解释见于[RFC 2119][rfc-2119]中的描述。
@@ -544,7 +547,7 @@ sources:
     url: # app source url
     commit: # commit hash
   # 以下注释由插件生成并使用，从仓库中检索 libical-dev 分析其依赖，自动生成sources到注释的下面
-  # linglong:gen_deb_source sources amd64 https://ci.deepin.com/repo/deepin/deepin-community/backup/rc2 beige main
+  # linglong:gen_deb_source sources amd64 https://community-packages.deepin.com/deepin/beige/ beige main
   # linglong:gen_deb_source install libical-dev
 ```
 

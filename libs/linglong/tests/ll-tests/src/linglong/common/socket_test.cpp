@@ -4,9 +4,16 @@
 
 #include <gtest/gtest.h>
 
+#include "common/tempdir.h"
 #include "linglong/common/socket.h"
 
+#include <algorithm>
+#include <filesystem>
+#include <string>
+
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 class SocketFdTest : public ::testing::Test
 {
@@ -192,4 +199,149 @@ TEST_F(SocketFdTest, LargePayloadHandling)
     }
 
     waitpid(child, nullptr, 0);
+}
+
+TEST(SocketCreateTest, RejectsEmptyPath)
+{
+    auto res = createUnixSocket("");
+
+    EXPECT_FALSE(res.has_value());
+    EXPECT_EQ(res.error(), "Path cannot be empty");
+}
+
+TEST(SocketCreateTest, RejectsTooLongFilesystemPath)
+{
+    const std::string path(200, 'a');
+
+    auto res = createUnixSocket(path);
+
+    EXPECT_FALSE(res.has_value());
+    EXPECT_EQ(res.error(), "Path too long");
+}
+
+TEST(SocketCreateTest, RejectsTooLongAbstractPath)
+{
+    std::string path(200, 'a');
+    path.front() = '@';
+
+    auto res = createUnixSocket(path);
+
+    EXPECT_FALSE(res.has_value());
+    EXPECT_EQ(res.error(), "Path too long");
+}
+
+TEST(SocketCreateTest, CreatesFilesystemSocket)
+{
+    TempDir dir;
+    const auto path = dir.path() / "ll-socket";
+
+    auto res = createUnixSocket(path.string());
+
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_GE(*res, 0);
+    EXPECT_TRUE(std::filesystem::is_socket(path));
+    close(*res);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(SocketCreateTest, CreatesStreamSocket)
+{
+    TempDir dir;
+    const auto path = dir.path() / "ll-stream-socket";
+
+    auto res = createUnixSocket(path.string(), SOCK_STREAM);
+
+    ASSERT_TRUE(res.has_value()) << res.error();
+    int listenFd = *res;
+
+    int type{ 0 };
+    socklen_t typeLen = sizeof(type);
+    ASSERT_EQ(getsockopt(listenFd, SOL_SOCKET, SO_TYPE, &type, &typeLen), 0);
+    EXPECT_EQ(type, SOCK_STREAM);
+
+    int clientFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_GE(clientFd, 0);
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const auto pathString = path.string();
+    ASSERT_LT(pathString.size(), sizeof(addr.sun_path));
+    std::copy(pathString.cbegin(), pathString.cend(), addr.sun_path);
+    ASSERT_EQ(connect(clientFd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)), 0);
+
+    close(clientFd);
+    close(listenFd);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(SocketCreateTest, ReturnsErrorWhenExistingPathCannotBeRemoved)
+{
+    TempDir dir;
+    const auto path = dir.path() / "ll-nonempty-dir";
+    std::filesystem::create_directories(path / "child");
+
+    auto res = createUnixSocket(path.string());
+
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("Failed to remove existing socket"), std::string::npos);
+
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+}
+
+TEST(SocketCreateTest, AcceptsMaximumFilesystemPathLength)
+{
+    TempDir dir;
+    const auto base = dir.path().string() + "/";
+    struct sockaddr_un addr{};
+    constexpr auto capacity = sizeof(addr.sun_path);
+    ASSERT_LT(base.size(), capacity - 1);
+    const auto path = std::filesystem::path(base + std::string(capacity - 1 - base.size(), 'a'));
+    ASSERT_EQ(path.string().size(), capacity - 1);
+
+    auto res = createUnixSocket(path.string());
+
+    ASSERT_TRUE(res.has_value()) << res.error();
+    close(*res);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(SocketCreateTest, RejectsOverlongFilesystemPath)
+{
+    TempDir dir;
+    const auto base = dir.path().string() + "/";
+    struct sockaddr_un addr{};
+    constexpr auto capacity = sizeof(addr.sun_path);
+    ASSERT_LT(base.size(), capacity);
+    const auto path = std::filesystem::path(base + std::string(capacity - base.size(), 'a'));
+    ASSERT_EQ(path.string().size(), capacity);
+
+    auto res = createUnixSocket(path.string());
+
+    EXPECT_FALSE(res.has_value());
+    EXPECT_EQ(res.error(), "Path too long");
+}
+
+TEST(SocketCreateTest, SupportsAbstractNamespace)
+{
+    const std::string path = "@ll-test-abstract-" + std::to_string(::getpid());
+
+    auto res = createUnixSocket(path);
+
+    ASSERT_TRUE(res.has_value()) << res.error();
+    EXPECT_GE(*res, 0);
+    close(*res);
+}
+
+TEST(SocketCreateTest, ReportsBindFailureForMissingParentDirectory)
+{
+    TempDir dir;
+    const auto path = dir.path() / "missing-parent" / "ll-socket";
+
+    auto res = createUnixSocket(path.string());
+
+    EXPECT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("Bind failed"), std::string::npos);
 }

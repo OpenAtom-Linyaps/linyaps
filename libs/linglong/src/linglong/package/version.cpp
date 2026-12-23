@@ -16,12 +16,6 @@
 
 #include <variant>
 
-#if QT_VERSION < QT_VERSION_CHECK(5, 14, 0)
-namespace Qt {
-static auto SkipEmptyParts = QString::SkipEmptyParts;
-} // namespace Qt
-#endif
-
 namespace linglong::package {
 
 utils::error::Result<Version> Version::parse(const std::string &raw,
@@ -179,6 +173,19 @@ std::string Version::toString() const noexcept
     }
 
     return "unknown version type";
+}
+
+bool versionLess(const std::string &lhs, const std::string &rhs) noexcept
+{
+    auto lhsVersion = Version::parse(lhs);
+    auto rhsVersion = Version::parse(rhs);
+    if (lhsVersion && rhsVersion) {
+        if (*lhsVersion != *rhsVersion) {
+            return *lhsVersion < *rhsVersion;
+        }
+    }
+
+    return lhs < rhs;
 }
 
 } // namespace linglong::package

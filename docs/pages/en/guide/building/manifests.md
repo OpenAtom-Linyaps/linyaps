@@ -1,3 +1,6 @@
+---
+description: "linglong.yaml is the project description file that records everything needed for a build"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 
@@ -254,7 +257,7 @@ modules:
 | Name    | Description                                                                                                        | Required                      |
 | ------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
 | modules | List of rules defining application module splitting.                                                               | No                            |
-| name    | Name of the module. Each module needs a unique name.                                                               | Yes (within each module item) |
+| name    | Name of the module. Each module needs a unique name. Allowed characters are letters, digits, underscores, and hyphens; the name must not be empty. | Yes (within each module item) |
 | files   | A list of strings, listing files or directories belonging to this module. Paths are relative to `${PREFIX}` paths. | Yes (within each module item) |
 
 **Note:** All files installed to `${PREFIX}` will be assigned to a module. When `modules` are not defined, the build system will automatically generate default `binary` and `develop` modules.
@@ -352,7 +355,7 @@ This project is used to build the root filesystem used by Linyaps. beige refers 
 ### Build Runtime
 
 ```yaml
-git clone git@github.com:linglongdev/org.deepin.Runtime.git -b v23
+git clone git@github.com:linglongdev/org.deepin.Runtime.git -b deprecated/v23
 cd org.deepin.Runtime
 ./depend-deb-list.sh | ./tools/download_deb_depend.bash
 ll-builder build --skip-fetch-source

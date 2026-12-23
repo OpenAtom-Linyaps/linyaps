@@ -21,10 +21,16 @@ pfl_add_library(
   src/linglong/api/types/v1/BuilderProjectModules.hpp
   src/linglong/api/types/v1/BuilderProjectPackage.hpp
   src/linglong/api/types/v1/BuilderProjectSource.hpp
+  src/linglong/api/types/v1/BuilderProjectLock.hpp
+  src/linglong/api/types/v1/BuilderProjectLockDependency.hpp
+  src/linglong/api/types/v1/BuilderSourceLockEntry.hpp
+  src/linglong/api/types/v1/BuilderSourceLockResolved.hpp
+  src/linglong/api/types/v1/CdiDeviceRequest.hpp
   src/linglong/api/types/v1/CliContainer.hpp
   src/linglong/api/types/v1/CommonOptions.hpp
   src/linglong/api/types/v1/CommonResult.hpp
   src/linglong/api/types/v1/ContainerProcessStateInfo.hpp
+  src/linglong/api/types/v1/Device.hpp
   src/linglong/api/types/v1/DialogHandShakePayload.hpp
   src/linglong/api/types/v1/DialogMessage.hpp
   src/linglong/api/types/v1/Generators.hpp
@@ -65,3 +71,7 @@ pfl_add_library(
   LINK_LIBRARIES
   PUBLIC
   nlohmann_json::nlohmann_json)
+
+# Keep the generated C client separate from linglong::api to avoid exposing curl
+# and its global include namespace to all API type consumers.
+add_subdirectory(http)

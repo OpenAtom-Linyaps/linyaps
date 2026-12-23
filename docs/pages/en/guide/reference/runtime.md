@@ -1,3 +1,6 @@
+---
+description: "How base and runtime layer on top of each other in the Linglong packaging model"
+---
 # Introduction to Base and Runtime
 
 In the Linyaps packaging system, a Base provides the fundamental runtime environment and a Runtime provides application-framework support. They form a layered dependency relationship. Choose them correctly to preserve cross-distribution compatibility:

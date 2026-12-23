@@ -4,15 +4,16 @@
 
 Before building Linglong, ensure the following dependencies are installed:
 
-- cmake
+- cmake (>= 3.25.0)
 - debhelper-compat (= 12)
 - intltool
 - libcap-dev
-- libcli11-dev (>= 2.4.1) | hello
+- libcli11-dev (>= 2.4.1)
 - libcurl4-openssl-dev
 - libdeflate-dev
 - libelf-dev
-- libexpected-dev (>= 1.0.0~dfsg-2~bpo10+1) | hello
+- libexpected-dev (>= 1.0.0~dfsg-2~bpo10+1)
+- libfmt-dev (>= 5.2.1; optional, bundled fmt is used when unavailable)
 - libfuse3-dev
 - libglib2.0-dev
 - libgmock-dev
@@ -23,7 +24,7 @@ Before building Linglong, ensure the following dependencies are installed:
 - libpcre2-dev
 - libselinux1-dev
 - libssl-dev
-- libsystemd-dev
+- libsystemd-dev (required unless `ENABLE_SYSTEMD=OFF`)
 - libyaml-cpp-dev (>= 0.6.2)
 - libzstd-dev
 - nlohmann-json3-dev (>= 3.5.0)
@@ -37,6 +38,8 @@ Before building Linglong, ensure the following dependencies are installed:
 For running the unit tests (`ll-tests`) you also need:
 
 - `erofs-utils` (provides `mkfs.erofs`, used by the `LayerPackagerTest` and `UabFileTest` suite setup)
+
+`libgtest-dev` and `libgmock-dev` are only required when `ENABLE_TESTING=ON`, which is the default. To enable Wayland security-context support, also install `libwayland-dev` and `wayland-protocols` and configure with `LINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT=ON`.
 
 Linglong uses [cmake presets]. To build and install:
 
@@ -65,15 +68,31 @@ ctest --preset debug
 
 [cmake presets]: https://cmake.org/cmake/help/latest/manual/cmake-presets.7.html
 
+`ENABLE_SYSTEMD` defaults to `ON` and requires libsystemd development files; configuration fails if they are unavailable. To build without libsystemd integration:
+
+```bash
+cmake --preset debug -DENABLE_SYSTEMD=OFF
+```
+
+Setting `ENABLE_SYSTEMD=OFF` skips libsystemd detection and linking. The generated
+`HAVE_SYSTEMD` macro controls libsystemd integration in the code. In this mode,
+journal log requests use stderr, including in non-TTY environments and when
+`LINYAPS_LOG_BACKEND=journal` is set.
+
 ## Packaging
 
 Linglong uses [CPM.cmake] to download missing dependencies locally.
 
-To disable this feature:
+To build strictly against locally installed dependencies, configure with the
+`ENABLE_CPM` option disabled so CPM.cmake does not fetch packages:
 
 ```bash
-export CPM_USE_LOCAL_PACKAGES=1
+cmake --preset release -DENABLE_CPM=OFF
 ```
+
+Setting `CPM_USE_LOCAL_PACKAGES=1` only makes CPM.cmake prefer locally
+installed packages; it does not disable downloads when a dependency is
+missing locally.
 
 See [CPM.cmake] README for more information.
 
@@ -81,9 +100,9 @@ See [CPM.cmake] README for more information.
 
 ## Code Style & Pre-commit
 
-Linglong uses [clang-format] for C/C++ code style; the rules live in
-[`.clang-format`](.clang-format). Before committing C/C++ changes, run clang-format
-on the files you touched:
+Linglong uses [clang-format] for C/C++ code style, with the rules defined in
+the repository-level clang-format configuration file. Before committing C/C++
+changes, run clang-format on the files you touched:
 
 ```bash
 clang-format -i --sort-includes --style=file path/to/file.cpp
@@ -197,8 +216,10 @@ make linyaps_zh_CN.po  # Update specific language
 
 ```bash
 git add po/linyaps.pot po/en_US.po
-git push $(REMOTE) $(BRANCH)
+git push origin your-branch
 ```
+
+Replace `your-branch` with the branch you are working on.
 
 2. Upload translation files to Transifex:
 

@@ -38,16 +38,14 @@ jobs:
       - name: Update apt metadata
         run: sudo apt-get update
       - name: Install dependencies
-        uses: awalsh128/cache-apt-pkgs-action@v1
-        with:
-          packages: >-
-            cmake ninja-build debhelper-compat erofs-utils erofsfuse intltool libcap-dev
-            libcli11-dev libcurl4-openssl-dev libdeflate-dev libelf-dev libexpected-dev
-            libfuse3-dev libglib2.0-dev libgmock-dev libgtest-dev liblz4-dev liblzma-dev
-            libostree-dev libpcre2-dev libselinux1-dev libssl-dev libsystemd-dev libyaml-cpp-dev
-            libzstd-dev nlohmann-json3-dev pkg-config zlib1g-dev libwayland-dev wayland-protocols libgl1-mesa-dev
+        run: |
+          sudo apt-get install -y \
+            cmake ninja-build debhelper-compat erofs-utils intltool libcap-dev \
+            libcli11-dev libcurl4-openssl-dev libdeflate-dev libelf-dev libexpected-dev \
+            libfuse3-dev libglib2.0-dev libgmock-dev libgtest-dev liblz4-dev liblzma-dev \
+            libostree-dev libpcre2-dev libselinux1-dev libssl-dev libsystemd-dev libyaml-cpp-dev \
+            libzstd-dev nlohmann-json3-dev pkg-config zlib1g-dev libwayland-dev wayland-protocols libgl1-mesa-dev \
             qt6-base-dev qt6-base-private-dev
-          version: 1.0
       - name: Configure CMake
         run: |
           cmake -B build -GNinja -DCMAKE_BUILD_TYPE=Release -DCPM_LOCAL_PACKAGES_ONLY=ON -DLINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT=ON
@@ -67,16 +65,14 @@ jobs:
       - name: Update apt metadata
         run: sudo apt-get update
       - name: Install dependencies
-        uses: awalsh128/cache-apt-pkgs-action@v1
-        with:
-          packages: >-
-            cmake ninja-build debhelper-compat erofs-utils erofsfuse intltool libcap-dev
-            libcli11-dev libcurl4-openssl-dev libdeflate-dev libelf-dev libexpected-dev
-            libfuse3-dev libglib2.0-dev libgmock-dev libgtest-dev liblz4-dev liblzma-dev
-            libostree-dev libpcre2-dev libselinux1-dev libssl-dev libsystemd-dev libyaml-cpp-dev
-            libzstd-dev nlohmann-json3-dev pkg-config zlib1g-dev libwayland-dev wayland-protocols libgl1-mesa-dev
+        run: |
+          sudo apt-get install -y \
+            cmake ninja-build debhelper-compat erofs-utils intltool libcap-dev \
+            libcli11-dev libcurl4-openssl-dev libdeflate-dev libelf-dev libexpected-dev \
+            libfuse3-dev libglib2.0-dev libgmock-dev libgtest-dev liblz4-dev liblzma-dev \
+            libostree-dev libpcre2-dev libselinux1-dev libssl-dev libsystemd-dev libyaml-cpp-dev \
+            libzstd-dev nlohmann-json3-dev pkg-config zlib1g-dev libwayland-dev wayland-protocols libgl1-mesa-dev \
             qt6-base-dev qt6-base-private-dev
-          version: 1.0
       - name: Configure CMake
         run: |
           cmake -B build -GNinja -DCMAKE_BUILD_TYPE=Release -DCPM_LOCAL_PACKAGES_ONLY=ON -DLINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT=ON
@@ -96,16 +92,14 @@ jobs:
       - name: Update apt metadata
         run: sudo apt-get update
       - name: Install dependencies
-        uses: awalsh128/cache-apt-pkgs-action@v1
-        with:
-          packages: >-
-            cmake ninja-build debhelper-compat erofs-utils erofsfuse intltool libcap-dev
-            libcli11-dev libcurl4-openssl-dev libdeflate-dev libelf-dev libexpected-dev
-            libfuse3-dev libglib2.0-dev libgmock-dev libgtest-dev liblz4-dev liblzma-dev
-            libostree-dev libpcre2-dev libselinux1-dev libssl-dev libsystemd-dev libyaml-cpp-dev
-            libzstd-dev nlohmann-json3-dev pkg-config zlib1g-dev libgl1-mesa-dev
+        run: |
+          sudo apt-get install -y \
+            cmake ninja-build debhelper-compat erofs-utils intltool libcap-dev \
+            libcli11-dev libcurl4-openssl-dev libdeflate-dev libelf-dev libexpected-dev \
+            libfuse3-dev libglib2.0-dev libgmock-dev libgtest-dev liblz4-dev liblzma-dev \
+            libostree-dev libpcre2-dev libselinux1-dev libssl-dev libsystemd-dev libyaml-cpp-dev \
+            libzstd-dev nlohmann-json3-dev pkg-config zlib1g-dev libgl1-mesa-dev \
             qtbase5-dev qtbase5-private-dev
-          version: 1.0
       - name: Configure CMake
         run: |
           cmake -B build -GNinja -DCMAKE_BUILD_TYPE=Release -DCPM_LOCAL_PACKAGES_ONLY=ON -DENABLE_TESTING=OFF
@@ -123,16 +117,14 @@ jobs:
       - name: Update apt metadata
         run: sudo apt-get update
       - name: Install dependencies
-        uses: awalsh128/cache-apt-pkgs-action@v1
-        with:
-          packages: >-
-            cmake ninja-build debhelper-compat erofs-utils erofsfuse intltool libcap-dev
-            libcli11-dev libcurl4-openssl-dev libdeflate-dev libelf-dev libexpected-dev
-            libfuse3-dev libglib2.0-dev libgmock-dev libgtest-dev liblz4-dev liblzma-dev
-            libostree-dev libpcre2-dev libselinux1-dev libssl-dev libsystemd-dev libyaml-cpp-dev
-            libzstd-dev nlohmann-json3-dev pkg-config zlib1g-dev libgl1-mesa-dev
+        run: |
+          sudo apt-get install -y \
+            cmake ninja-build debhelper-compat erofs-utils intltool libcap-dev \
+            libcli11-dev libcurl4-openssl-dev libdeflate-dev libelf-dev libexpected-dev \
+            libfuse3-dev libglib2.0-dev libgmock-dev libgtest-dev liblz4-dev liblzma-dev \
+            libostree-dev libpcre2-dev libselinux1-dev libssl-dev libsystemd-dev libyaml-cpp-dev \
+            libzstd-dev nlohmann-json3-dev pkg-config zlib1g-dev libgl1-mesa-dev \
             qtbase5-dev qtbase5-private-dev
-          version: 1.0
       - name: Configure CMake
         run: |
           cmake -B build -GNinja -DCMAKE_BUILD_TYPE=Release -DCPM_LOCAL_PACKAGES_ONLY=ON -DENABLE_TESTING=OFF

@@ -1,3 +1,6 @@
+---
+description: "逐段解读 linglong.yaml 的软件包信息、依赖、源码和构建配置"
+---
 <!--
 SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
 

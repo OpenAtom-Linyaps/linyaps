@@ -1,3 +1,6 @@
+---
+description: "ll-cli-info - Display information about installed applications or runtimes"
+---
 % ll-cli-info 1
 
 ## NAME

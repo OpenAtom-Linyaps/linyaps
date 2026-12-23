@@ -1,3 +1,6 @@
+---
+description: "ll-appimage-convert-convert - 将 AppImage 包转换为如意玲珑包格式"
+---
 % ll-appimage-convert-convert 1
 
 ## NAME

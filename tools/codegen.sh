@@ -135,10 +135,18 @@ generate \
         "/libs/api/src/" \
         "linglong/api/types/v1"
 
-rm -f "$repoRoot/libs/cdi/src/linglong/cdi/types/*"
+rm -f "$repoRoot"/libs/cdi/src/linglong/cdi/types/*.hpp
 generate \
         "$repoRoot/libs/cdi/schema.json" \
         CDI \
         "linglong::cdi::types" \
         "/libs/cdi/src/" \
         "linglong/cdi/types"
+
+rm -f "$repoRoot"/libs/cdi_drv/src/linglong/cdi_drv/types/*.hpp
+generate \
+        "$repoRoot/libs/cdi_drv/schema.json" \
+        CdiDrvConfig \
+        "linglong::cdi_drv::types" \
+        "/libs/cdi_drv/src/" \
+        "linglong/cdi_drv/types"

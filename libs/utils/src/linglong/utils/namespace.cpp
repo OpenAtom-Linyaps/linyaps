@@ -7,12 +7,14 @@
 #include "linglong/common/error.h"
 #include "linglong/common/xdg.h"
 #include "linglong/utils/cmd.h"
+#include "linglong/utils/file.h"
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 
 #include <sys/capability.h>
 #include <sys/prctl.h>
 
+#include <cstddef>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -42,7 +44,11 @@ utils::error::Result<std::string> getUserName(uid_t uid)
     struct passwd *result{ nullptr };
     auto res = getpwuid_r(uid, &pw, buf.data(), buf.size(), &result);
     if (res != 0) {
-        return LINGLONG_ERR(fmt::format("failed to get user name {}", res).c_str());
+        return LINGLONG_ERR(
+          fmt::format("failed to get user name: {}", common::error::errorString(res)).c_str());
+    }
+    if (result == nullptr) {
+        return LINGLONG_ERR("failed to get user name: entry not found");
     }
 
     return result->pw_name;
@@ -99,14 +105,9 @@ utils::error::Result<void> writeMapFile(pid_t pid, bool isUid, const std::string
     LINGLONG_TRACE("write map file");
 
     const auto path = fmt::format("/proc/{}/{}_map", pid, isUid ? "uid" : "gid");
-    std::ofstream file(path);
-    if (!file.is_open()) {
-        return LINGLONG_ERR(fmt::format("failed to open {}", path));
-    }
-
-    file << content;
-    if (!file) {
-        return LINGLONG_ERR(fmt::format("failed to write {}", path));
+    auto result = writeFile(path, content);
+    if (!result) {
+        return LINGLONG_ERR(result);
     }
 
     return LINGLONG_OK;
@@ -117,14 +118,9 @@ utils::error::Result<void> denySetGroups(pid_t pid)
     LINGLONG_TRACE("deny setgroups");
 
     const auto path = fmt::format("/proc/{}/setgroups", pid);
-    std::ofstream file(path);
-    if (!file.is_open()) {
-        return LINGLONG_ERR(fmt::format("failed to open {}", path));
-    }
-
-    file << "deny";
-    if (!file) {
-        return LINGLONG_ERR(fmt::format("failed to write {}", path));
+    auto result = writeFile(path, "deny");
+    if (!result) {
+        return LINGLONG_ERR(result);
     }
 
     return LINGLONG_OK;
@@ -196,6 +192,31 @@ utils::error::Result<void> raiseAmbientCapabilities()
     return LINGLONG_OK;
 }
 
+utils::error::Result<std::vector<std::string>> buildIdMapArguments(
+  pid_t pid, uid_t hostID, uid_t namespaceID, const std::vector<SubuidRange> &ranges)
+{
+    LINGLONG_TRACE("build id map arguments");
+    auto cid = static_cast<unsigned long>(namespaceID);
+    auto args = std::vector<std::string>{ std::to_string(pid),
+                                          std::to_string(cid),
+                                          std::to_string(hostID),
+                                          "1" };
+    for (const auto &range : ranges) {
+        unsigned long count = 0;
+        try {
+            count = std::stoul(range.count);
+        } catch (const std::invalid_argument &) {
+            return LINGLONG_ERR(fmt::format("invalid subuid count: {}", range.count));
+        } catch (const std::out_of_range &) {
+            return LINGLONG_ERR(fmt::format("subuid count out of range: {}", range.count));
+        }
+        args.insert(args.end(),
+                    { std::to_string(cid + 1), range.subuid, std::to_string(count - namespaceID) });
+        cid += count;
+    }
+    return args;
+}
+
 utils::error::Result<void> mappingTool(pid_t pid, bool isUid, uid_t namespaceID, bool autoMapping)
 {
     LINGLONG_TRACE("mapping tool");
@@ -217,28 +238,12 @@ utils::error::Result<void> mappingTool(pid_t pid, bool isUid, uid_t namespaceID,
         return LINGLONG_ERR("failed to get subuid range", ranges.error());
     }
 
-    unsigned long containerID = namespaceID;
-    auto args = std::vector<std::string>{ std::to_string(pid),
-                                          std::to_string(containerID),
-                                          std::to_string(hostID),
-                                          "1" };
-    for (const auto &range : *ranges) {
-        unsigned long count = 0;
-        try {
-            count = std::stoul(range.count);
-        } catch (const std::invalid_argument &e) {
-            return LINGLONG_ERR(fmt::format("invalid subuid count: {}", range.count));
-        } catch (const std::out_of_range &e) {
-            return LINGLONG_ERR(fmt::format("subuid count out of range: {}", range.count));
-        }
-
-        args.insert(
-          args.end(),
-          { std::to_string(containerID + 1), range.subuid, std::to_string(count - namespaceID) });
-        containerID += count;
+    auto args = buildIdMapArguments(pid, hostID, namespaceID, *ranges);
+    if (!args) {
+        return LINGLONG_ERR(args);
     }
 
-    auto res = cmd.exec(args);
+    auto res = cmd.exec(*args);
     if (!res) {
         return LINGLONG_ERR(fmt::format("{} failed", isUid ? "newuidmap" : "newgidmap"),
                             res.error());
@@ -429,6 +434,17 @@ runInNamespace(int argc, char **argv, std::optional<uid_t> uid, std::optional<gi
     if (pid < 0) {
         return LINGLONG_ERR(fmt::format("clone failed: {}", common::error::errorString(errno)));
     }
+
+    auto reapOnSetupFailure = linglong::utils::finally::finally([&pair, pid]() {
+        if (pair[0] == -1) {
+            return;
+        }
+
+        // The child is waiting for the mapping handshake. Terminate it before
+        // waiting, including when it has not reached its socket read yet.
+        kill(pid, SIGKILL);
+        while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR) { }
+    });
 
     LogD("waiting child {}", pid);
 

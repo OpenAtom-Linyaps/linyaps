@@ -1,3 +1,6 @@
+---
+description: "ll-cli-uninstall - 卸载应用程序或运行时"
+---
 % ll-cli-uninstall 1
 
 ## NAME

@@ -8,12 +8,15 @@
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/log/log.h"
 
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <system_error>
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -73,17 +76,42 @@ linglong::utils::error::Result<void> writeFile(const std::filesystem::path &file
 {
     LINGLONG_TRACE(fmt::format("write file {}", filepath));
 
-    std::ofstream out{ filepath };
-    if (!out.is_open()) {
+    int fd = ::open(filepath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd == -1) {
+        const auto err = errno;
         return LINGLONG_ERR(
-          fmt::format("failed to open file {}: {}", filepath, common::error::errorString(errno)));
+          fmt::format("failed to open file {}: {}", filepath, common::error::errorString(err)));
     }
-    out << content;
-    out.close();
-    if (!out) {
+
+    std::size_t offset = 0;
+    while (offset < content.size()) {
+        const auto written = ::write(fd, content.data() + offset, content.size() - offset);
+        if (written == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            const auto err = errno;
+            ::close(fd);
+            return LINGLONG_ERR(fmt::format("failed to write file {}: {}",
+                                            filepath,
+                                            common::error::errorString(err)));
+        }
+
+        if (written == 0) {
+            ::close(fd);
+            return LINGLONG_ERR(fmt::format("failed to write file {}: short write", filepath));
+        }
+
+        offset += static_cast<std::size_t>(written);
+    }
+
+    if (::close(fd) == -1) {
+        const auto err = errno;
         return LINGLONG_ERR(
-          fmt::format("failed to write file {}", common::error::errorString(errno)));
+          fmt::format("failed to close file {}: {}", filepath, common::error::errorString(err)));
     }
+
     return LINGLONG_OK;
 }
 
@@ -183,46 +211,100 @@ calculateDirectorySize(const std::filesystem::path &dir) noexcept
             return LINGLONG_ERR(fmt::format("failed to get entry type of {}", entry.path()), ec);
         }
 
-        size += entry.file_size();
+        // the throwing overload must not be used inside this noexcept function:
+        // a file removed between visitation and file_size() would raise
+        // filesystem_error and terminate the process
+        uintmax_t entrySize = entry.file_size(ec);
+        if (ec) {
+            return LINGLONG_ERR(fmt::format("failed to get file size of {}", entry.path().string()),
+                                ec);
+        }
+        size += entrySize;
     }
 
     return size;
 }
 
-// recursive copy src to dest with matcher
-// symlinks are preserved
-void copyDirectory(const std::filesystem::path &src,
-                   const std::filesystem::path &dest,
-                   std::function<bool(const std::filesystem::path &)> matcher,
-                   std::filesystem::copy_options options)
+linglong::utils::error::Result<void>
+copyDirectory(const std::filesystem::path &src,
+              const std::filesystem::path &dest,
+              std::function<bool(const std::filesystem::path &)> matcher)
 {
+    LINGLONG_TRACE("copy directory");
+
     std::error_code ec;
-    for (const auto &entry : std::filesystem::recursive_directory_iterator(
-           src,
-           std::filesystem::directory_options::skip_permission_denied,
-           ec)) {
-        const auto &fromPath = entry.path();
-        auto relativePath = fromPath.lexically_relative(src);
+    auto iterator = std::filesystem::recursive_directory_iterator(src, ec);
+    if (ec) {
+        return LINGLONG_ERR(fmt::format("failed to iterate directory {}", src), ec);
+    }
 
-        if (matcher && !matcher(relativePath)) {
-            continue;
-        }
-
-        const auto toPath = dest / relativePath;
-        LogD("{} -> {}", fromPath, toPath);
-
-        std::filesystem::create_directories(toPath.parent_path(), ec);
+    if (!dest.parent_path().empty()) {
+        std::filesystem::create_directories(dest.parent_path(), ec);
         if (ec) {
-            LogW("failed to create directory {}: {}", toPath.parent_path(), ec.message());
-            continue;
-        }
-        // preserve symlinks
-        std::filesystem::copy(fromPath, toPath, options, ec);
-        if (ec) {
-            LogW("failed to copy {} to {}: {}", fromPath, toPath, ec.message());
-            continue;
+            return LINGLONG_ERR(fmt::format("failed to create directory {}", dest.parent_path()),
+                                ec);
         }
     }
+    std::filesystem::create_directory(dest, src, ec);
+    if (ec) {
+        return LINGLONG_ERR(fmt::format("failed to create directory {}", dest), ec);
+    }
+
+    const auto end = std::filesystem::recursive_directory_iterator{};
+    while (iterator != end) {
+        const auto &fromPath = iterator->path();
+        const auto status = iterator->symlink_status(ec);
+        if (ec) {
+            return LINGLONG_ERR(fmt::format("failed to inspect source entry {}", fromPath), ec);
+        }
+        const auto relativePath = fromPath.lexically_relative(src);
+        if ((!matcher || matcher(relativePath))
+            && (std::filesystem::is_directory(status) || std::filesystem::is_regular_file(status)
+                || std::filesystem::is_symlink(status))) {
+            const auto toPath = dest / relativePath;
+            LogD("{} -> {}", fromPath, toPath);
+            std::filesystem::create_directories(toPath.parent_path(), ec);
+            if (ec) {
+                return LINGLONG_ERR(
+                  fmt::format("failed to create directory {}", toPath.parent_path()),
+                  ec);
+            }
+
+            if (std::filesystem::is_directory(status)) {
+                std::filesystem::create_directory(toPath, fromPath, ec);
+            } else {
+                // Inspect the link itself so dangling destination links are also kept.
+                const auto targetStatus = std::filesystem::symlink_status(toPath, ec);
+                if (ec == std::errc::no_such_file_or_directory) {
+                    ec.clear();
+                }
+                if (ec) {
+                    return LINGLONG_ERR(fmt::format("failed to inspect destination {}", toPath),
+                                        ec);
+                }
+                if (!std::filesystem::exists(targetStatus)) {
+                    if (std::filesystem::is_regular_file(status)) {
+                        std::filesystem::copy_file(fromPath,
+                                                   toPath,
+                                                   std::filesystem::copy_options::skip_existing,
+                                                   ec);
+                    } else if (std::filesystem::is_symlink(status)) {
+                        std::filesystem::copy_symlink(fromPath, toPath, ec);
+                    }
+                }
+            }
+            if (ec) {
+                return LINGLONG_ERR(fmt::format("failed to copy {} to {}", fromPath, toPath), ec);
+            }
+        }
+
+        iterator.increment(ec);
+        if (ec) {
+            return LINGLONG_ERR(fmt::format("failed to iterate directory {}", src), ec);
+        }
+    }
+
+    return LINGLONG_OK;
 }
 
 linglong::utils::error::Result<void>

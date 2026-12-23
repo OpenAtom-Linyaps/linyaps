@@ -1,3 +1,6 @@
+---
+description: "演示如何解包 deb、整理文件、补充依赖并生成如意玲珑应用"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

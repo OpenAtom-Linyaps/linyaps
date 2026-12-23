@@ -1,3 +1,6 @@
+---
+description: "Linglong packaging specification: mandatory rules for naming, dependencies, build, and install (RFC 2119 wording)"
+---
 # Linyaps Application Packaging Specification
 
 The keywords **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL**[^rfc2119-keywords] in this document shall be interpreted as described in [RFC 2119][rfc-2119].
@@ -543,7 +546,7 @@ sources:
     url: # app source url
     commit: # commit hash
   # The following comments are generated and used by the plugin, retrieving libical-dev from repository to analyze its dependencies, automatically generating sources below the comments
-  # linglong:gen_deb_source sources amd64 https://ci.deepin.com/repo/deepin/deepin-community/backup/rc2 beige main
+  # linglong:gen_deb_source sources amd64 https://community-packages.deepin.com/deepin/beige/ beige main
   # linglong:gen_deb_source install libical-dev
 ```
 

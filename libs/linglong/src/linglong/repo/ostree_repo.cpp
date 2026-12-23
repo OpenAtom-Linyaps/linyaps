@@ -7,20 +7,24 @@
 #include "ostree_repo.h"
 
 #include "api/ClientAPI.h"
+#include "configure.h"
 #include "linglong/api/types/v1/ExportDirs.hpp"
 #include "linglong/api/types/v1/Generators.hpp" // IWYU pragma: keep
 #include "linglong/api/types/v1/PackageInfoV2.hpp"
 #include "linglong/api/types/v1/Repo.hpp"
 #include "linglong/api/types/v1/RepositoryCacheLayersItem.hpp"
 #include "linglong/api/types/v1/RepositoryCacheMergedItem.hpp"
+#include "linglong/common/error.h"
 #include "linglong/common/formatter.h"
 #include "linglong/common/gkeyfile_wrapper.h"
 #include "linglong/common/strings.h"
+#include "linglong/common/version.h"
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/package/layer_dir.h"
 #include "linglong/package/reference.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/repo/config.h"
+#include "linglong/repo/http2.h"
 #include "linglong/utils/cmd.h"
 #include "linglong/utils/env.h"
 #include "linglong/utils/error/error.h"
@@ -29,6 +33,7 @@
 #include "linglong/utils/log/log.h"
 #include "linglong/utils/serialize/json.h"
 #include "linglong/utils/serialize/packageinfo_handler.h"
+#include "linglong/utils/temporary_directory.h"
 #include "linglong/utils/transaction.h"
 
 #include <gio/gio.h>
@@ -47,12 +52,14 @@
 #include <QtGlobal>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -65,6 +72,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace linglong::repo {
@@ -278,10 +286,12 @@ updateOstreeRepoConfig(OstreeRepo *repo,
         GVariantBuilder builder;
         g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
         g_variant_builder_add(&builder, "{sv}", "gpg-verify", g_variant_new_boolean(FALSE));
-        // NOTE:
-        // libcurl 8.2.1 has a http2 bug https://github.com/curl/curl/issues/11859
-        // We disable http2 for now.
-        g_variant_builder_add(&builder, "{sv}", "http2", g_variant_new_boolean(FALSE));
+        // Decide http2 by the runtime libcurl version so the GOAWAY retry fix
+        // (https://github.com/curl/curl/issues/11859) is taken into account.
+        g_variant_builder_add(&builder,
+                              "{sv}",
+                              "http2",
+                              g_variant_new_boolean(curlRuntimeSupportsHttp2()));
         // add contenturl to use mirrorlist
         if (repoCfg.mirrorEnabled.value_or(false)) {
             auto mirrorlist = std::string("mirrorlist=") + repoCfg.url + "/api/v2/mirrors/stable";
@@ -323,6 +333,60 @@ updateOstreeRepoConfig(OstreeRepo *repo,
     }
 
     return LINGLONG_OK;
+}
+
+// Brings the persisted http2 option of every remote in line with the runtime
+// libcurl version. Only writes when a remote differs, so existing installs
+// regain HTTP/2 after upgrading to a fixed libcurl without extra I/O on every
+// startup. Failures are logged and never block the repository open.
+void reconcileHttp2Config(OstreeRepo *repo) noexcept
+{
+    g_autoptr(GError) gErr = nullptr;
+
+    g_auto(GStrv) remoteNames = ostree_repo_remote_list(repo, nullptr);
+    if (remoteNames == nullptr) {
+        return;
+    }
+
+    const gboolean desired = curlRuntimeSupportsHttp2() ? TRUE : FALSE;
+
+    GKeyFile *configKeyFile = ostree_repo_get_config(repo);
+    if (configKeyFile == nullptr) {
+        LogW("failed to get config for http2 reconcile");
+        return;
+    }
+
+    bool changed = false;
+    for (auto remoteName = remoteNames; *remoteName != nullptr; remoteName++) {
+        gboolean http2 = FALSE;
+        g_autoptr(GError) optionErr = nullptr;
+        if (ostree_repo_get_remote_boolean_option(repo,
+                                                  *remoteName,
+                                                  "http2",
+                                                  TRUE,
+                                                  &http2,
+                                                  &optionErr)
+            == FALSE) {
+            LogW("failed to read http2 option of remote {}: {}", *remoteName, ptr_view(optionErr));
+            continue;
+        }
+
+        if (http2 == desired) {
+            continue;
+        }
+
+        g_autofree char *group = g_strdup_printf("remote \"%s\"", *remoteName);
+        g_key_file_set_boolean(configKeyFile, group, "http2", desired);
+        changed = true;
+    }
+
+    if (!changed) {
+        return;
+    }
+
+    if (ostree_repo_write_config(repo, configKeyFile, &gErr) == FALSE) {
+        LogW("failed to write http2 reconcile config: {}", ptr_view(gErr));
+    }
 }
 
 utils::error::Result<OstreeRepo *>
@@ -646,6 +710,8 @@ utils::error::Result<void> OSTreeRepo::init(bool create) noexcept
         this->ostreeRepo.reset(*result);
     }
 
+    reconcileHttp2Config(this->ostreeRepo.get());
+
     return initCache(create);
 }
 
@@ -717,6 +783,11 @@ OSTreeRepo::create(std::filesystem::path repoRoot, api::types::v1::RepoConfigV2 
             cfg = std::move(res).value();
         } else {
             return LINGLONG_ERR("failed to load config", res);
+        }
+    } else {
+        auto validated = validateConfig(cfg);
+        if (!validated) {
+            return LINGLONG_ERR("invalid repo config", validated);
         }
     }
 
@@ -906,11 +977,13 @@ utils::error::Result<void> OSTreeRepo::pushToRemote(const std::string &remoteRep
     auth.password = envPassword.data();
     auto signRes = client->signIn(&auth);
     if (!signRes) {
-        return LINGLONG_ERR("sign error");
+        return LINGLONG_ERR(
+          fmt::format("sign error(repository {}): cannot send request to remote server",
+                      remoteRepo));
     }
     if (signRes->code != 200) {
         const auto *msg = signRes->msg ? signRes->msg : "cannot send request to remote server";
-        return LINGLONG_ERR(fmt::format("sign error({}): {}", auth.username, msg));
+        return LINGLONG_ERR(fmt::format("sign error(repository {}): {}", remoteRepo, msg));
     }
     auto *token = signRes->data->token;
     // 创建上传任务
@@ -1033,42 +1106,64 @@ utils::error::Result<void> OSTreeRepo::undeployedLayer(const std::string &commit
 {
     LINGLONG_TRACE(fmt::format("undeployed layer {}", commit));
 
-    auto layerDir = getLayerDir(commit);
-    if (!layerDir) {
-        LogW("layer dir not found, skip remove: {}", layerDir.error());
-        return LINGLONG_OK;
-    }
-
+    const auto layerPath = this->layerPath(commit);
     std::error_code ec;
-    std::filesystem::remove_all(layerDir->path(), ec);
-    if (ec) {
-        return LINGLONG_ERR(fmt::format("failed to remove layer dir {}", layerDir->path()), ec);
+    const auto layerStatus = std::filesystem::symlink_status(layerPath, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        return LINGLONG_ERR(fmt::format("failed to get status of layer dir {}", layerPath), ec);
     }
-
-    // In older versions, LINGLONG_ROOT/layers/<commit> could be a symlink pointing to
-    // LINGLONG_ROOT/layers/<appid>/<version>/<arch>.
-    // This code attempts to clean up any empty parent directories up to `LINGLONG_ROOT/layers/
-    // for compatibility,
-    QFileInfo dirInfo{ layerDir->path().c_str() };
-    if (!dirInfo.isSymLink()) {
+    if (!std::filesystem::exists(layerStatus)) {
+        LogW("layer dir {} not found, skip remove", layerPath.string());
         return LINGLONG_OK;
     }
 
-    QDir target = dirInfo.symLinkTarget();
-    QDir topLevel = dirInfo.absoluteDir().absolutePath();
-    target.cdUp();
-    while (topLevel.relativeFilePath(target.absolutePath()) != ".") {
-        if (target.isEmpty() && !QFile::remove(target.absolutePath())) {
-            LogW("failed to remove {}", target.absolutePath().toStdString());
+    // In older versions, LINGLONG_ROOT/layers/<commit> was a symlink into the pre-1.7 layer
+    // layout (layers/<channel>/<id>/<version>/<arch>/<module>). The target must be resolved
+    // before remove_all() deletes the link itself.
+    std::filesystem::path legacyTarget;
+    if (std::filesystem::is_symlink(layerStatus)) {
+        legacyTarget = std::filesystem::read_symlink(layerPath, ec);
+        if (ec) {
+            LogW("failed to read legacy symlink {}: {}", layerPath.string(), ec.message());
+            legacyTarget.clear();
         }
+    }
 
-        if (!target.cdUp()) {
-            LogW("failed to cd up from {}", target.absolutePath().toStdString());
+    std::filesystem::remove_all(layerPath, ec);
+    if (ec) {
+        return LINGLONG_ERR(fmt::format("failed to remove layer dir {}", layerPath), ec);
+    }
+
+    if (legacyTarget.empty()) {
+        return LINGLONG_OK;
+    }
+
+    const auto layersDir = layerPath.parent_path().lexically_normal();
+    const auto legacyDir =
+      (legacyTarget.is_absolute() ? legacyTarget : layersDir / legacyTarget).lexically_normal();
+
+    // Only clean up targets inside the layers directory.
+    const auto relative = legacyDir.lexically_relative(layersDir);
+    if (relative.empty() || relative == "." || *relative.begin() == "..") {
+        LogW("skip legacy cleanup outside of {}: {}", layersDir.string(), legacyTarget.string());
+        return LINGLONG_OK;
+    }
+
+    std::error_code cleanupEc;
+    std::filesystem::remove_all(legacyDir, cleanupEc);
+    if (cleanupEc) {
+        LogW("failed to remove legacy layer dir {}: {}", legacyDir.string(), cleanupEc.message());
+        return LINGLONG_OK;
+    }
+
+    // Prune empty parent directories until one is not empty.
+    for (auto dir = legacyDir.parent_path(); dir != layersDir; dir = dir.parent_path()) {
+        std::error_code pruneEc;
+        if (!std::filesystem::remove(dir, pruneEc)) {
             break;
         }
     }
 
-    QFile::remove(layerDir->path().c_str());
     return LINGLONG_OK;
 }
 
@@ -1257,6 +1352,29 @@ OSTreeRepo::fetchRefMetaData(const package::ReferenceWithRepo &refRepo,
     return RefMetaData(resolved_rev, std::string_view(content, length));
 }
 
+utils::error::Result<api::types::v1::PackageInfoV2> OSTreeRepo::fetchRemotePackageInfo(
+  const package::ReferenceWithRepo &refRepo, const std::string &module) noexcept
+{
+    LINGLONG_TRACE(fmt::format("fetch remote package info for {}", refRepo.reference.toString()));
+
+    auto temporaryDirectory = utils::TemporaryDirectory::create("linglong-remote-info-");
+    if (!temporaryDirectory) {
+        return LINGLONG_ERR("failed to create temporary directory", temporaryDirectory);
+    }
+
+    auto temporaryRepo = OSTreeRepo::create(temporaryDirectory->path(), this->cfg);
+    if (!temporaryRepo) {
+        return LINGLONG_ERR("failed to create temporary repository", temporaryRepo);
+    }
+
+    auto meta = (*temporaryRepo)->fetchRefMetaData(refRepo, module, true);
+    if (!meta) {
+        return LINGLONG_ERR("failed to fetch remote package info", meta);
+    }
+
+    return meta->getPackageInfo();
+}
+
 utils::error::Result<RefStatistics>
 OSTreeRepo::getRefStatistics(const RefMetaData &meta) const noexcept
 {
@@ -1321,7 +1439,7 @@ GVariantBuilder OSTreeRepo::initOStreePullOptions(const std::string &ref) noexce
     std::array<const char *, 2> refs{ ref.c_str(), nullptr };
     GVariantBuilder builder;
     g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
-    std::string userAgent = "linglong/" LINGLONG_VERSION_FULL;
+    std::string userAgent = "linglong/" + std::string{ common::versionFull() };
     g_variant_builder_add(&builder,
                           "{s@v}",
                           "append-user-agent",
@@ -1627,26 +1745,57 @@ OSTreeRepo::searchRemote(const package::FuzzyReference &fuzzyRef,
     std::vector<api::types::v1::PackageInfoV2> pkgInfos;
     pkgInfos.reserve(response->data->count);
     for (auto *entry = response->data->firstEntry; entry != nullptr; entry = entry->nextListEntry) {
+        if (entry->data == nullptr) {
+            LogW("skip null package info entry from repo {}", repo.name);
+            continue;
+        }
+
         auto *item = (request_register_struct_t *)entry->data;
-        auto packageInfo = api::types::v1::PackageInfoV2{
-            .arch = { item->arch },
-            .base = { item->base },
-            .channel = item->channel,
-            .description = item->description,
-            .id = item->app_id,
-            .kind = item->kind,
-            .packageInfoV2Module = item->module,
-            .name = item->name,
-            .runtime = item->runtime,
-            .size = item->size,
-            .version = item->version,
-        };
+        nlohmann::json pkgJson = nlohmann::json::object();
+        if (item->arch != nullptr) {
+            pkgJson["arch"] = nlohmann::json::array({ item->arch });
+        }
+        if (item->base != nullptr) {
+            pkgJson["base"] = item->base;
+        }
+        if (item->channel != nullptr) {
+            pkgJson["channel"] = item->channel;
+        }
+        if (item->app_id != nullptr) {
+            pkgJson["id"] = item->app_id;
+        }
+        if (item->kind != nullptr) {
+            pkgJson["kind"] = item->kind;
+        }
+        if (item->module != nullptr) {
+            pkgJson["module"] = item->module;
+        }
+        if (item->name != nullptr) {
+            pkgJson["name"] = item->name;
+        }
+        if (item->version != nullptr) {
+            pkgJson["version"] = item->version;
+        }
+        pkgJson["schema_version"] = PACKAGE_INFO_VERSION;
+        pkgJson["size"] = item->size;
+        if (item->description != nullptr) {
+            pkgJson["description"] = item->description;
+        }
+        if (item->runtime != nullptr) {
+            pkgJson["runtime"] = item->runtime;
+        }
+
+        auto pkgInfo = utils::serialize::LoadJSON<api::types::v1::PackageInfoV2>(pkgJson);
+        if (!pkgInfo) {
+            LogW("skip invalid package info from repo {}: {}", repo.name, pkgInfo.error());
+            continue;
+        }
 
         // apply semantic matching to search results to correctly filter:
         // versions like app/1.10 when match for app/1.1
         // id like app.1 when match for app
         if (semanticMatching) {
-            auto matched = semanticMatch(fuzzyRef, packageInfo);
+            auto matched = semanticMatch(fuzzyRef, *pkgInfo);
             if (!matched) {
                 LogE("invalid packageInfo", matched.error());
                 continue;
@@ -1657,7 +1806,7 @@ OSTreeRepo::searchRemote(const package::FuzzyReference &fuzzyRef,
             }
         }
 
-        pkgInfos.emplace_back(std::move(packageInfo));
+        pkgInfos.emplace_back(std::move(*pkgInfo));
     }
 
     return pkgInfos;
@@ -1747,7 +1896,9 @@ OSTreeRepo::unexportAppEntries(const std::filesystem::path &rootEntriesDir,
             // specify a directory. these files do not belong to the applications and should not be
             // printed in the log.
             if (info.absoluteFilePath().contains("share/mime")
-                || info.absoluteFilePath().contains("share/applications")) {
+                || info.absoluteFilePath().contains("share/applications")
+                || info.absoluteFilePath().startsWith(entriesDir.absoluteFilePath("bin") + "/")) {
+                // entries/bin holds regular wrapper script files that are not symlinks.
                 continue;
             }
 
@@ -1779,10 +1930,68 @@ OSTreeRepo::unexportAppEntries(const std::filesystem::path &rootEntriesDir,
         }
     }
 
+    // Clean up binary wrapper scripts in entries/bin at the appID level: the wrapper is
+    // removed only when no other undeleted layer with the same app id remains outside this
+    // unexport batch. This keeps the wrapper alive across upgrades and module-level
+    // uninstalls and removes it when the last layer of the app is uninstalled.
+    std::vector<std::string> handledAppIDs;
+    for (const auto &layerPath : layerDirs) {
+        package::LayerDir layerDir(layerPath);
+        auto infoResult = layerDir.info();
+        if (!infoResult) {
+            LogW("Failed to read info from {}: {}",
+                 layerPath.string(),
+                 infoResult.error().message());
+            continue;
+        }
+
+        auto appID = infoResult->id;
+        if (std::find(handledAppIDs.cbegin(), handledAppIDs.cend(), appID)
+            != handledAppIDs.cend()) {
+            continue;
+        }
+        handledAppIDs.emplace_back(appID);
+
+        // Is there still an undeleted layer with the same app id that is not part of this
+        // unexport batch?
+        auto remaining =
+          this->cache->queryLayerItem(repoCacheQuery{ .id = appID, .deleted = false });
+        auto hasOtherLayer =
+          std::any_of(remaining.cbegin(), remaining.cend(), [&](const auto &item) {
+              auto itemPath = this->layerPath(item.commit).lexically_normal();
+              return std::none_of(layerDirs.cbegin(), layerDirs.cend(), [&](const auto &p) {
+                  return p.lexically_normal() == itemPath;
+              });
+          });
+
+        auto binDir = rootEntriesDir / "bin";
+        if (hasOtherLayer) {
+            // Upgrade or module-level uninstall: another version/module of the app remains.
+            LogI("Keep binary wrapper for {}: another layer still exists", appID);
+            continue;
+        }
+
+        // The last layer of this app is being removed: delete the wrapper contents.
+        std::error_code ec;
+        std::filesystem::remove(binDir / appID, ec);
+        if (ec) {
+            LogW("Failed to remove binary wrapper {} for {}: {}",
+                 (binDir / appID).string(),
+                 appID,
+                 ec.message());
+        }
+        auto appBinDir = binDir / "apps" / appID;
+        std::filesystem::remove_all(appBinDir, ec);
+        if (ec) {
+            LogW("Failed to remove {}: {}", appBinDir.string(), ec.message());
+        }
+    }
+
     this->updateSharedInfo();
 
+    const QString entriesRoot = entriesDir.absolutePath();
     std::function<void(const QString &path)> removeEmptySubdirectories =
-      [&removeEmptySubdirectories](const QString &path) {
+      [&removeEmptySubdirectories, &entriesRoot](const QString &path) {
           QDir dir(path);
 
           // 获取目录下的所有子目录
@@ -1798,15 +2007,20 @@ OSTreeRepo::unexportAppEntries(const std::filesystem::path &rootEntriesDir,
               // 检查子目录是否为空
               QDir subDir(subDirPath);
               if (subDir.isEmpty()) {
+                  // Keep the top-level bin/share directories (referenced by the
+                  // PATH/XDG_DATA_DIRS injection, created by the export logic) so the injected
+                  // environment stays stable across uninstalls.
+                  bool topLevelBinShare = path == entriesRoot
+                    && (entry.fileName() == "bin" || entry.fileName() == "share");
                   // 如果子目录为空，则删除它
-                  if (!subDir.rmdir(subDirPath)) {
+                  if (!topLevelBinShare && !subDir.rmdir(subDirPath)) {
                       LogD("Failed to remove directory: {}", subDirPath.toStdString());
                       continue;
                   }
               }
           }
       };
-    removeEmptySubdirectories(entriesDir.absolutePath());
+    removeEmptySubdirectories(entriesRoot);
 
     return LINGLONG_OK;
 }
@@ -2137,6 +2351,14 @@ OSTreeRepo::exportAppEntries(const std::filesystem::path &rootEntriesDir,
 {
     LINGLONG_TRACE(fmt::format("export app entries for {}", item.info.id));
 
+    // Binary wrapper scripts are exported regardless of the white-listed app entries:
+    // the appid-named wrapper is generated even when the layer has no entries directory
+    // or the host lacks the export-dirs.json whitelist, so the script is always created.
+    auto binRet = this->exportAppBinaries(rootEntriesDir, item);
+    if (!binRet) {
+        return binRet;
+    }
+
     auto layerDir = getLayerDir(item);
     if (!layerDir.has_value()) {
         return LINGLONG_ERR("get layer dir", layerDir);
@@ -2210,6 +2432,182 @@ OSTreeRepo::exportAppEntries(const std::filesystem::path &rootEntriesDir,
             return ret;
         }
     }
+
+    return LINGLONG_OK;
+}
+
+namespace {
+
+// Build the script content for a wrapper script: each element of command is
+// single-quoted for shell safety.
+std::string buildWrapperScriptContent(const std::string &appID,
+                                      const std::vector<std::string> &command)
+{
+    auto quotedAppID = common::strings::quoteBashArg(appID);
+
+    std::string cmdArgs;
+    for (const auto &arg : command) {
+        if (!cmdArgs.empty()) {
+            cmdArgs += ' ';
+        }
+        cmdArgs += common::strings::quoteBashArg(arg);
+    }
+    return fmt::format("#!/usr/bin/env sh\nexec ll-cli run {} -- {} \"$@\"\n",
+                       quotedAppID,
+                       cmdArgs);
+}
+
+// Content: #!/usr/bin/env sh\nexec ll-cli run <appID> -- <command...> "$@"
+// The wrapper is created atomically with O_EXCL. If the file already exists (e.g. a
+// previous version was installed), the creation is idempotent: identical content is a
+// no-op and different content is overwritten, so the script always tracks the latest command.
+utils::error::Result<void>
+createBinaryWrapperScript(const std::filesystem::path &path,
+                          const std::string &appID,
+                          const std::vector<std::string> &command) noexcept
+{
+    LINGLONG_TRACE(fmt::format("create binary wrapper script {}", path.string()));
+
+    auto dir = path.parent_path();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return LINGLONG_ERR(
+          fmt::format("create directories for {}: {}", path.string(), ec.message()));
+    }
+
+    const std::string content = buildWrapperScriptContent(appID, command);
+
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755);
+    if (fd < 0) {
+        if (errno != EEXIST) {
+            return LINGLONG_ERR(
+              fmt::format("open {}: {}", path.string(), common::error::errorString(errno)));
+        }
+
+        // The wrapper already exists. Keep it untouched when the content matches, otherwise
+        // overwrite so the exported command always reflects the latest version.
+        auto existing = linglong::utils::readFile(path);
+        if (existing && *existing == content) {
+            return LINGLONG_OK;
+        }
+        fd = ::open(path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+        if (fd < 0) {
+            return LINGLONG_ERR(fmt::format("open {} for overwrite: {}",
+                                            path.string(),
+                                            common::error::errorString(errno)));
+        }
+    }
+
+    // fchmod ensures executable bit regardless of process umask
+    if (::fchmod(fd, 0755) != 0) {
+        ::close(fd);
+        std::error_code rmEc;
+        std::filesystem::remove(path, rmEc);
+        return LINGLONG_ERR(
+          fmt::format("fchmod {}: {}", path.string(), common::error::errorString(errno)));
+    }
+
+    ssize_t written = ::write(fd, content.data(), content.size());
+    if (written < 0) {
+        ::close(fd);
+        std::error_code rmEc;
+        std::filesystem::remove(path, rmEc);
+        return LINGLONG_ERR(
+          fmt::format("write to {}: {}", path.string(), common::error::errorString(errno)));
+    }
+    if (static_cast<size_t>(written) != content.size()) {
+        ::close(fd);
+        std::error_code rmEc;
+        std::filesystem::remove(path, rmEc);
+        return LINGLONG_ERR(fmt::format("partial write to {}", path.string()));
+    }
+
+    if (::close(fd) != 0) {
+        std::error_code rmEc;
+        std::filesystem::remove(path, rmEc);
+        return LINGLONG_ERR(
+          fmt::format("close {}: {}", path.string(), common::error::errorString(errno)));
+    }
+
+    return LINGLONG_OK;
+}
+} // namespace
+
+utils::error::Result<void>
+OSTreeRepo::exportAppBinaries(const std::filesystem::path &rootEntriesDir,
+                              const api::types::v1::RepositoryCacheLayersItem &item) noexcept
+{
+    LINGLONG_TRACE(fmt::format("export app binaries for {}", item.info.id));
+
+    // The appid-named wrapper is owned by the binary module; other modules (e.g.
+    // develop) must not overwrite it.
+    if (item.info.packageInfoV2Module != "binary") {
+        return LINGLONG_OK;
+    }
+
+    // command is required for app kind; guard defensively
+    const auto &cmd = item.info.command.value_or(std::vector<std::string>{});
+    if (cmd.empty()) {
+        // A previous version may have exported a wrapper script. Drop it so entries/bin
+        // matches the current (command-less) layer, consistent with the cleanup that
+        // unexportAppEntries performs.
+        LogW("Skipping binary export for {}: command field is empty; removing stale wrapper",
+             item.info.id);
+        auto staleBinDir = rootEntriesDir / "bin";
+        auto staleAppBinDir = staleBinDir / "apps" / item.info.id;
+        std::error_code staleEc;
+        std::filesystem::remove(staleBinDir / item.info.id, staleEc);
+        std::filesystem::remove_all(staleAppBinDir, staleEc);
+        return LINGLONG_OK;
+    }
+
+    auto binDir = rootEntriesDir / "bin";
+    // Actual scripts live under entries/bin/apps/APPID/bin/
+    auto appBinDir = binDir / "apps" / item.info.id / "bin";
+
+    // The entries/bin and entries/share dirs are not pre-created by tmpfiles
+    // anymore; the wrapper script path below creates entries/bin/apps/<APPID>/bin,
+    // while entries/share (referenced by the environment injection) is ensured here.
+    std::error_code dirEc;
+    std::filesystem::create_directories(rootEntriesDir / "share", dirEc);
+    if (dirEc) {
+        return LINGLONG_ERR(
+          fmt::format("create {}: {}", (rootEntriesDir / "share").string(), dirEc.message()));
+    }
+
+    // Helper: create a wrapper script and a symlink in entries/bin/ pointing to it
+    auto exportOne = [&](const std::string &name, const std::vector<std::string> &command) -> void {
+        auto realScript = appBinDir / name;
+        auto ret = createBinaryWrapperScript(realScript, item.info.id, command);
+        if (!ret) {
+            LogW("Failed to create binary script {} for {}: {}",
+                 name,
+                 item.info.id,
+                 ret.error().message());
+            return;
+        }
+        // Create relative symlink: entries/bin/<name> → apps/APPID/bin/<name>
+        auto linkPath = binDir / name;
+        auto target = std::filesystem::path("apps") / item.info.id / "bin" / name;
+        std::error_code ec;
+        if (std::filesystem::exists(linkPath, ec) || std::filesystem::is_symlink(linkPath, ec)) {
+            // Already exists (e.g. upgrade); remove old link before creating new one
+            std::filesystem::remove(linkPath, ec);
+        }
+        std::filesystem::create_symlink(target, linkPath, ec);
+        if (ec) {
+            LogW("Failed to create symlink {} → {} for {}: {}",
+                 linkPath.string(),
+                 target.string(),
+                 item.info.id,
+                 ec.message());
+        }
+    };
+
+    // Always export a single script named after the appid, using the full command array
+    exportOne(item.info.id, cmd);
+
     return LINGLONG_OK;
 }
 
@@ -2382,7 +2780,6 @@ void OSTreeRepo::updateSharedInfo() noexcept
     auto desktopExportPath = std::string{ LINGLONG_EXPORT_PATH } + "/applications";
     auto customApplicationDir = this->repoDir / "entries" / desktopExportPath;
     auto mimeDataDir = this->repoDir / "entries/share/mime";
-    auto glibSchemasDir = this->repoDir / "entries/share/glib-2.0/schemas";
 
     std::vector<std::string> desktopDirs;
     std::error_code ec;
@@ -2412,14 +2809,6 @@ void OSTreeRepo::updateSharedInfo() noexcept
         auto ret = utils::Cmd("update-mime-database").exec({ mimeDataDir });
         if (!ret) {
             LogW("failed to update mime type database in {}: {}", mimeDataDir, ret.error());
-        }
-    }
-
-    // 更新 glib-2.0/schemas
-    if (std::filesystem::exists(glibSchemasDir, ec)) {
-        auto ret = utils::Cmd("glib-compile-schemas").exec({ glibSchemasDir });
-        if (!ret) {
-            LogW("failed to update schemas in {}: {}", glibSchemasDir, ret.error());
         }
     }
 }
@@ -2666,7 +3055,7 @@ utils::error::Result<package::LayerDir> OSTreeRepo::getMergedModuleDir(
     return LINGLONG_ERR("merged doesn't exist");
 }
 
-// this method creates a temporary merged module directory for debugging purposes
+// Select only the requested modules for a build or run context.
 // The returned TempLayerDir owns and removes the directory automatically.
 utils::error::Result<package::TempLayerDir> OSTreeRepo::createTempMergedModuleDir(
   const package::Reference &ref, const std::vector<std::string> &loadModules) const noexcept
@@ -2677,49 +3066,48 @@ utils::error::Result<package::TempLayerDir> OSTreeRepo::createTempMergedModuleDi
         return LINGLONG_ERR("failed to ensure merged directory", ret);
     }
 
-    auto layerItems = this->cache->queryExistingLayerItem();
     QCryptographicHash hash(QCryptographicHash::Sha256);
     std::vector<std::string> commits;
-    std::string findModules;
+    const auto layerItems = this->cache->queryExistingLayerItem();
 
-    // ADD_FILES keeps files from the first checkout. Keep binary first so the merged layer uses
-    // its info.json.
+    // ADD_FILES keeps files from the first checkout. Keep the main module first so its
+    // info.json describes the merged layer.
     auto orderedModules = loadModules;
     auto binaryModule = std::find(orderedModules.begin(), orderedModules.end(), "binary");
+    if (binaryModule == orderedModules.end()) {
+        binaryModule = std::find(orderedModules.begin(), orderedModules.end(), "runtime");
+    }
     if (binaryModule != orderedModules.end()) {
         std::iter_swap(orderedModules.begin(), binaryModule);
     }
 
     for (const auto &module : orderedModules) {
-        auto layer = std::find_if(layerItems.cbegin(), layerItems.cend(), [&](const auto &item) {
-            const auto arch = item.info.arch.empty() ? std::string{} : item.info.arch.front();
-            return item.info.id == ref.id && item.info.version == ref.version.toString()
-              && arch == ref.arch.toString() && item.info.packageInfoV2Module == module;
-        });
+        const auto layer =
+          std::find_if(layerItems.cbegin(), layerItems.cend(), [&](const auto &item) {
+              const auto arch = item.info.arch.empty() ? std::string{} : item.info.arch.front();
+              return item.info.id == ref.id && item.info.channel == ref.channel
+                && item.info.version == ref.version.toString() && arch == ref.arch.toString()
+                && item.info.packageInfoV2Module == module;
+          });
         if (layer == layerItems.cend()) {
-            continue;
+            return LINGLONG_ERR("failed to find module " + module + " for " + ref.toString());
         }
 
         commits.push_back(layer->commit);
-        findModules += layer->info.packageInfoV2Module + " ";
         hash.addData(QString::fromStdString(layer->commit).toUtf8());
     }
     if (commits.empty()) {
         return LINGLONG_ERR("not found any layer");
     }
-    // 模块未全部找到
-    if (commits.size() < loadModules.size()) {
-        return LINGLONG_ERR(fmt::format("missing module, only found: {}", findModules));
-    }
     // 合并layer，生成临时merged目录
     const QString mergeID = hash.result().toHex();
-    auto mergePattern = (mergedDir / ("tmp_" + mergeID + "_XXXXXX").toStdString()).string();
-    auto *temporaryDirectory = ::mkdtemp(mergePattern.data());
-    if (temporaryDirectory == nullptr) {
-        return LINGLONG_ERR("failed to create temporary merged module directory", errno);
+    auto temporaryDirectory =
+      utils::TemporaryDirectory::create("tmp_" + mergeID.toStdString() + "_", mergedDir);
+    if (!temporaryDirectory) {
+        return LINGLONG_ERR("failed to create temporary merged module directory",
+                            temporaryDirectory);
     }
-    auto mergeTmp = std::filesystem::path{ temporaryDirectory };
-    package::TempLayerDir tempLayerDir{ mergeTmp };
+    const auto mergeTmp = temporaryDirectory->path();
     for (const auto &commit : commits) {
         int root = open("/", O_DIRECTORY);
         auto _ = utils::finally::finally([root]() {
@@ -2741,7 +3129,7 @@ utils::error::Result<package::TempLayerDir> OSTreeRepo::createTempMergedModuleDi
         }
     }
 
-    return tempLayerDir;
+    return package::TempLayerDir{ std::move(*temporaryDirectory) };
 }
 
 utils::error::Result<void> OSTreeRepo::mergeModules() const noexcept
@@ -2764,10 +3152,9 @@ utils::error::Result<void> OSTreeRepo::mergeModules() const noexcept
         if (!layer.info.arch.empty()) {
             arch = layer.info.arch.front();
         }
-        // 将id、version和arch相同的item合并，不区分repo和channel
-        auto groupKey = QString("%1/%2/%3")
-                          .arg(layer.info.id.c_str(), layer.info.version.c_str(), arch.c_str())
-                          .toStdString();
+        // Group modules by channel, ID, version, and architecture.
+        const auto groupKey =
+          fmt::format("{}:{}/{}/{}", layer.info.channel, layer.info.id, layer.info.version, arch);
         layerGroup[groupKey].push_back(layer);
     }
 

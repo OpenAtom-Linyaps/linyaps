@@ -1,3 +1,6 @@
+---
+description: "Tutorial: building the Qt5 open-source application qBittorrent inside a Linglong container"
+---
 # Compiling Qt5-Based Open Source Application -- qBittorrent in Linyaps Container
 
 After learning the `Basic Knowledge of Linyaps Application Build Projects` in the previous chapter, we are about to enter the practical classroom and use the knowledge we have learned to officially build a Linyaps application.
@@ -61,7 +64,7 @@ Everything is ready, we can start compiling
 2. After completing the preparation of `linglong.yaml` editing, we can start generating the container. Execute limited operations to directly enter the Linyaps container:
 
 ```
-szbt@szbt-linyaps23:/media/szbt/Data/ll-build/QT/qBittorrent-git$ ll-builder build --exec bash
+szbt@szbt-linyaps23:/media/szbt/Data/ll-build/QT/qBittorrent-git$ ll-builder build -- bash
 ```
 
 When the path changes similar to the following, it means we have entered the Linyaps container:

@@ -14,6 +14,7 @@
 #pragma once
 
 #include <optional>
+#include <variant>
 #include <nlohmann/json.hpp>
 #include "linglong/api/types/v1/helper.hpp"
 
@@ -29,7 +30,7 @@ struct PackageManager1ModifyRepoParameters {
 */
 std::string defaultRepo;
 /**
-* repos of of package manager modify repo
+* repos of package manager modify repo
 */
 std::map<std::string, std::string> repos;
 };

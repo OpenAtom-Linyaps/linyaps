@@ -1,3 +1,6 @@
+---
+description: "教程：在玲珑容器中编译基于 Qt5 的开源应用 qBittorrent"
+---
 # 在玲珑容器中编译基于Qt5的开源应用--qBittorrent
 
 在学习上一章节 `玲珑应用构建工程基础知识` 后, 我们即将步入实操课堂, 利用所学知识去正式构建一款玲珑应用.
@@ -60,7 +63,7 @@ build: |
 2. 在完成准备 `linglong.yaml`编辑后, 我们就可以开始生成容器了, 执行有限的操作以直接进入玲珑容器:
 
 ```
-szbt@szbt-linyaps23:/media/szbt/Data/ll-build/QT/qBittorrent-git$ ll-builder build --exec bash
+szbt@szbt-linyaps23:/media/szbt/Data/ll-build/QT/qBittorrent-git$ ll-builder build -- bash
 ```
 
 路径发生类似以下变化时, 即意味着我们已经进入玲珑容器中了

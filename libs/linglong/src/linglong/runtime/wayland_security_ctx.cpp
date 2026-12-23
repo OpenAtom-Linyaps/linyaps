@@ -5,6 +5,7 @@
 #include "linglong/runtime/wayland_security_ctx.h"
 
 #include "linglong/common/dir.h"
+#include "linglong/common/socket.h"
 #include "linglong/oci-cfg-generators/container_cfg_builder.h"
 #include "linglong/runtime/container.h"
 #include "linglong/runtime/run_context.h"
@@ -12,7 +13,6 @@
 #include "linglong/utils/log/log.h"
 #include "wayland-security-context-v1.h"
 
-#include <linux/un.h>
 #include <sys/eventfd.h>
 
 #include <utility>
@@ -109,33 +109,13 @@ WaylandSecurityContextManagerV1::createSecurityContext(RunContext &runContext,
         }
     });
 
-    auto listenFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (listenFd == -1) {
-        return LINGLONG_ERR("failed to create socket for listen fd", errno);
-    }
-    auto releaseListenFd = linglong::utils::finally::finally([&listenFd]() {
-        if (listenFd != -1) {
-            ::close(listenFd);
-        }
-    });
-
-    auto waylandSocket = containerContext.getBundleDir() / "wayland-socket";
+    auto waylandSocket = containerContext.getBundleDir() / "ws";
 
     std::error_code ec;
     std::filesystem::create_directories(waylandSocket.parent_path(), ec);
     if (ec) {
         return LINGLONG_ERR("failed to create directories for socket", ec);
     }
-
-    struct sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    const auto path = waylandSocket.string();
-    std::copy(path.cbegin(), path.cend(), &addr.sun_path[0]);
-    addr.sun_path[path.size()] = 0;
-
-    // just in case the socket file exists
-    std::filesystem::remove(waylandSocket, ec);
-    ec.clear();
 
     auto releaseIfError = linglong::utils::finally::finally([&waylandSocket]() {
         if (!waylandSocket.empty()) {
@@ -147,17 +127,17 @@ WaylandSecurityContextManagerV1::createSecurityContext(RunContext &runContext,
         }
     });
 
-    auto ret = ::bind(listenFd,
-                      reinterpret_cast<const struct sockaddr *>(&addr),
-                      offsetof(sockaddr_un, sun_path) + path.size());
-    if (ret == -1) {
-        return LINGLONG_ERR("failed to bind socket for listen fd", errno);
+    auto listenFdRet =
+      linglong::common::socket::createUnixSocket(waylandSocket.string(), SOCK_STREAM);
+    if (!listenFdRet) {
+        return LINGLONG_ERR("failed to create unix socket: " + listenFdRet.error());
     }
-
-    ret = ::listen(listenFd, SOMAXCONN);
-    if (ret == -1) {
-        return LINGLONG_ERR("failed to listen on socket", errno);
-    }
+    int listenFd = *listenFdRet;
+    auto releaseListenFd = linglong::utils::finally::finally([&listenFd]() {
+        if (listenFd != -1) {
+            ::close(listenFd);
+        }
+    });
 
     auto *context = wp_security_context_manager_v1_create_listener(manager, listenFd, closeFd);
     if (context == nullptr) {

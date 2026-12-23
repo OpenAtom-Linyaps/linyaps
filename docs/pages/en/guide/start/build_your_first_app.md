@@ -1,3 +1,6 @@
+---
+description: "Building your first app: metadata, dependencies, sources, and build scripts"
+---
 <!--
 SPDX-FileCopyrightText: 2024 UnionTech Software Technology Co., Ltd.
 

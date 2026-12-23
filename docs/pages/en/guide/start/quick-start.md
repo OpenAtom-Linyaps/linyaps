@@ -1,3 +1,6 @@
+---
+description: "Preparing ll-cli, then searching for, installing, and running applications"
+---
 <!--
 SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 

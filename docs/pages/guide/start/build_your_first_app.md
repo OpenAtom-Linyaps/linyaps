@@ -1,3 +1,6 @@
+---
+description: "通过配置元数据、依赖、源码和构建脚本完成首个应用构建"
+---
 <!--
 SPDX-FileCopyrightText: 2024 UnionTech Software Technology Co., Ltd.
 

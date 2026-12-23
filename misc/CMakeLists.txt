@@ -14,6 +14,7 @@ configure_files(
   # find -regex '\.\/\(script\|share\|lib\|libexec\)\/.*' -type f -printf '%P\n'
   # | sort
   libexec/linglong/app-conf-generator
+  libexec/linglong/builder/helper/compile-schemas.sh
   libexec/linglong/builder/helper/config-check.sh
   libexec/linglong/builder/helper/ldd-check.sh
   libexec/linglong/builder/helper/main-check.sh
@@ -25,9 +26,15 @@ configure_files(
   libexec/linglong/font-cache-generator
   libexec/linglong/ld-cache-generator
   lib/linglong/container/README.md
+  lib/linglong/generate-path.sh
   lib/linglong/generate-xdg-data-dirs.sh
   lib/systemd/system-environment-generators/61-linglong
   lib/systemd/system/org.deepin.linglong.PackageManager.service
+  lib/systemd/system/ll-cdi-drv-config.path
+  lib/systemd/system/ll-cdi-drv-config.service
+  lib/systemd/system/ll-cdi-drv-refresh.path
+  lib/systemd/system/ll-cdi-drv-refresh.service
+  lib/systemd/system/ll-cdi-drv-request@.service
   lib/systemd/system-preset/91-linglong.preset
   lib/systemd/user-generators/linglong-user-systemd-generator
   lib/sysusers.d/linglong.conf
@@ -42,13 +49,15 @@ configure_files(
   share/dbus-1/system.d/org.deepin.linglong.PackageManager1.conf
   share/dbus-1/system-services/org.deepin.linglong.PackageManager1.service
   share/linglong/export-dirs.json
-  share/linglong/builder/templates/example.yaml
   share/linglong/builder/uab/blacklist
   share/linglong/config.yaml
   share/mime/packages/vnd.linyaps.uab.xml
   share/polkit-1/actions/org.deepin.linglong.PackageManager1.policy
   share/icons/linyaps.svg
   share/applications/linyaps.desktop)
+
+configure_file(share/linglong/builder/templates/example.yaml
+               share/linglong/builder/templates/example.yaml COPYONLY)
 
 # bash-completion
 set(BASH_COMPLETIONS_DIR ${CMAKE_INSTALL_DATADIR}/bash-completion)
@@ -92,6 +101,7 @@ install(
 set(LIBEXEC_LINGLONG_BUILDER_DIR ${LIBEXEC_LINGLONG_DIR}/builder)
 install(
   PROGRAMS
+    ${CMAKE_CURRENT_BINARY_DIR}/libexec/linglong/builder/helper/compile-schemas.sh
     ${CMAKE_CURRENT_BINARY_DIR}/libexec/linglong/builder/helper/config-check.sh
     ${CMAKE_CURRENT_BINARY_DIR}/libexec/linglong/builder/helper/ldd-check.sh
     ${CMAKE_CURRENT_BINARY_DIR}/libexec/linglong/builder/helper/main-check.sh
@@ -100,13 +110,15 @@ install(
 
 # linglong
 install(
-  PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/lib/linglong/generate-xdg-data-dirs.sh
+  PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/lib/linglong/generate-path.sh
+           ${CMAKE_CURRENT_BINARY_DIR}/lib/linglong/generate-xdg-data-dirs.sh
   DESTINATION ${CMAKE_INSTALL_PREFIX}/lib/linglong)
 
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lib/linglong/container/README.md
         DESTINATION ${CMAKE_INSTALL_PREFIX}/lib/linglong/container)
 
 # linglong default configuration
+install(DIRECTORY DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/linglong/cdi-drv)
 install(FILES ${CMAKE_CURRENT_LIST_DIR}/share/linglong/config.yaml
         DESTINATION ${CMAKE_INSTALL_PREFIX}/share/linglong)
 
@@ -115,8 +127,8 @@ install(FILES ${CMAKE_CURRENT_LIST_DIR}/share/linglong/export-dirs.json
         DESTINATION ${CMAKE_INSTALL_PREFIX}/share/linglong)
 
 # builder templates
-install(DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/share/linglong/builder/templates/
-        DESTINATION ${CMAKE_INSTALL_PREFIX}/share/linglong/builder/templates)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/share/linglong/builder/templates/example.yaml
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/linglong/builder/templates)
 install(DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/share/linglong/builder/uab/
         DESTINATION ${CMAKE_INSTALL_PREFIX}/share/linglong/builder/uab)
 
@@ -137,6 +149,14 @@ install(
   PROGRAMS
     ${CMAKE_CURRENT_BINARY_DIR}/lib/systemd/system-environment-generators/61-linglong
   DESTINATION ${SYSTEMD_SYSTEM_GENERATOR_PATH})
+
+set(SYSTEMD_USER_GENERATOR_PATH
+    ${CMAKE_INSTALL_PREFIX}/lib/systemd/user-environment-generators)
+
+install(
+  PROGRAMS
+    ${CMAKE_CURRENT_BINARY_DIR}/lib/systemd/system-environment-generators/61-linglong
+  DESTINATION ${SYSTEMD_USER_GENERATOR_PATH})
 
 install(
   PROGRAMS
@@ -162,7 +182,7 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/share/applications/linyaps.desktop
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/share/icons/linyaps.svg
         DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 
-# set linglong XDG_DATA_DIRS environment
+# Set PATH and XDG_DATA_DIRS for login shells and graphical sessions.
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/script/linglong.sh
         DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/profile.d)
 
@@ -170,6 +190,15 @@ install(
   FILES ${CMAKE_CURRENT_BINARY_DIR}/script/linglong.sh
   DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/X11/Xsession.d/
   RENAME 21linglong)
+
+if(ENABLE_TESTING)
+  add_test(
+    NAME linglong_environment
+    COMMAND
+      ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+      -DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests/environment
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/environment_test.cmake)
+endif()
 
 # polkit actions
 install(

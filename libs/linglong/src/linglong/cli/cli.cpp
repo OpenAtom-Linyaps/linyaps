@@ -31,6 +31,7 @@
 #include "linglong/oci-cfg-generators/container_cfg_builder.h"
 #include "linglong/package/layer_file.h"
 #include "linglong/package/version.h"
+#include "linglong/runtime/cdi_config.h"
 #include "linglong/runtime/container_builder.h"
 #include "linglong/runtime/run_context.h"
 #include "linglong/utils/bash_command_helper.h"
@@ -45,9 +46,11 @@
 #include "linglong/utils/namespace.h"
 #include "linglong/utils/runtime_config.h"
 #include "linglong/utils/signal/signal_blocker.h"
+#include "linglong/utils/temporary_directory.h"
 #include "linglong/utils/terminal/terminal_guard.h"
 #include "linglong/utils/unique_fd.h"
 #include "linglong/utils/xdp.h"
+#include "ocppi/cli/CommandFailedError.hpp"
 #include "ocppi/runtime/ExecOption.hpp"
 #include "ocppi/runtime/RunOption.hpp" // IWYU pragma: keep
 #include "ocppi/types/ContainerListItem.hpp"
@@ -474,39 +477,26 @@ void printDebugAttachHint(const linglong::cli::RunOptions &options)
     std::cout << "============================================================" << std::endl;
 }
 
-Result<std::filesystem::path> preparePeerSocketDir() noexcept
+Result<linglong::utils::TemporaryDirectory> preparePeerSocketDir() noexcept
 {
     LINGLONG_TRACE("prepare peer socket directory");
 
-    auto peerSocketDirPattern = std::string{ "/tmp/linglong-package-manager-XXXXXX" };
-    auto *path = ::mkdtemp(peerSocketDirPattern.data());
-    if (path == nullptr) {
-        return LINGLONG_ERR("failed to create peer socket directory", errno);
+    auto peerSocketDir =
+      linglong::utils::TemporaryDirectory::create("linglong-package-manager-", "/tmp");
+    if (!peerSocketDir) {
+        return LINGLONG_ERR("failed to create peer socket directory", peerSocketDir);
     }
-
-    auto peerSocketDir = std::filesystem::path{ path };
-    auto removePeerSocketDir = [&peerSocketDir] {
-        std::error_code ec;
-        std::filesystem::remove_all(peerSocketDir, ec);
-        if (ec) {
-            LogW("failed to remove peer socket directory {}: {}",
-                 peerSocketDir.string(),
-                 ec.message());
-        }
-    };
 
     auto *pw = ::getpwnam(LINGLONG_USERNAME);
     if (pw == nullptr) {
-        removePeerSocketDir();
         return LINGLONG_ERR(fmt::format("failed to get user info for {}", LINGLONG_USERNAME));
     }
 
-    if (::chown(peerSocketDir.c_str(), pw->pw_uid, pw->pw_gid) != 0) {
-        removePeerSocketDir();
+    if (::chown(peerSocketDir->path().c_str(), pw->pw_uid, pw->pw_gid) != 0) {
         return LINGLONG_ERR("failed to change peer socket directory owner", errno);
     }
 
-    return peerSocketDir;
+    return std::move(*peerSocketDir);
 }
 
 Result<void> waitForDBusPeerReady(const QString &service,
@@ -640,19 +630,6 @@ struct ModuleSizeCalculation
     std::uint64_t actualTotalSize{ 0 };
 };
 
-bool versionLess(const std::string &lhs, const std::string &rhs) noexcept
-{
-    auto lhsVersion = linglong::package::Version::parse(lhs);
-    auto rhsVersion = linglong::package::Version::parse(rhs);
-    if (lhsVersion && rhsVersion) {
-        if (*lhsVersion != *rhsVersion) {
-            return *lhsVersion < *rhsVersion;
-        }
-    }
-
-    return lhs < rhs;
-}
-
 bool moduleNameLess(const linglong::cli::Printer::ModuleSizeInfo &lhs,
                     const linglong::cli::Printer::ModuleSizeInfo &rhs) noexcept
 {
@@ -666,7 +643,7 @@ bool moduleNameLess(const linglong::cli::Printer::ModuleSizeInfo &lhs,
         return lhs.module < rhs.module;
     }
 
-    return versionLess(lhs.version, rhs.version);
+    return linglong::package::versionLess(lhs.version, rhs.version);
 }
 
 Result<ModuleSizeCalculation>
@@ -878,6 +855,50 @@ void sortDependsTree(std::vector<DependsNode> &nodes)
 
 namespace linglong::cli {
 
+void RunOptions::addCdiOptions(CLI::App &app)
+{
+    app.add_option("--cdi-spec-dir", cdiSpecDir, _("CDI spec directory"))
+      ->delimiter(',')
+      ->capture_default_str()
+      ->allow_extra_args(false);
+
+    auto activeSpec = std::make_shared<std::optional<std::string>>();
+    app
+      .add_option_function<std::string>(
+        "--cdi-spec",
+        [activeSpec](const auto &path) {
+            *activeSpec = path;
+        },
+        _("Use a CDI spec file for subsequent --device options"))
+      ->type_name("FILE")
+      ->trigger_on_parse();
+    app
+      .add_option_function<std::vector<std::string>>(
+        "--device",
+        [this, activeSpec](const auto &names) {
+            for (const auto &name : names) {
+                if (*activeSpec) {
+                    cdiDevices.emplace_back(api::types::v1::CdiDeviceRequest{ name, **activeSpec });
+                } else {
+                    cdiDevices.emplace_back(name);
+                }
+            }
+        },
+        _("Add CDI devices"))
+      ->delimiter(',')
+      ->allow_extra_args(false)
+      ->trigger_on_parse();
+}
+
+utils::error::ErrorCode errorCodeFromDBus(QDBusError::ErrorType type) noexcept
+{
+    if (type == QDBusError::AccessDenied) {
+        return utils::error::ErrorCode::PermissionDenied;
+    }
+
+    return utils::error::ErrorCode::Failed;
+}
+
 void Cli::onTaskEvent(const QString &event, const QVariantMap &data)
 {
     if (event == QStringLiteral("state")) {
@@ -966,7 +987,7 @@ void Cli::interaction(const QString &interactionId,
         LogE("internal error: notify failed");
         action = "no";
     } else {
-        action = notifyReply->action.value();
+        action = notifyReply->action.value_or(std::string{ "no" });
     }
 
     // FIXME: if the notifier is a DummyNotifier, treat the action as yes.(for deepin-app-store)
@@ -990,8 +1011,8 @@ void Cli::interaction(const QString &interactionId,
       task->ReplyInteraction(interactionId, common::serialize::toQVariantMap(reply));
     dbusReply.waitForFinished();
     if (dbusReply.isError()) {
-        this->printer.printErr(
-          LINGLONG_ERRV(dbusReply.error().message().toStdString(), dbusReply.error().type()));
+        auto code = errorCodeFromDBus(dbusReply.error().type());
+        this->printer.printErr(LINGLONG_ERRV(dbusReply.error().message().toStdString(), code));
     }
 }
 
@@ -1092,16 +1113,8 @@ Cli::initializePeerModePackageManager()
         return LINGLONG_ERR("failed to prepare peer socket directory", std::move(socketDirRet));
     }
 
-    const auto socketDir = std::move(socketDirRet).value();
-    auto removePeerSocketDir = linglong::utils::finally::finally([&socketDir] {
-        std::error_code ec;
-        std::filesystem::remove_all(socketDir, ec);
-        if (ec) {
-            LogW("failed to remove peer socket directory {}: {}", socketDir.string(), ec.message());
-        }
-    });
-
-    const auto socketPath = socketDir / "package-manager.socket";
+    auto socketDir = std::move(*socketDirRet);
+    const auto socketPath = socketDir.path() / "package-manager.socket";
     const auto socketPathString = socketPath.string();
     const auto pkgManAddressString = "unix:path=" + socketPathString;
     auto started = QProcess::startDetached("sudo",
@@ -1222,7 +1235,9 @@ utils::error::Result<int> Cli::reuseContainer(const std::string &id,
         if (ioSetup->option.tty) {
             ioSetup->listenFd.reset();
         } else if (ioSetup->pipes) {
-            ioSetup->pipes->setupChildStdio();
+            if (!ioSetup->pipes->setupChildStdio()) {
+                _exit(EXIT_FAILURE);
+            }
         }
 
         auto reuseCommand = utils::BashCommandHelper::generateBashCommandBase();
@@ -1230,11 +1245,14 @@ utils::error::Result<int> Cli::reuseContainer(const std::string &id,
         auto result =
           ociCLI.exec(id, "/run/linglong/container-init", reuseCommand, ioSetup->option);
         if (!result) {
-            // TODO: modify ocppi to expose CommandFailedError::exitStatus()
-            // so that non-zero exit codes from reused commands are preserved
-            // instead of collapsed to EXIT_FAILURE.
             LogE("failed to exec container: {}", LINGLONG_ERRV(result));
-            _exit(EXIT_FAILURE);
+            try {
+                std::rethrow_exception(result.error());
+            } catch (const ocppi::cli::CommandFailedError &e) {
+                _exit(e.exitStatus());
+            } catch (...) {
+                _exit(EXIT_FAILURE);
+            }
         }
 
         _exit(EXIT_SUCCESS);
@@ -1294,7 +1312,7 @@ utils::error::Result<int> Cli::reuseContainer(const std::string &id,
             return LINGLONG_ERR(ret);
         }
     } else if (ioSetup->pipes) {
-        ioSetup->pipes->closeParentEnds();
+        ioSetup->pipes->closeChildEnds();
         masterOut.reset(ioSetup->pipes->stdinPipe->releaseWriteEnd());
         stdoutRead.reset(ioSetup->pipes->stdoutPipe->releaseReadEnd());
         stderrRead.reset(ioSetup->pipes->stderrPipe->releaseReadEnd());
@@ -1571,19 +1589,25 @@ int Cli::run(const RunOptions &options)
         return -1;
     }
 
-    auto loaded = linglong::utils::loadRuntimeConfig(options.appid, options.instance.value_or(""));
+    const auto instance = options.instance.value_or("");
+    auto loaded = linglong::utils::loadRuntimeConfig(options.appid, instance);
     if (!loaded) {
         this->printer.printErr(loaded.error());
         return -1;
     }
-    auto runtimeConfig = std::move(loaded).value();
-
     linglong::runtime::ResolveOptions opts;
-    auto resolveOptionsRes = opts.applyOptions(runtimeConfig, options);
-    if (!resolveOptionsRes) {
-        this->printer.printErr(resolveOptionsRes.error());
+    auto applied = opts.applyOptions(*loaded, options);
+    if (!applied) {
+        this->printer.printErr(applied.error());
         return -1;
     }
+    const auto generation = runtime::loadCdiDriverGeneration(common::dir::cdiDriverRuntimeDir);
+    auto devices = runtime::resolveCdiDevices(generation, *loaded, options);
+    if (!devices) {
+        this->printer.printErr(devices.error());
+        return -1;
+    }
+    opts.cdiDevices = std::move(*devices);
     if (options.debug) {
         opts.instance = makeDebugInstanceID();
     }
@@ -1787,7 +1811,7 @@ int Cli::run(const RunOptions &options)
         return *runRes;
     }
 
-    return this->runResolvedContext(*runContext, options, std::move(runtimeConfig));
+    return this->runResolvedContext(*runContext, options, std::move(*loaded));
 }
 
 int Cli::runWithContext(const RunOptions &options)
@@ -2007,7 +2031,13 @@ int Cli::enter(const EnterOptions &options)
     if (!result) {
         auto err = LINGLONG_ERRV(result);
         this->printer.printErr(err);
-        return -1;
+        try {
+            std::rethrow_exception(result.error());
+        } catch (const ocppi::cli::CommandFailedError &e) {
+            return e.exitStatus();
+        } catch (...) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -2467,7 +2497,7 @@ int Cli::prune()
     auto pendingReply = (*pkgMan)->Prune();
     auto result = runTaskSync(pendingReply, TaskType::Prune);
     if (!result) {
-        this->printer.printErr(result.error());
+        handleCommonError(result.error());
         return -1;
     }
 
@@ -2744,7 +2774,9 @@ int Cli::depends(const DependsOptions &options)
     std::vector<DependsNode> trees;
     for (const auto &appRef : appRefs) {
         runtime::RunContext runContext(**repo);
-        auto resolveResult = runContext.resolve(appRef);
+        runtime::ResolveOptions resolveOptions;
+        resolveOptions.resolveRuntimeEnvironment = false;
+        auto resolveResult = runContext.resolve(appRef, resolveOptions);
         if (!resolveResult) {
             this->printer.printErr(resolveResult.error());
             return -1;
@@ -2854,11 +2886,7 @@ int Cli::repo(CLI::App *app, const common::cli::RepoOptions &options)
         .setConfig = [this](const api::types::v1::RepoConfigV2 &cfg) -> utils::error::Result<void> {
             LINGLONG_TRACE("set repo config to package manager");
 
-            auto ret = this->setRepoConfig(common::serialize::toQVariantMap(cfg));
-            if (ret != 0) {
-                return LINGLONG_ERR("failed to set repo config");
-            }
-            return LINGLONG_OK;
+            return this->setRepoConfig(common::serialize::toQVariantMap(cfg));
         },
     };
 
@@ -2869,31 +2897,29 @@ int Cli::repo(CLI::App *app, const common::cli::RepoOptions &options)
                                                   this->printer.printRepoConfig(cfg);
                                               } });
     if (!ret) {
-        this->printer.printErr(ret.error());
+        handleCommonError(ret.error());
         return -1;
     }
 
     return 0;
 }
 
-int Cli::setRepoConfig(const QVariantMap &config)
+utils::error::Result<void> Cli::setRepoConfig(const QVariantMap &config)
 {
     LINGLONG_TRACE("set repo config");
 
     auto pkgMan = this->getPkgMan();
     if (!pkgMan) {
-        this->printer.printErr(pkgMan.error());
-        return -1;
+        return LINGLONG_ERR(pkgMan);
     }
 
     auto reply = (*pkgMan)->SetConfiguration(config);
     reply.waitForFinished();
     if (reply.isError()) {
-        auto err = LINGLONG_ERRV(reply.error().message().toStdString());
-        this->printer.printErr(err);
-        return -1;
+        auto code = errorCodeFromDBus(reply.error().type());
+        return LINGLONG_ERR(reply.error().message().toStdString(), code);
     }
-    return 0;
+    return LINGLONG_OK;
 }
 
 int Cli::info(const InfoOptions &options)
@@ -3337,6 +3363,67 @@ int Cli::inspect(CLI::App *app, const InspectOptions &options)
         }
     }
 
+    if (argsParseFunc("remote-info")) {
+        return this->remoteInfo(options);
+    }
+
+    return 0;
+}
+
+int Cli::remoteInfo(const InspectOptions &options)
+{
+    LINGLONG_TRACE("command inspect remote-info");
+
+    auto fuzzyRef = package::FuzzyReference::parse(options.appid);
+    if (!fuzzyRef) {
+        this->printer.printErr(fuzzyRef.error());
+        return -1;
+    }
+
+    auto repo = this->getRepo();
+    if (!repo) {
+        this->printer.printErr(repo.error());
+        return -1;
+    }
+
+    std::optional<api::types::v1::Repo> specifiedRepo;
+    if (options.repo) {
+        auto result = (*repo)->getRepoByAlias(*options.repo);
+        if (!result) {
+            this->printer.printErr(LINGLONG_ERRV(fmt::format("repo {} not found", *options.repo)));
+            return -1;
+        }
+        specifiedRepo = std::move(result).value();
+    }
+
+    auto candidates = (*repo)->matchRemoteByPriority(*fuzzyRef, specifiedRepo);
+    if (!candidates) {
+        this->printer.printErr(candidates.error());
+        return -1;
+    }
+
+    auto target = candidates->getLatestPackage();
+    if (!target) {
+        this->printer.printErr(LINGLONG_ERRV("Cannot find such application from remote."));
+        return -1;
+    }
+
+    auto reference = package::Reference::fromPackageInfo(target->second.get());
+    if (!reference) {
+        this->printer.printErr(reference.error());
+        return -1;
+    }
+
+    auto info = (*repo)->fetchRemotePackageInfo(package::ReferenceWithRepo{
+      .repo = target->first.get(),
+      .reference = std::move(reference).value(),
+    });
+    if (!info) {
+        this->printer.printErr(info.error());
+        return -1;
+    }
+
+    this->printer.printPackage(*info);
     return 0;
 }
 
@@ -3701,6 +3788,23 @@ bool Cli::handleSearchResult(const QVariantMap &result, const SearchOptions &opt
     }
     if (!options.showAllVersion) {
         filterPackageInfosByVersion(allPackages);
+    }
+
+    // 搜索结果排序, 优先级为 repo > id > channel > module > version, 高版本在前
+    for (auto &[repo, packages] : allPackages) {
+        std::stable_sort(packages.begin(), packages.end(), [](const auto &lhs, const auto &rhs) {
+            if (lhs.id != rhs.id) {
+                return lhs.id < rhs.id;
+            }
+            if (lhs.channel != rhs.channel) {
+                return lhs.channel < rhs.channel;
+            }
+            if (lhs.packageInfoV2Module != rhs.packageInfoV2Module) {
+                return lhs.packageInfoV2Module < rhs.packageInfoV2Module;
+            }
+
+            return package::versionLess(rhs.version, lhs.version);
+        });
     }
 
     this->printer.printSearchResult(std::move(allPackages));

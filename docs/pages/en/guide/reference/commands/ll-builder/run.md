@@ -15,6 +15,8 @@ ll-builder-run - Run the built application
 
 The `ll-builder run` command reads the runtime environment information related to the program based on the configuration file, constructs a container environment, and executes the program in the container without installation.
 
+`ll-builder run` uses only the built-in default D-Bus policy, project `permissions.dbus`, and extension `permissions.dbus`. It does not read the system-level or user-level runtime configuration (`RuntimeConfigure`, including `dbus`, `env`, `mounts`, and so on) used by `ll-cli run`; helper containers used internally by `ll-builder` likewise do not read this runtime configuration. Because `xdg-dbus-proxy` is disabled by default and `ll-builder run` cannot enable it through runtime configuration, `ll-builder run` directly mounts the host's real buses by default. See [ll-cli runtime configuration](../../../extra/runtime_config.md) for the differences between `ll-builder run` and `ll-cli run`.
+
 ## OPTIONS
 
 **-h, --help**

@@ -19,6 +19,7 @@
 #include "linglong/api/types/v1/helper.hpp"
 
 #include "linglong/api/types/v1/ApplicationConfigurationPermissionsBind.hpp"
+#include "linglong/api/types/v1/ApplicationDBusPermissions.hpp"
 #include "linglong/api/types/v1/ApplicationConfigurationPermissionsInnerBind.hpp"
 #include "linglong/api/types/v1/XdgDirectoryPermission.hpp"
 
@@ -37,6 +38,7 @@ using nlohmann::json;
 */
 struct ApplicationConfigurationPermissions {
 std::optional<std::vector<ApplicationConfigurationPermissionsBind>> binds;
+std::optional<ApplicationDBusPermissions> dbus;
 /**
 * inner binds of container
 */

@@ -13,6 +13,9 @@
 #include "ocppi/runtime/config/types/Mount.hpp"
 
 #include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -32,6 +35,27 @@ struct AtSpiMountOption
 {
     std::filesystem::path hostSocketPath;
 };
+
+enum class DBusBusMountMode {
+    None,
+    Direct,
+    Proxy,
+};
+
+struct DBusBusMountOption
+{
+    DBusBusMountMode mode{ DBusBusMountMode::Direct };
+    std::string address;
+    std::filesystem::path proxySocket;
+};
+
+struct DBusIPCMountOption
+{
+    DBusBusMountOption session;
+    DBusBusMountOption system;
+};
+
+std::optional<std::filesystem::path> findDBusUnixSocketPath(std::string_view address) noexcept;
 
 enum class ANNOTATION {
     APPID,
@@ -141,6 +165,7 @@ public:
     ContainerCfgBuilder &enablePrivateDir() noexcept;
     ContainerCfgBuilder &mapPrivate(std::string containerPath, bool isDir) noexcept;
     ContainerCfgBuilder &bindIPC() noexcept;
+    ContainerCfgBuilder &enableDBusIPC(DBusIPCMountOption option) noexcept;
     ContainerCfgBuilder &enableLDConf() noexcept;
     ContainerCfgBuilder &enableLDCache() noexcept;
 
@@ -302,6 +327,7 @@ private:
     std::optional<std::vector<ocppi::runtime::config::types::Mount>> removableStorageMounts;
     std::optional<std::vector<ocppi::runtime::config::types::Mount>> hostRootMount;
     std::optional<std::vector<ocppi::runtime::config::types::Mount>> ipcMount;
+    std::optional<DBusIPCMountOption> dbusIPCOption;
     std::optional<std::vector<ocppi::runtime::config::types::Mount>> displayMount;
     std::optional<std::vector<ocppi::runtime::config::types::Mount>> timeZoneMount;
     std::optional<std::vector<ocppi::runtime::config::types::Mount>> networkConfMount;

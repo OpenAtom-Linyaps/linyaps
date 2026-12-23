@@ -33,6 +33,7 @@
 #include "linglong/package/version.h"
 #include "linglong/runtime/cdi_config.h"
 #include "linglong/runtime/container_builder.h"
+#include "linglong/runtime/dbus_policy.h"
 #include "linglong/runtime/run_context.h"
 #include "linglong/utils/bash_command_helper.h"
 #include "linglong/utils/error/error.h"
@@ -962,6 +963,45 @@ void Cli::interaction(const QString &interactionId,
         LogE("invalid interaction request: {}", msg.error());
         req.body = "invalid interaction request";
     } else {
+        auto renderDBusPermissions = [&]() {
+            auto formatBusPolicy =
+              [](const QString &busLabel,
+                 const std::optional<api::types::v1::ApplicationDBusPolicy> &policy) {
+                  QStringList lines;
+                  if (!policy) {
+                      return lines;
+                  }
+                  auto append =
+                    [&lines, &busLabel](const char *category,
+                                        const std::optional<std::vector<std::string>> &entries) {
+                        if (!entries) {
+                            return;
+                        }
+                        for (const auto &entry : *entries) {
+                            lines << QStringLiteral("  %1 %2: %3")
+                                       .arg(busLabel,
+                                            QString::fromLatin1(category),
+                                            QString::fromStdString(entry));
+                        }
+                    };
+                  append("see", policy->see);
+                  append("talk", policy->talk);
+                  append("own", policy->own);
+                  append("call", policy->call);
+                  append("broadcast", policy->broadcast);
+                  return lines;
+              };
+
+            QStringList body;
+            body << QStringLiteral("Application %1 requests the following D-Bus permissions:")
+                      .arg(QString::fromStdString(msg->permissions->appID));
+            body += formatBusPolicy(QStringLiteral("session"), msg->permissions->dbus->session);
+            body += formatBusPolicy(QStringLiteral("system"), msg->permissions->dbus->system);
+            body << QStringLiteral("Do you want to allow these permissions?");
+            req.summary = "Application requests D-Bus permissions";
+            req.body = body.join('\n').toStdString();
+        };
+
         switch (messageType) {
         case api::types::v1::InteractionMessageType::Upgrade: {
             auto tips =
@@ -970,8 +1010,17 @@ void Cli::interaction(const QString &interactionId,
                 .arg(QString::fromStdString(msg->localRef), QString::fromStdString(msg->remoteRef));
             req.body = tips.toStdString();
         } break;
+        case api::types::v1::InteractionMessageType::Install: {
+            // D-Bus permission confirmations are sent using the Install message type;
+            // route them by the permissions payload rather than the Install semantics.
+            if (msg->permissions && msg->permissions->dbus
+                && runtime::hasAnyDBusPermission(msg->permissions->dbus)) {
+                renderDBusPermissions();
+            } else {
+                req.body = "unknown interaction type";
+            }
+        } break;
         case api::types::v1::InteractionMessageType::Downgrade:
-        case api::types::v1::InteractionMessageType::Install:
         case api::types::v1::InteractionMessageType::Uninstall:
             [[fallthrough]];
         case api::types::v1::InteractionMessageType::Unknown:
@@ -1560,6 +1609,385 @@ utils::error::Result<int> Cli::reuseContainer(const std::string &id,
     return childExitCode >= 0 ? childExitCode + 1 : -1;
 }
 
+bool DBusRunOptions::hasPolicyOptions() const noexcept
+{
+    return verbose.has_value() || enableProxy.has_value() || disableProxy.has_value()
+      || sessionPolicy.has_value() || systemPolicy.has_value();
+}
+
+bool RunOptions::hasDBusPolicyOptions() const noexcept
+{
+    return dbus.hasPolicyOptions();
+}
+
+namespace {
+
+bool hasBadDBusPolicyChars(std::string_view value) noexcept
+{
+    for (unsigned char ch : value) {
+        if (ch <= 0x20 || ch == 0x7F) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string_view> splitDBusCommaList(std::string_view value)
+{
+    std::vector<std::string_view> parts;
+    std::size_t start = 0;
+    while (start <= value.size()) {
+        auto pos = value.find(',', start);
+        if (pos == std::string_view::npos) {
+            parts.push_back(value.substr(start));
+            break;
+        }
+        parts.push_back(value.substr(start, pos - start));
+        start = pos + 1;
+    }
+    return parts;
+}
+
+bool persistentDBusProxyEnabled(
+  const std::optional<api::types::v1::RuntimeConfigure> &runtimeConfig, bool session) noexcept
+{
+    if (!runtimeConfig || !runtimeConfig->dbus) {
+        return false;
+    }
+    const auto &policy = session ? runtimeConfig->dbus->session : runtimeConfig->dbus->system;
+    return policy && policy->enabled.value_or(false);
+}
+
+struct EffectiveDBusRunOptions
+{
+    DBusCliPolicy session;
+    DBusCliPolicy system;
+    std::optional<bool> verbose;
+    std::optional<bool> sessionEnabledOverride;
+    std::optional<bool> systemEnabledOverride;
+    bool sessionProxyEnabled{ false };
+    bool systemProxyEnabled{ false };
+};
+
+utils::error::Result<EffectiveDBusRunOptions>
+filterDBusRunOptions(const DBusRunOptions &input,
+                     const std::optional<api::types::v1::RuntimeConfigure> &runtimeConfig,
+                     bool warn = true)
+{
+    LINGLONG_TRACE("filter D-Bus run options");
+
+    DBusProxyBusSelection enable{};
+    if (input.enableProxy) {
+        auto parsed = parseDBusProxyBusList(*input.enableProxy);
+        if (!parsed) {
+            return LINGLONG_ERR(parsed);
+        }
+        enable = *parsed;
+    }
+
+    DBusProxyBusSelection disable{};
+    if (input.disableProxy) {
+        auto parsed = parseDBusProxyBusList(*input.disableProxy);
+        if (!parsed) {
+            return LINGLONG_ERR(parsed);
+        }
+        disable = *parsed;
+    }
+
+    if ((enable.session && disable.session) || (enable.system && disable.system)) {
+        return LINGLONG_ERR("a D-Bus proxy bus cannot be both enabled and disabled");
+    }
+
+    EffectiveDBusRunOptions result;
+    if (enable.session) {
+        result.sessionEnabledOverride = true;
+    } else if (disable.session) {
+        result.sessionEnabledOverride = false;
+    }
+    if (enable.system) {
+        result.systemEnabledOverride = true;
+    } else if (disable.system) {
+        result.systemEnabledOverride = false;
+    }
+
+    result.sessionProxyEnabled =
+      result.sessionEnabledOverride.value_or(persistentDBusProxyEnabled(runtimeConfig, true));
+    result.systemProxyEnabled =
+      result.systemEnabledOverride.value_or(persistentDBusProxyEnabled(runtimeConfig, false));
+
+    const bool hasPolicyOptions = input.sessionPolicy.has_value() || input.systemPolicy.has_value();
+    if (!result.sessionProxyEnabled && !result.systemProxyEnabled) {
+        if (warn && (hasPolicyOptions || input.verbose.has_value())) {
+            LogW("D-Bus proxy is disabled; ignoring specified D-Bus options");
+        }
+        return result;
+    }
+
+    if (input.sessionPolicy) {
+        if (!result.sessionProxyEnabled) {
+            if (warn) {
+                LogW("D-Bus session proxy is disabled; ignoring session D-Bus options");
+            }
+        } else {
+            auto parsed = parseDBusBusPolicy(*input.sessionPolicy);
+            if (!parsed) {
+                return LINGLONG_ERR(parsed);
+            }
+            result.session = std::move(*parsed);
+        }
+    }
+
+    if (input.systemPolicy) {
+        if (!result.systemProxyEnabled) {
+            if (warn) {
+                LogW("D-Bus system proxy is disabled; ignoring system D-Bus options");
+            }
+        } else {
+            auto parsed = parseDBusBusPolicy(*input.systemPolicy);
+            if (!parsed) {
+                return LINGLONG_ERR(parsed);
+            }
+            result.system = std::move(*parsed);
+        }
+    }
+
+    if (input.verbose) {
+        result.verbose = input.verbose;
+    }
+
+    return result;
+}
+
+utils::error::Result<runtime::ResolvedDBusPolicy>
+resolveRunDBusPolicy(runtime::RunContext &runContext,
+                     const std::optional<api::types::v1::RuntimeConfigure> &runtimeConfig,
+                     const EffectiveDBusRunOptions &dbusOptions)
+{
+    LINGLONG_TRACE("resolve run D-Bus policy");
+    if (!dbusOptions.sessionProxyEnabled && !dbusOptions.systemProxyEnabled) {
+        return runtime::ResolvedDBusPolicy{};
+    }
+
+    runtime::DBusPolicyOverrides dbusOverrides;
+    dbusOverrides.sessionEnabled = dbusOptions.sessionEnabledOverride;
+    dbusOverrides.systemEnabled = dbusOptions.systemEnabledOverride;
+    if (dbusOptions.verbose.has_value()) {
+        if (dbusOptions.sessionProxyEnabled) {
+            dbusOverrides.session.verbose = dbusOptions.verbose;
+        }
+        if (dbusOptions.systemProxyEnabled) {
+            dbusOverrides.system.verbose = dbusOptions.verbose;
+        }
+    }
+    dbusOverrides.session.see = dbusOptions.session.see;
+    dbusOverrides.session.talk = dbusOptions.session.talk;
+    dbusOverrides.session.own = dbusOptions.session.own;
+    dbusOverrides.session.call = dbusOptions.session.call;
+    dbusOverrides.session.broadcast = dbusOptions.session.broadcast;
+    dbusOverrides.session.denySee = dbusOptions.session.denySee;
+    dbusOverrides.session.denyTalk = dbusOptions.session.denyTalk;
+    dbusOverrides.session.denyOwn = dbusOptions.session.denyOwn;
+    dbusOverrides.session.denyCall = dbusOptions.session.denyCall;
+    dbusOverrides.session.denyBroadcast = dbusOptions.session.denyBroadcast;
+    dbusOverrides.system.see = dbusOptions.system.see;
+    dbusOverrides.system.talk = dbusOptions.system.talk;
+    dbusOverrides.system.own = dbusOptions.system.own;
+    dbusOverrides.system.call = dbusOptions.system.call;
+    dbusOverrides.system.broadcast = dbusOptions.system.broadcast;
+    dbusOverrides.system.denySee = dbusOptions.system.denySee;
+    dbusOverrides.system.denyTalk = dbusOptions.system.denyTalk;
+    dbusOverrides.system.denyOwn = dbusOptions.system.denyOwn;
+    dbusOverrides.system.denyCall = dbusOptions.system.denyCall;
+    dbusOverrides.system.denyBroadcast = dbusOptions.system.denyBroadcast;
+
+    std::optional<api::types::v1::ApplicationDBusPermissions> appDBusPermissions;
+    const auto &appLayer = runContext.getAppLayer();
+    if (appLayer) {
+        const auto &permissions = appLayer->getCachedItem().info.permissions;
+        if (permissions && permissions->dbus) {
+            appDBusPermissions = permissions->dbus;
+        }
+    }
+    std::vector<api::types::v1::ApplicationDBusPermissions> extensionDBusPermissions;
+    for (const auto &extension : runContext.getExtensionLayers()) {
+        const auto &permissions = extension.getCachedItem().info.permissions;
+        if (permissions && permissions->dbus) {
+            extensionDBusPermissions.push_back(*permissions->dbus);
+        }
+    }
+    auto resolvedDBusPolicy = runtime::resolveDBusPolicy(runContext.getTargetID(),
+                                                         appDBusPermissions,
+                                                         extensionDBusPermissions,
+                                                         runtimeConfig,
+                                                         dbusOverrides);
+    if (!resolvedDBusPolicy) {
+        return LINGLONG_ERR(resolvedDBusPolicy);
+    }
+    return std::move(resolvedDBusPolicy).value();
+}
+
+} // namespace
+
+utils::error::Result<DBusProxyBusSelection> parseDBusProxyBusList(std::string_view value)
+{
+    LINGLONG_TRACE("parse D-Bus proxy bus list");
+
+    if (value.empty()) {
+        return LINGLONG_ERR("D-Bus proxy bus list cannot be empty");
+    }
+
+    DBusProxyBusSelection result;
+    for (auto entry : splitDBusCommaList(value)) {
+        if (entry.empty()) {
+            return LINGLONG_ERR("D-Bus proxy bus list contains an empty entry");
+        }
+        if (entry == "session") {
+            result.session = true;
+        } else if (entry == "system") {
+            result.system = true;
+        } else {
+            return LINGLONG_ERR(
+              fmt::format("invalid D-Bus bus '{}', expected 'session' or 'system'", entry));
+        }
+    }
+    return result;
+}
+
+utils::error::Result<DBusCliPolicy> parseDBusBusPolicy(std::string_view value)
+{
+    LINGLONG_TRACE("parse D-Bus bus policy");
+
+    if (value.empty()) {
+        return LINGLONG_ERR("D-Bus bus policy cannot be empty");
+    }
+
+    auto validateName = [&](std::string_view entry) -> utils::error::Result<void> {
+        if (entry.empty() || hasBadDBusPolicyChars(entry)) {
+            return LINGLONG_ERR(fmt::format("invalid D-Bus name '{}'", entry));
+        }
+        return LINGLONG_OK;
+    };
+    auto validateRule = [&](std::string_view entry) -> utils::error::Result<void> {
+        auto pos = entry.find('=');
+        if (pos == std::string_view::npos || pos == 0 || pos + 1 >= entry.size()
+            || hasBadDBusPolicyChars(entry)) {
+            return LINGLONG_ERR(fmt::format("invalid D-Bus rule '{}', expected NAME=RULE", entry));
+        }
+        return LINGLONG_OK;
+    };
+
+    DBusCliPolicy policy;
+    for (auto entry : splitDBusCommaList(value)) {
+        if (entry.empty()) {
+            return LINGLONG_ERR("D-Bus bus policy contains an empty entry");
+        }
+
+        auto colon = entry.find(':');
+        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= entry.size()) {
+            return LINGLONG_ERR(
+              fmt::format("invalid D-Bus policy entry '{}', expected ACTION:VALUE", entry));
+        }
+
+        auto action = entry.substr(0, colon);
+        auto policyValue = entry.substr(colon + 1);
+
+        if (action == "see" || action == "talk" || action == "own") {
+            auto validation = validateName(policyValue);
+            if (!validation) {
+                return LINGLONG_ERR(validation);
+            }
+            if (action == "see") {
+                policy.see.emplace_back(policyValue);
+            } else if (action == "talk") {
+                policy.talk.emplace_back(policyValue);
+            } else {
+                policy.own.emplace_back(policyValue);
+            }
+            continue;
+        }
+
+        if (action == "call" || action == "broadcast") {
+            auto validation = validateRule(policyValue);
+            if (!validation) {
+                return LINGLONG_ERR(validation);
+            }
+            if (action == "call") {
+                policy.call.emplace_back(policyValue);
+            } else {
+                policy.broadcast.emplace_back(policyValue);
+            }
+            continue;
+        }
+
+        if (action == "deny") {
+            auto denyValue = [&](std::string_view prefix,
+                                 std::string_view target,
+                                 bool isRule,
+                                 std::vector<std::string> &dst) -> utils::error::Result<bool> {
+                if (target.size() <= prefix.size() || target.substr(0, prefix.size()) != prefix) {
+                    return false;
+                }
+                auto rest = target.substr(prefix.size());
+                auto validation = isRule ? validateRule(rest) : validateName(rest);
+                if (!validation) {
+                    return LINGLONG_ERR(validation);
+                }
+                dst.emplace_back(rest);
+                return true;
+            };
+
+            auto handled = denyValue("see:", policyValue, false, policy.denySee);
+            if (!handled) {
+                return LINGLONG_ERR(handled);
+            }
+            if (*handled) {
+                continue;
+            }
+            handled = denyValue("talk:", policyValue, false, policy.denyTalk);
+            if (!handled) {
+                return LINGLONG_ERR(handled);
+            }
+            if (*handled) {
+                continue;
+            }
+            handled = denyValue("own:", policyValue, false, policy.denyOwn);
+            if (!handled) {
+                return LINGLONG_ERR(handled);
+            }
+            if (*handled) {
+                continue;
+            }
+            handled = denyValue("call:", policyValue, true, policy.denyCall);
+            if (!handled) {
+                return LINGLONG_ERR(handled);
+            }
+            if (*handled) {
+                continue;
+            }
+            handled = denyValue("broadcast:", policyValue, true, policy.denyBroadcast);
+            if (!handled) {
+                return LINGLONG_ERR(handled);
+            }
+            if (*handled) {
+                continue;
+            }
+
+            auto validation = validateName(policyValue);
+            if (!validation) {
+                return LINGLONG_ERR(validation);
+            }
+            policy.denySee.emplace_back(policyValue);
+            policy.denyTalk.emplace_back(policyValue);
+            policy.denyOwn.emplace_back(policyValue);
+            continue;
+        }
+
+        return LINGLONG_ERR(fmt::format("unknown D-Bus policy action '{}'", action));
+    }
+
+    return policy;
+}
+
 int Cli::run(const RunOptions &options)
 {
     LINGLONG_TRACE("command run");
@@ -1589,18 +2017,30 @@ int Cli::run(const RunOptions &options)
         return -1;
     }
 
-    const auto instance = options.instance.value_or("");
-    auto loaded = linglong::utils::loadRuntimeConfig(options.appid, instance);
+    auto loaded = linglong::utils::loadRuntimeConfig(options.appid, options.instance.value_or(""));
     if (!loaded) {
         this->printer.printErr(loaded.error());
         return -1;
     }
+
+    auto dbusOptions = filterDBusRunOptions(options.dbus, *loaded);
+    if (!dbusOptions) {
+        this->printer.printErr(dbusOptions.error());
+        return -1;
+    }
+
+    std::optional<std::string> effectiveInstance = options.instance;
+    if (options.debug) {
+        effectiveInstance = makeDebugInstanceID();
+    }
+
     linglong::runtime::ResolveOptions opts;
     auto applied = opts.applyOptions(*loaded, options);
     if (!applied) {
         this->printer.printErr(applied.error());
         return -1;
     }
+    opts.instance = effectiveInstance;
     const auto generation = runtime::loadCdiDriverGeneration(common::dir::cdiDriverRuntimeDir);
     auto devices = runtime::resolveCdiDevices(generation, *loaded, options);
     if (!devices) {
@@ -1608,9 +2048,6 @@ int Cli::run(const RunOptions &options)
         return -1;
     }
     opts.cdiDevices = std::move(*devices);
-    if (options.debug) {
-        opts.instance = makeDebugInstanceID();
-    }
 
     bool nvidiaCdiFound = false;
     if (opts.cdiDevices) {
@@ -1652,6 +2089,13 @@ int Cli::run(const RunOptions &options)
             return -1;
         }
     }
+
+    auto resolvedDBusPolicy = resolveRunDBusPolicy(*runContext, *loaded, *dbusOptions);
+    if (!resolvedDBusPolicy) {
+        this->printer.printErr(resolvedDBusPolicy.error());
+        return -1;
+    }
+    runContext->setDBusPolicy(runtime::toDBusProxyConfig(*resolvedDBusPolicy));
 
     auto runContextCfg = runContext->getConfig();
     LogD("RunContext Config:\n{}", nlohmann::json(runContextCfg).dump());
@@ -1811,7 +2255,10 @@ int Cli::run(const RunOptions &options)
         return *runRes;
     }
 
-    return this->runResolvedContext(*runContext, options, std::move(*loaded));
+    return this->runResolvedContext(*runContext,
+                                    options,
+                                    std::move(*loaded),
+                                    std::move(*resolvedDBusPolicy));
 }
 
 int Cli::runWithContext(const RunOptions &options)
@@ -1820,6 +2267,15 @@ int Cli::runWithContext(const RunOptions &options)
 
     if (!options.runContext) {
         this->printer.printErr(LINGLONG_ERRV("run context is required"));
+        return -1;
+    }
+
+    api::types::v1::RunContextConfig cfg;
+    try {
+        cfg = nlohmann::json::parse(*options.runContext).get<api::types::v1::RunContextConfig>();
+    } catch (const std::exception &e) {
+        this->printer.printErr(
+          LINGLONG_ERRV(fmt::format("failed to parse run context: {}", e.what())));
         return -1;
     }
 
@@ -1837,21 +2293,28 @@ int Cli::runWithContext(const RunOptions &options)
     }
 
     runtime::RunContext runContext(**repo);
-    try {
-        auto cfg =
-          nlohmann::json::parse(*options.runContext).get<api::types::v1::RunContextConfig>();
-        auto res = runContext.resolve(cfg);
-        if (!res) {
-            this->printer.printErr(res.error());
-            return -1;
-        }
-    } catch (const std::exception &e) {
-        this->printer.printErr(
-          LINGLONG_ERRV(fmt::format("failed to parse run context: {}", e.what())));
+    auto res = runContext.resolve(cfg);
+    if (!res) {
+        this->printer.printErr(res.error());
         return -1;
     }
 
-    return this->runResolvedContext(runContext, options, std::move(runtimeConfig));
+    auto dbusOptions = filterDBusRunOptions(options.dbus, runtimeConfig, false);
+    if (!dbusOptions) {
+        this->printer.printErr(dbusOptions.error());
+        return -1;
+    }
+    auto resolvedDBusPolicy = resolveRunDBusPolicy(runContext, runtimeConfig, *dbusOptions);
+    if (!resolvedDBusPolicy) {
+        this->printer.printErr(resolvedDBusPolicy.error());
+        return -1;
+    }
+    runContext.setDBusPolicy(runtime::toDBusProxyConfig(*resolvedDBusPolicy));
+
+    return this->runResolvedContext(runContext,
+                                    options,
+                                    std::move(runtimeConfig),
+                                    std::move(*resolvedDBusPolicy));
 }
 
 utils::error::Result<void> Cli::ensureBaseDevelopModule(runtime::RunContext &runContext)
@@ -1887,9 +2350,17 @@ utils::error::Result<void> Cli::ensureBaseDevelopModule(runtime::RunContext &run
 
 int Cli::runResolvedContext(runtime::RunContext &runContext,
                             const RunOptions &options,
-                            std::optional<api::types::v1::RuntimeConfigure> runtimeConfig)
+                            std::optional<api::types::v1::RuntimeConfigure> runtimeConfig,
+                            std::optional<runtime::ResolvedDBusPolicy> resolvedDBusPolicy)
 {
     LINGLONG_TRACE("run resolved context");
+
+    auto dbusOptions =
+      filterDBusRunOptions(options.dbus, runtimeConfig, !options.runContext.has_value());
+    if (!dbusOptions) {
+        this->printer.printErr(dbusOptions.error());
+        return -1;
+    }
 
     auto targetItem = runContext.getCachedTargetItem();
     if (!targetItem) {
@@ -1930,6 +2401,18 @@ int Cli::runResolvedContext(runtime::RunContext &runContext,
     if (!res) {
         this->printer.printErr(res.error());
         return -1;
+    }
+
+    if (!resolvedDBusPolicy) {
+        auto policy = resolveRunDBusPolicy(runContext, runtimeConfig, *dbusOptions);
+        if (!policy) {
+            this->printer.printErr(policy.error());
+            return -1;
+        }
+        resolvedDBusPolicy = std::move(*policy);
+    }
+    if (resolvedDBusPolicy->session.enabled || resolvedDBusPolicy->system.enabled) {
+        runOptions.dbusPolicy = std::move(*resolvedDBusPolicy);
     }
 
     const auto &appid = runContext.getTargetID();

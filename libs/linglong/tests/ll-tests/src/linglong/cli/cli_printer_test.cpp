@@ -192,8 +192,18 @@ TEST(CLIPrinter, PrintContainers)
     linglong::cli::CLIPrinter printer;
     printer.printContainers(std::vector<CliContainer>{ c1 });
     auto out = capture.str();
+    EXPECT_THAT(out, ::testing::HasSubstr("App"));
+    EXPECT_THAT(out, ::testing::HasSubstr("ContainerID"));
+    EXPECT_THAT(out, ::testing::HasSubstr("Pid"));
+    EXPECT_THAT(out, ::testing::Not(::testing::HasSubstr("Instance")));
     EXPECT_THAT(out, ::testing::HasSubstr("abcdef123456"));
     EXPECT_THAT(out, ::testing::HasSubstr("1234"));
+    auto containerLine = out.substr(out.find("abcdef123456"));
+    while (!containerLine.empty()
+           && (containerLine.back() == '\n' || containerLine.back() == ' ')) {
+        containerLine.pop_back();
+    }
+    EXPECT_THAT(containerLine, ::testing::EndsWith("1234"));
 }
 
 TEST(CLIPrinter, PrintRepoConfig)
@@ -487,6 +497,7 @@ TEST_F(JSONPrinterTest, PrintContainers)
     CaptureStdout capture;
     printer.printContainers(std::vector<CliContainer>{ c1 });
     EXPECT_THAT(capture.str(), ::testing::HasSubstr("abcdef123456"));
+    EXPECT_THAT(capture.str(), ::testing::Not(::testing::HasSubstr("instance")));
 }
 
 TEST_F(JSONPrinterTest, PrintRepoConfig)

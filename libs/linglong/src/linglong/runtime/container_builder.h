@@ -10,6 +10,7 @@
 #include "linglong/api/types/v1/RuntimeConfigure.hpp"
 #include "linglong/oci-cfg-generators/container_cfg_builder.h"
 #include "linglong/runtime/container.h"
+#include "linglong/runtime/dbus_policy.h"
 #include "linglong/runtime/security_context.h"
 #include "linglong/utils/error/error.h"
 #include "ocppi/cli/CLI.hpp"
@@ -70,8 +71,10 @@ struct RunContainerOptions
     [[nodiscard]] auto isAtSpiSocketMountEnabled() const noexcept -> bool;
     [[nodiscard]] auto isPrivileged() const noexcept -> bool;
     [[nodiscard]] auto shouldUsePrivilegedMode(uid_t uid) const noexcept -> bool;
+    [[nodiscard]] auto getDBusPolicy() const noexcept -> const std::optional<ResolvedDBusPolicy> &;
 
     CommonContainerOptions common;
+    std::optional<ResolvedDBusPolicy> dbusPolicy;
 
     std::string lockName;
     bool disableXdp{ false };

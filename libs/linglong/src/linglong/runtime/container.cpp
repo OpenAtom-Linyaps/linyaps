@@ -11,6 +11,7 @@
 #include "linglong/common/error.h"
 #include "linglong/common/socket.h"
 #include "linglong/runtime/container_builder.h"
+#include "linglong/runtime/dbus_proxy.h"
 #include "linglong/runtime/overlayfs_driver.h"
 #include "linglong/runtime/run_context.h"
 #include "linglong/utils/bash_command_helper.h"
@@ -218,6 +219,11 @@ auto ContainerContext::getContainerID() const -> const std::string &
     return this->containerID;
 }
 
+void ContainerContext::addDBusProxy(std::unique_ptr<DBusProxy> proxy)
+{
+    this->dbusProxies.emplace_back(std::move(proxy));
+}
+
 auto ContainerContext::getBundleDir() const -> const std::filesystem::path &
 {
     return this->bundleDir;
@@ -265,6 +271,8 @@ auto ContainerContext::genLdConf(const std::string &ldConf, bool overlayEnabled)
 
 ContainerContext::~ContainerContext()
 {
+    this->dbusProxies.clear();
+
     if (this->overlayFS) {
         this->overlayFS->unmount();
     }

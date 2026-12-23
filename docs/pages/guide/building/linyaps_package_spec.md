@@ -743,6 +743,53 @@ info.json是玲珑定义的应用描述文件。该文件由构建工具自动�
 
 `version`：应用版本，其格式应满足应用版本号一节所述要求。
 
+#### permissions 字段（D-Bus 权限）
+
+`info.json` 可以包含可选的 `permissions` 对象，用于声明应用需要的额外权限。`linglong.yaml` 顶层的 `permissions` 会在构建时写入 `info.json`，其中 D-Bus 权限位于 `permissions.dbus`：
+
+```yaml
+permissions:
+  dbus:
+    session:
+      see:
+        - org.freedesktop.Notifications
+      talk:
+        - org.freedesktop.portal.Desktop
+      own:
+        - org.example.demo
+      call:
+        - org.freedesktop.DBus=org.freedesktop.DBus.Peer.Ping
+      broadcast:
+        - org.freedesktop.Notifications=member=ActionInvoked
+    system:
+      talk:
+        - org.freedesktop.NetworkManager
+```
+
+对应的 `info.json` 使用相同字段名，例如：
+
+```json
+{
+  "permissions": {
+    "dbus": {
+      "session": {
+        "talk": [
+          "org.freedesktop.portal.Desktop"
+        ]
+      }
+    }
+  }
+}
+```
+
+`permissions.dbus` 支持 `session` 和 `system` 两个可选对象，每个对象只能包含 `see`、`talk`、`own`、`call`、`broadcast` 五个字符串数组，用于声明授权。应用声明不能包含 `enabled`、`strict`、`filter`、`verbose`、`address`、`deny` 或 `extra_args` 等运行配置字段；最终生效策略还会与系统/用户运行时配置及命令行选项合并，详见 [ll-cli 运行时配置](../extra/runtime_config.md)。
+
+声明条目在构建和安装时都会校验：条目不能为空，不能包含空白或控制字符；`call` 与 `broadcast` 条目必须是 `NAME=RULE` 形式，且首个 `=` 两侧均不能为空。校验失败会拒绝构建或安装。
+
+安装包含 D-Bus 权限的应用时，玲珑包管理器会在真正导入层文件之前请求用户确认：首次安装且任一 D-Bus 授权集合非空时提示全部权限；升级时只比较新旧版本的权限集合，仅当存在新增条目时提示新增部分，权限缩减或未变化时不提示。拒绝确认会取消本次安装或升级任务，不导入任何层文件，也不执行安装后钩子。`ll-cli install` 等命令传入 `-y` 时自动接受权限确认；当前 `ll-cli upgrade` 尚无 `-y` 选项，遇到新增 D-Bus 权限时会请求确认。用户接受结果不会持久化，后续安装或升级仍会重新计算并提示新增权限。
+
+D-Bus 权限确认复用 `Install` 交互消息并用载荷区分具体请求。旧版 `ll-cli` 收到该确认时会显示 `unknown interaction type`，但 yes/no 选择仍然生效；建议升级 `ll-cli` 以查看权限明细后再决定是否确认。
+
 #### entries 目录
 
 该目录用于共享应用配置文件给宿主机（桌面环境），该目录下通常有如下子目录：

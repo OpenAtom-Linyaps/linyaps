@@ -20,6 +20,8 @@
 
 #include "linglong/api/types/v1/ApplicationConfiguration.hpp"
 #include "linglong/api/types/v1/ApplicationConfigurationPermissions.hpp"
+#include "linglong/api/types/v1/ApplicationDBusPermissions.hpp"
+#include "linglong/api/types/v1/ApplicationDBusPolicy.hpp"
 #include "linglong/api/types/v1/ApplicationPermissionsRequest.hpp"
 #include "linglong/api/types/v1/BuilderConfig.hpp"
 #include "linglong/api/types/v1/BuilderProject.hpp"
@@ -35,6 +37,9 @@
 #include "linglong/api/types/v1/CommonOptions.hpp"
 #include "linglong/api/types/v1/CommonResult.hpp"
 #include "linglong/api/types/v1/ContainerProcessStateInfo.hpp"
+#include "linglong/api/types/v1/DBusProxyConfig.hpp"
+#include "linglong/api/types/v1/DBusProxyDenyPolicy.hpp"
+#include "linglong/api/types/v1/DBusProxyPolicy.hpp"
 #include "linglong/api/types/v1/DeviceNode.hpp"
 #include "linglong/api/types/v1/DialogHandShakePayload.hpp"
 #include "linglong/api/types/v1/DialogMessage.hpp"
@@ -102,6 +107,8 @@ using nlohmann::json;
 struct LinglongAPIV1 {
 std::optional<ApplicationConfiguration> applicationConfiguration;
 std::optional<ApplicationConfigurationPermissions> applicationConfigurationPermissions;
+std::optional<ApplicationDBusPermissions> applicationDBusPermissions;
+std::optional<ApplicationDBusPolicy> applicationDBusPolicy;
 std::optional<ApplicationPermissionsRequest> applicationPermissionsRequest;
 std::optional<BuilderConfig> builderConfig;
 std::optional<BuilderProject> builderProject;
@@ -117,6 +124,9 @@ std::optional<CliContainer> cliContainer;
 std::optional<CommonOptions> commonOptions;
 std::optional<CommonResult> commonResult;
 std::optional<ContainerProcessStateInfo> containerProcessStateInfo;
+std::optional<DBusProxyConfig> dBusProxyConfig;
+std::optional<DBusProxyDenyPolicy> dBusProxyDenyPolicy;
+std::optional<DBusProxyPolicy> dBusProxyPolicy;
 std::optional<DeviceNode> deviceNode;
 std::optional<DeviceOption> deviceOption;
 std::optional<DialogHandShakePayload> dialogHandShakePayload;

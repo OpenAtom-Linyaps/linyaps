@@ -10,6 +10,7 @@
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/repo/ostree_repo.h"
+#include "linglong/runtime/dbus_policy.h"
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 
@@ -143,6 +144,7 @@ utils::error::Result<void> PackageUpdateAction::update(PackageTask &task)
     });
 
     bool allFailed = true;
+    std::optional<std::string> lastError;
     for (const auto &app : appsToUpgrade) {
         if (task.isTaskDone()) {
             return LINGLONG_ERR("task was cancelled");
@@ -151,6 +153,7 @@ utils::error::Result<void> PackageUpdateAction::update(PackageTask &task)
         auto res = updateApp(task, app, depsOnly);
         if (!res) {
             LogW("failed to update app {}: {}", app.id, res.error());
+            lastError = res.error().message();
             task.sendMessage(
               fmt::format("failed to update app {}: {}", app.id, res.error().message()));
             continue;
@@ -159,7 +162,15 @@ utils::error::Result<void> PackageUpdateAction::update(PackageTask &task)
         allFailed = false;
     }
 
+    if (task.isTaskDone()) {
+        return LINGLONG_ERR("task was cancelled");
+    }
+
     if (allFailed) {
+        if (lastError && !lastError->empty()) {
+            return LINGLONG_ERR("all apps failed to upgrade: " + *lastError,
+                                utils::error::ErrorCode::AppUpgradeFailed);
+        }
         return LINGLONG_ERR("all apps failed to upgrade",
                             utils::error::ErrorCode::AppUpgradeFailed);
     }
@@ -181,7 +192,7 @@ utils::error::Result<void> PackageUpdateAction::postUpdate([[maybe_unused]] Task
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> PackageUpdateAction::updateApp(Task &task,
+utils::error::Result<void> PackageUpdateAction::updateApp(PackageTask &task,
                                                           const api::types::v1::PackageInfoV2 &app,
                                                           bool depsOnly)
 {
@@ -229,6 +240,92 @@ utils::error::Result<void> PackageUpdateAction::updateApp(Task &task,
     auto res = gatherAppDepsToUpgrade(refsToInstall, newAppInfo ? newAppInfo.value() : app);
     if (!res) {
         return LINGLONG_ERR(res);
+    }
+
+    std::optional<api::types::v1::ApplicationDBusPermissions> addedPermissions;
+    for (const auto &[refRepo, refModules] : refsToInstall) {
+        if (refModules.empty()) {
+            continue;
+        }
+
+        std::optional<package::Reference> installedRef;
+        for (const auto &[module, meta] : refModules) {
+            auto moduleInfo = meta.getPackageInfo();
+            if (!moduleInfo) {
+                return LINGLONG_ERR(moduleInfo);
+            }
+
+            std::optional<api::types::v1::ApplicationDBusPermissions> newPermissions;
+            if (moduleInfo->permissions && moduleInfo->permissions->dbus) {
+                newPermissions = moduleInfo->permissions->dbus;
+            }
+            auto validation = runtime::validateApplicationDBusPermissions(newPermissions);
+            if (!validation) {
+                return LINGLONG_ERR(validation);
+            }
+            if ((moduleInfo->kind != "app" && moduleInfo->kind != "extension")
+                || !runtime::hasAnyDBusPermission(newPermissions)) {
+                continue;
+            }
+
+            if (!installedRef) {
+                if (refRepo.reference.id == localRef->id
+                    && refRepo.reference.channel == localRef->channel) {
+                    installedRef = *localRef;
+                } else {
+                    auto fuzzy = package::FuzzyReference::create(refRepo.reference.channel,
+                                                                 refRepo.reference.id,
+                                                                 std::nullopt,
+                                                                 std::nullopt);
+                    if (!fuzzy) {
+                        return LINGLONG_ERR(fuzzy);
+                    }
+                    auto local = repo.clearReferenceLocal(*fuzzy, true);
+                    if (local) {
+                        installedRef = *local;
+                    }
+                }
+            }
+
+            std::optional<api::types::v1::ApplicationDBusPermissions> oldPermissions;
+            if (installedRef) {
+                auto oldItem = repo.getLayerItem(*installedRef, module);
+                if (oldItem && oldItem->info.permissions && oldItem->info.permissions->dbus) {
+                    oldPermissions = oldItem->info.permissions->dbus;
+                }
+            }
+
+            auto added = runtime::computeAddedDBusPermissions(oldPermissions, newPermissions);
+            if (added) {
+                if (!addedPermissions) {
+                    addedPermissions = api::types::v1::ApplicationDBusPermissions{};
+                }
+                runtime::mergeDBusPermissions(*addedPermissions, *added);
+            }
+        }
+    }
+
+    if (addedPermissions && runtime::hasAnyDBusPermission(addedPermissions)
+        && !options.skipInteraction) {
+        auto remoteRef = package::Reference::fromPackageInfo(newAppInfo ? *newAppInfo : app);
+        if (!remoteRef) {
+            return LINGLONG_ERR(remoteRef);
+        }
+        auto additionalMessage = api::types::v1::PackageManager1RequestInteractionAdditionalMessage{
+            .localRef = localRef->toString(),
+            .permissions =
+              api::types::v1::ApplicationPermissionsRequest{
+                .appID = remoteRef->id,
+                .dbus = std::move(addedPermissions),
+              },
+            .remoteRef = remoteRef->toString(),
+        };
+        if (!task.requestInteraction(api::types::v1::InteractionMessageType::Install,
+                                     additionalMessage)) {
+            LogI("user rejected D-Bus permissions for {}", remoteRef->toString());
+            task.Cancel();
+            return LINGLONG_ERR("action canceled");
+        }
     }
 
     for (const auto &[refRepo, modules] : refsToInstall) {

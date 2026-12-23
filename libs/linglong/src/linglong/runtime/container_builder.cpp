@@ -13,6 +13,7 @@
 #include "linglong/common/xdg.h"
 #include "linglong/oci-cfg-generators/container_cfg_builder.h"
 #include "linglong/package/architecture.h"
+#include "linglong/runtime/dbus_proxy.h"
 #include "linglong/runtime/run_context.h"
 #include "linglong/utils/log/log.h"
 
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <fstream>
 
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace linglong::runtime {
@@ -278,6 +280,12 @@ auto RunContainerOptions::isPipewireSocketMountEnabled() const noexcept -> bool
 auto RunContainerOptions::isAtSpiSocketMountEnabled() const noexcept -> bool
 {
     return this->enableAtSpiSocketMount;
+}
+
+auto RunContainerOptions::getDBusPolicy() const noexcept
+  -> const std::optional<ResolvedDBusPolicy> &
+{
+    return this->dbusPolicy;
 }
 
 auto RunContainerOptions::isXdpDisabled() const noexcept -> bool
@@ -721,6 +729,129 @@ auto ContainerBuilder::configureRunContainer(PreparedContainer &prepared,
       .bindHome(homePath)
       .bindIPC()
       .forwardDefaultEnv();
+
+    if (const auto &dbusPolicy = options.getDBusPolicy()) {
+        auto upstreamAddress = [](const ResolvedDBusBusPolicy &busPolicy,
+                                  const char *envName,
+                                  std::string_view defaultAddress) -> std::string {
+            if (!busPolicy.address.empty()) {
+                return busPolicy.address;
+            }
+            if (const char *envValue = ::getenv(envName);
+                envValue != nullptr && envValue[0] != '\0') {
+                return envValue;
+            }
+            return std::string{ defaultAddress };
+        };
+
+        auto configureBus = [&](const ResolvedDBusBusPolicy &busPolicy,
+                                generator::DBusBusMountOption &mountOption,
+                                DBusBus busType,
+                                const char *envName,
+                                std::string_view defaultAddress) -> utils::error::Result<void> {
+            const std::string_view label = busType == DBusBus::Session ? "session" : "system";
+            auto upstream = upstreamAddress(busPolicy, envName, defaultAddress);
+            auto hasGrants = [](const ResolvedDBusBusPolicy &policy) {
+                return !policy.see.empty() || !policy.talk.empty() || !policy.own.empty()
+                  || !policy.call.empty() || !policy.broadcast.empty();
+            };
+
+            if (!busPolicy.enabled) {
+                mountOption.mode = generator::DBusBusMountMode::Direct;
+                mountOption.address = upstream;
+                return LINGLONG_OK;
+            }
+
+            if (busType == DBusBus::System && !hasGrants(busPolicy)) {
+                mountOption.mode = generator::DBusBusMountMode::None;
+                return LINGLONG_OK;
+            }
+
+            if (upstream.empty()) {
+                if (busPolicy.strict) {
+                    return LINGLONG_ERR(
+                      fmt::format("D-Bus {} upstream address is empty, cannot start proxy in "
+                                  "strict mode",
+                                  label));
+                }
+                LogW("D-Bus {} upstream address is empty, skipping proxy", label);
+                mountOption.mode = generator::DBusBusMountMode::None;
+                return LINGLONG_OK;
+            }
+
+            auto unixPath = generator::findDBusUnixSocketPath(upstream);
+            if (!unixPath) {
+                if (busPolicy.strict) {
+                    return LINGLONG_ERR(
+                      fmt::format("no valid unix D-Bus socket found in address '{}' for {}, "
+                                  "cannot start proxy in strict mode",
+                                  upstream,
+                                  label));
+                }
+                LogW("no valid unix D-Bus socket found in address '{}' for {}, skipping proxy",
+                     upstream,
+                     label);
+                mountOption.mode = generator::DBusBusMountMode::None;
+                return LINGLONG_OK;
+            }
+
+            const auto runtimeDir = common::xdg::getXDGRuntimeDir();
+            const auto socketPath =
+              dbusProxySocketPath(runtimeDir, prepared.runContext->getContainerId(), busType);
+            if (std::string(socketPath).size() >= sizeof(sockaddr_un::sun_path)) {
+                return LINGLONG_ERR(
+                  fmt::format("D-Bus {} proxy socket path is too long ({} bytes): {}",
+                              label,
+                              std::string(socketPath).size(),
+                              socketPath.string()));
+            }
+
+            DBusProxyStartOptions startOptions{
+                .bus = busType,
+                .policy = busPolicy,
+                .containerID = prepared.runContext->getContainerId(),
+                .runtimeDir = runtimeDir,
+                .busAddress = "unix:path=" + unixPath->string(),
+            };
+            auto proxy = DBusProxy::start(startOptions);
+            if (!proxy) {
+                if (busPolicy.strict) {
+                    return LINGLONG_ERR(fmt::format("failed to start D-Bus {} proxy", label),
+                                        proxy);
+                }
+                LogW("failed to start D-Bus {} proxy: {}, falling back to direct bus",
+                     label,
+                     proxy.error());
+                mountOption.mode = generator::DBusBusMountMode::Direct;
+                mountOption.address = upstream;
+                return LINGLONG_OK;
+            }
+
+            mountOption.mode = generator::DBusBusMountMode::Proxy;
+            mountOption.proxySocket = (*proxy)->socketPath();
+            prepared.context->addDBusProxy(std::move(*proxy));
+            return LINGLONG_OK;
+        };
+
+        generator::DBusIPCMountOption ipcOption;
+        auto dbusRes = configureBus(dbusPolicy->session,
+                                    ipcOption.session,
+                                    DBusBus::Session,
+                                    "DBUS_SESSION_BUS_ADDRESS",
+                                    "");
+        if (!dbusRes) {
+            return LINGLONG_ERR(dbusRes);
+        }
+        dbusRes = configureBus(dbusPolicy->system,
+                               ipcOption.system,
+                               DBusBus::System,
+                               "DBUS_SYSTEM_BUS_ADDRESS",
+                               "unix:path=/var/run/dbus/system_bus_socket");
+        if (!dbusRes) {
+            return LINGLONG_ERR(dbusRes);
+        }
+        prepared.cfgBuilder.enableDBusIPC(std::move(ipcOption));
+    }
 
     if (!options.isXdpDisabled()) {
         auto docMountPoint = getXDPDocumentsMountPoint();

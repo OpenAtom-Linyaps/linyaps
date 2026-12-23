@@ -28,6 +28,7 @@ utils::error::Result<api::types::v1::PackageInfoV2> LayerDir::info() const
 utils::error::Result<api::types::v1::PackageInfoV2>
 LayerDir::readInfoIfMatches(const api::types::v1::PackageInfoV2 &expected) const
 {
+    LINGLONG_TRACE("compare layer package metadata");
     auto actual = info();
     if (!actual) {
         return LINGLONG_ERR(actual);

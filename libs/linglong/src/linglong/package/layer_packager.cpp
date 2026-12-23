@@ -156,6 +156,7 @@ LayerPackager::pack(const LayerDir &dir, const QString &layerFilePath) const
     }
 
     auto writeBytes = [&layer](const char *bytes, qint64 size) -> utils::error::Result<void> {
+        LINGLONG_TRACE("write layer data");
         qint64 writtenTotal = 0;
         while (writtenTotal < size) {
             const auto written = layer.write(bytes + writtenTotal, size - writtenTotal);

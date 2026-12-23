@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2024 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2024-2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
@@ -17,6 +17,7 @@ class MockLayerPackager : public package::LayerPackager
 {
 public:
     using package::LayerPackager::initWorkDir;
+    using package::LayerPackager::writeLayerData;
 
     // Mock virtual methods that need to be overridden for testing
     std::function<utils::error::Result<bool>()> wrapCheckErofsFuseExistsFunc;

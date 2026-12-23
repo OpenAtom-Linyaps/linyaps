@@ -10,6 +10,7 @@
 #include "linglong/package/layer_file.h"
 #include "linglong/utils/error/error.h"
 
+#include <QIODevice>
 #include <QSharedPointer>
 #include <QString>
 #include <QUuid>
@@ -39,6 +40,10 @@ public:
     const std::filesystem::path &getWorkDir() const;
 
 private:
+    static utils::error::Result<void> writeLayerData(QIODevice &output,
+                                                     const QByteArray &header,
+                                                     const QByteArray &metadata,
+                                                     QIODevice &payload);
     std::filesystem::path workDir;
     QString compressor = "lzma";
     bool isMounted = false;

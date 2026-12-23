@@ -12,15 +12,19 @@
 #include "linglong/utils/cmd.h"
 #include "linglong/utils/error/error.h"
 
+#include <QBuffer>
 #include <QDir>
 #include <QSharedPointer>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -324,6 +328,170 @@ TEST_F(LayerPackagerTest, InitWorkDir)
     EXPECT_EQ(std::filesystem::path{ attemptedPaths.at(1) }.parent_path(),
               std::filesystem::temp_directory_path());
     EXPECT_EQ(packager.getWorkDir(), std::filesystem::path{ attemptedPaths.at(1) });
+}
+
+namespace {
+
+class ShortWriteBuffer : public QBuffer
+{
+public:
+    explicit ShortWriteBuffer(qint64 capacity)
+        : capacity(capacity)
+    {
+    }
+
+protected:
+    qint64 writeData(const char *bytes, qint64 size) override
+    {
+        if (pos() >= capacity) {
+            return 0;
+        }
+        return QBuffer::writeData(bytes, std::min<qint64>({ size, 17, capacity - pos() }));
+    }
+
+private:
+    qint64 capacity;
+};
+
+class UnreadablePayload : public QBuffer
+{
+protected:
+    qint64 readData(char *, qint64) override
+    {
+        setErrorString("layer input failed");
+        return -1;
+    }
+};
+
+} // namespace
+
+TEST(LayerPackagerStreamTest, PreservesBytesAcrossShortWritesAndPayloadChunks)
+{
+    QByteArray payload(65536, 'x');
+    payload += QByteArray("\0tail", 5);
+    const QByteArray header("magic");
+    const QByteArray metadata(40, 'm');
+    const QByteArray expected = header + metadata + payload;
+    QBuffer input(&payload);
+    ShortWriteBuffer output(expected.size());
+    ASSERT_TRUE(input.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(output.open(QIODevice::WriteOnly));
+
+    auto result = MockLayerPackager::writeLayerData(output, header, metadata, input);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    EXPECT_EQ(output.data(), expected);
+}
+
+TEST(LayerPackagerStreamTest, StopsOnNoProgressInHeaderMetadataOrPayload)
+{
+    for (const int capacity : { 1, 6, 10 }) {
+        SCOPED_TRACE(capacity);
+        QBuffer input;
+        input.setData("payload");
+        ShortWriteBuffer output(capacity);
+        ASSERT_TRUE(input.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(output.open(QIODevice::WriteOnly));
+        auto result = MockLayerPackager::writeLayerData(output, "head", "meta", input);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().message().find("layer output made no progress"),
+                  std::string::npos);
+        EXPECT_EQ(output.data(), QByteArray("headmetapayload").left(capacity));
+    }
+}
+
+TEST(LayerPackagerStreamTest, PropagatesWriteErrors)
+{
+    class FailingOutput : public QBuffer
+    {
+    protected:
+        qint64 writeData(const char *, qint64) override
+        {
+            setErrorString("layer output full");
+            return -1;
+        }
+    };
+
+    QBuffer input;
+    input.setData("payload");
+    FailingOutput output;
+    ASSERT_TRUE(input.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(output.open(QIODevice::WriteOnly));
+    auto result = MockLayerPackager::writeLayerData(output, "head", "meta", input);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message().find("layer output full"), std::string::npos);
+    EXPECT_EQ(input.pos(), 0);
+}
+
+TEST(LayerPackagerStreamTest, RejectsEmptyOrChangingPayloads)
+{
+    class ChangingPayload : public QBuffer
+    {
+    public:
+        qint64 declaredSize = 0;
+
+        qint64 size() const override { return declaredSize; }
+    };
+
+    for (const int declaredSize : { 0, 3, 13 }) {
+        SCOPED_TRACE(declaredSize);
+        ChangingPayload input;
+        input.declaredSize = declaredSize;
+        if (declaredSize != 0) {
+            input.setData("payload");
+        }
+        QBuffer output;
+        ASSERT_TRUE(input.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(output.open(QIODevice::WriteOnly));
+        const auto result = MockLayerPackager::writeLayerData(output, "head", "meta", input);
+        ASSERT_FALSE(result.has_value());
+        if (declaredSize == 0) {
+            EXPECT_TRUE(output.data().isEmpty());
+        }
+    }
+}
+
+TEST(LayerPackagerStreamTest, PropagatesPayloadReadFailure)
+{
+    UnreadablePayload input;
+    input.setData("payload");
+    QBuffer output;
+    ASSERT_TRUE(input.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(output.open(QIODevice::WriteOnly));
+    auto result = MockLayerPackager::writeLayerData(output, "head", "meta", input);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message().find("layer input failed"), std::string::npos);
+    EXPECT_EQ(output.data(), QByteArray("headmeta"));
+}
+
+TEST(LayerPackagerFailureTest, FailedPackPreservesExistingOutput)
+{
+    TempDir layerTempDir("linglong-layer-pack-source-");
+    std::filesystem::create_directories(layerTempDir.path() / "files");
+    api::types::v1::PackageInfoV2 packageInfo{};
+    packageInfo.name = "hello";
+    packageInfo.version = "1";
+    packageInfo.id = "hello";
+    std::ofstream{ layerTempDir.path() / "info.json" } << nlohmann::json(packageInfo).dump();
+
+    TempDir outputTempDir("linglong-layer-pack-output-");
+    const auto outputPath = outputTempDir.path() / "existing.layer";
+    LayerPackager initialPackager;
+    initialPackager.setCompressor("lz4");
+    auto initialResult = initialPackager.pack(LayerDir(layerTempDir.path()),
+                                              QString::fromStdString(outputPath.string()));
+    ASSERT_TRUE(initialResult.has_value()) << initialResult.error().message();
+    std::ifstream previousOutputFile{ outputPath, std::ios::binary };
+    const std::string previousOutput(std::istreambuf_iterator<char>{ previousOutputFile }, {});
+
+    LayerPackager failingPackager;
+    failingPackager.setCompressor("definitely-invalid-compressor");
+    auto result = failingPackager.pack(LayerDir(layerTempDir.path()),
+                                       QString::fromStdString(outputPath.string()));
+
+    ASSERT_FALSE(result.has_value());
+    std::ifstream output{ outputPath, std::ios::binary };
+    const std::string currentOutput(std::istreambuf_iterator<char>{ output }, {});
+    EXPECT_EQ(currentOutput, previousOutput);
 }
 
 } // namespace linglong::package

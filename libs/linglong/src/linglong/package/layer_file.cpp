@@ -81,7 +81,20 @@ utils::error::Result<api::types::v1::LayerInfo> LayerFile::metaInfo() noexcept
         return LINGLONG_ERR(ret);
     }
 
+    // The offset describes the declared layout even if the payload is incomplete.
+    if (!this->isSequential()) {
+        const auto fileSize = this->size();
+        const auto currentPosition = this->pos();
+        if (fileSize < 0 || currentPosition < 0 || currentPosition > fileSize
+            || fileSize - currentPosition < static_cast<qint64>(*ret)) {
+            return LINGLONG_ERR("layer metadata is truncated");
+        }
+    }
+
     auto rawData = this->read(qint64(*ret));
+    if (rawData.size() != static_cast<qint64>(*ret)) {
+        return LINGLONG_ERR("layer metadata is truncated");
+    }
 
     auto layerInfo = utils::serialize::LoadJSON<api::types::v1::LayerInfo>(rawData.data());
     if (!layerInfo) {
@@ -116,15 +129,6 @@ utils::error::Result<quint32> LayerFile::metaInfoLength()
     if (length > maxLayerMetaInfoLength) {
         return LINGLONG_ERR(
           fmt::format("layer metadata length {} exceeds limit {}", length, maxLayerMetaInfoLength));
-    }
-
-    if (!this->isSequential()) {
-        const auto fileSize = this->size();
-        const auto currentPosition = this->pos();
-        if (fileSize < 0 || currentPosition < 0 || currentPosition > fileSize
-            || fileSize - currentPosition < static_cast<qint64>(length)) {
-            return LINGLONG_ERR("layer metadata is truncated");
-        }
     }
 
     metaInfoLengthValue = length;

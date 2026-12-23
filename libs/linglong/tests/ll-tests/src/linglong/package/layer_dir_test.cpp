@@ -203,7 +203,68 @@ TEST_F(LayerDirTest, EnsureInfoMatchesRejectsDifferentPackageIdentity)
 
     auto result = LayerDir(layerPath).readInfoIfMatches(expected);
 
-    EXPECT_FALSE(result.has_value());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().message().find("'id'"), std::string::npos);
+    EXPECT_EQ(result.error().message().find(actual.id), std::string::npos);
+}
+
+TEST_F(LayerDirTest, InfoMatchIdentifiesDifferentLayerCoordinates)
+{
+    const auto expected = packageInfo();
+    const LayerDir layer(testDir->path());
+    auto check = [&](const char *field, auto change) {
+        SCOPED_TRACE(field);
+        auto actual = expected;
+        change(actual);
+        writePackageInfo(testDir->path(), actual);
+        const auto result = layer.readInfoIfMatches(expected);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_NE(result.error().message().find(field), std::string::npos);
+    };
+    check("'channel'", [](auto &info) {
+        info.channel = "stable";
+    });
+    check("'version'", [](auto &info) {
+        info.version = "2.0.0";
+    });
+    check("'arch'", [](auto &info) {
+        info.arch = { "arm64" };
+    });
+    check("'kind'", [](auto &info) {
+        info.kind = "runtime";
+    });
+    check("'module'", [](auto &info) {
+        info.packageInfoV2Module = "develop";
+    });
+}
+
+TEST_F(LayerDirTest, InfoMatchRejectsMissingAndUnreadableMetadata)
+{
+    const auto expected = packageInfo();
+    const LayerDir layer(testDir->path());
+    EXPECT_FALSE(layer.readInfoIfMatches(expected).has_value());
+
+    std::ofstream(testDir->path() / "info.json") << "{";
+    EXPECT_FALSE(layer.readInfoIfMatches(expected).has_value());
+}
+
+TEST_F(LayerDirTest, InfoMatchChecksOptionalFieldsInBothDirections)
+{
+    const auto plain = packageInfo();
+    auto withCommand = plain;
+    withCommand.command = std::vector<std::string>{ "test-app", "--example" };
+    const LayerDir layer(testDir->path());
+
+    writePackageInfo(testDir->path(), plain);
+    const auto missing = layer.readInfoIfMatches(withCommand);
+    ASSERT_FALSE(missing.has_value());
+
+    writePackageInfo(testDir->path(), withCommand);
+    const auto extra = layer.readInfoIfMatches(plain);
+    ASSERT_FALSE(extra.has_value());
+    const auto matching = layer.readInfoIfMatches(withCommand);
+    ASSERT_TRUE(matching.has_value()) << matching.error().message();
+    EXPECT_EQ(matching->command, withCommand.command);
 }
 
 TEST_F(LayerDirTest, TempLayerDirMoveAssignmentTransfersOwnerShipAndRemovesOldPath)

@@ -25,6 +25,36 @@ utils::error::Result<api::types::v1::PackageInfoV2> LayerDir::info() const
     return info;
 }
 
+namespace {
+
+// Identify wrong packages before serializing optional fields. Do not print values
+// supplied by the layer when reporting a mismatch.
+const char *mismatchedIdentity(const api::types::v1::PackageInfoV2 &actual,
+                               const api::types::v1::PackageInfoV2 &expected)
+{
+    if (actual.id != expected.id) {
+        return "id";
+    }
+    if (actual.channel != expected.channel) {
+        return "channel";
+    }
+    if (actual.version != expected.version) {
+        return "version";
+    }
+    if (actual.arch != expected.arch) {
+        return "arch";
+    }
+    if (actual.kind != expected.kind) {
+        return "kind";
+    }
+    if (actual.packageInfoV2Module != expected.packageInfoV2Module) {
+        return "module";
+    }
+    return nullptr;
+}
+
+} // namespace
+
 utils::error::Result<api::types::v1::PackageInfoV2>
 LayerDir::readInfoIfMatches(const api::types::v1::PackageInfoV2 &expected) const
 {
@@ -34,11 +64,17 @@ LayerDir::readInfoIfMatches(const api::types::v1::PackageInfoV2 &expected) const
         return LINGLONG_ERR(actual);
     }
 
+    if (const auto *field = mismatchedIdentity(*actual, expected)) {
+        return LINGLONG_ERR(fmt::format("layer metadata field '{}' does not match info.json in {}",
+                                        field,
+                                        this->path_.string()));
+    }
+
+    // Compare the complete generated schema too, including optional fields.
     if (nlohmann::json(*actual) != nlohmann::json(expected)) {
         return LINGLONG_ERR(
           fmt::format("layer metadata does not match info.json in {}", this->path_.string()));
     }
-
     return actual;
 }
 

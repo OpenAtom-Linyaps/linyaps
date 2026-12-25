@@ -198,6 +198,12 @@ if(ENABLE_TESTING)
       ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
       -DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests/environment
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/environment_test.cmake)
+  add_test(
+    NAME ll_cli_analyze_completion
+    COMMAND
+      bash --noprofile --norc
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/ll_cli_analyze_completion_test.sh
+      ${CMAKE_CURRENT_SOURCE_DIR}/share/bash-completion/completions/ll-cli)
 endif()
 
 # polkit actions

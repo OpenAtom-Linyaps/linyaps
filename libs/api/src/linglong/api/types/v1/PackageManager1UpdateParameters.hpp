@@ -14,9 +14,7 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <vector>
 
 #include "linglong/api/types/v1/PackageManager1Package.hpp"
 
@@ -28,7 +26,6 @@ namespace v1 {
 * package manager update result
 */
 
-using nlohmann::json;
 
 /**
 * package manager update result

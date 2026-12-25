@@ -16,6 +16,7 @@ pfl_add_library(
   src/linglong/cdi/types/Device.hpp
   src/linglong/cdi/types/DeviceNode.hpp
   src/linglong/cdi/types/Generators.hpp
+  src/linglong/cdi/types/Generators00.cpp
   src/linglong/cdi/types/helper.hpp
   src/linglong/cdi/types/Hook.hpp
   src/linglong/cdi/types/IntelRdt.hpp

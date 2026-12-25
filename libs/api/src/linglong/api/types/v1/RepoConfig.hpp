@@ -13,10 +13,9 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <map>
+#include <cstdint>
+#include <string>
 
 namespace linglong {
 namespace api {
@@ -26,7 +25,6 @@ namespace v1 {
 * Configuration file for local linglong repository.
 */
 
-using nlohmann::json;
 
 /**
 * Configuration file for local linglong repository.

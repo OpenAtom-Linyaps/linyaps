@@ -14,8 +14,9 @@
 #pragma once
 
 #include <optional>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi/types/helper.hpp"
+#include <map>
+#include <string>
+#include <vector>
 
 #include "linglong/cdi/types/ContainerEdits.hpp"
 #include "linglong/cdi/types/Device.hpp"
@@ -27,7 +28,6 @@ namespace types {
 * Configuration Schema for the Container Device Interface
 */
 
-using nlohmann::json;
 
 /**
 * Configuration Schema for the Container Device Interface

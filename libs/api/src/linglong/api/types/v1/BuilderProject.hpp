@@ -14,9 +14,8 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <string>
+#include <vector>
 
 #include "linglong/api/types/v1/BuilderProjectBuildEXT.hpp"
 #include "linglong/api/types/v1/BuilderProjectModules.hpp"
@@ -32,7 +31,6 @@ namespace v1 {
 * Linglong project build file.
 */
 
-using nlohmann::json;
 
 /**
 * Linglong project build file.

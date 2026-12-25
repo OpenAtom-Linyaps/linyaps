@@ -14,9 +14,8 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi_drv/types/helper.hpp"
+#include <string>
+#include <vector>
 
 namespace linglong {
 namespace cdi_drv {
@@ -34,7 +33,6 @@ namespace types {
 * omitted, inherits the global selector.
 */
 
-using nlohmann::json;
 
 /**
 * A DRM selector object. A device-level selector replaces the entire global selector. If

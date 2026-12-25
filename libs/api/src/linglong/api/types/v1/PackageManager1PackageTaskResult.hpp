@@ -14,9 +14,8 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <cstdint>
+#include <string>
 
 namespace linglong {
 namespace api {
@@ -28,7 +27,6 @@ namespace v1 {
 * this is common error result of ll-cli command --json
 */
 
-using nlohmann::json;
 
 /**
 * package manager task result

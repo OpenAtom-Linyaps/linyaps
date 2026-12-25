@@ -13,10 +13,8 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <string>
+#include <vector>
 
 namespace linglong {
 namespace api {
@@ -26,7 +24,6 @@ namespace v1 {
 * package manager search parameters
 */
 
-using nlohmann::json;
 
 /**
 * package manager search parameters

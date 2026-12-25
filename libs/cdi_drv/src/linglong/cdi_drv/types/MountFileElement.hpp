@@ -13,10 +13,8 @@
 
 #pragma once
 
-#include <optional>
 #include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi_drv/types/helper.hpp"
+#include <string>
 
 namespace linglong {
 namespace cdi_drv {
@@ -29,7 +27,6 @@ struct MountFile;
 namespace linglong {
 namespace cdi_drv {
 namespace types {
-using nlohmann::json;
 
 using MountFileElement = std::variant<MountFile, std::string>;
 }

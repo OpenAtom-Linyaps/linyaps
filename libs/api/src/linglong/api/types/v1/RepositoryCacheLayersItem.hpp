@@ -14,9 +14,7 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <string>
 
 #include "linglong/api/types/v1/PackageInfoV2.hpp"
 
@@ -28,7 +26,6 @@ namespace v1 {
 * stores the full module name with repo name and the corresponding ostree commit
 */
 
-using nlohmann::json;
 
 /**
 * stores the full module name with repo name and the corresponding ostree commit

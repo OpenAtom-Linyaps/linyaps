@@ -13,10 +13,8 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <cstdint>
+#include <vector>
 
 #include "linglong/api/types/v1/BuilderProjectLockDependency.hpp"
 #include "linglong/api/types/v1/BuilderSourceLockEntry.hpp"
@@ -29,7 +27,6 @@ namespace v1 {
 * content lock for builder project sources and dependencies
 */
 
-using nlohmann::json;
 
 /**
 * content lock for builder project sources and dependencies

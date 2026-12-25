@@ -14,9 +14,9 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <cstdint>
+#include <string>
+#include <vector>
 
 namespace linglong {
 namespace api {
@@ -28,7 +28,6 @@ namespace v1 {
 * https://specifications.freedesktop.org/notification-spec/latest/protocol.html#id-1.10.3.3.4
 */
 
-using nlohmann::json;
 
 /**
 * structured message which inspired by freedesktop Notification Spec.

@@ -14,9 +14,9 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi_drv/types/helper.hpp"
+#include <cstdint>
+#include <string>
+#include <vector>
 
 #include "linglong/cdi_drv/types/DeviceProfile.hpp"
 #include "linglong/cdi_drv/types/Profile.hpp"
@@ -37,7 +37,6 @@ namespace types {
 * Configuration for generating CDI device specifications and Linyaps device defaults.
 */
 
-using nlohmann::json;
 
 /**
 * Configuration for generating CDI device specifications and Linyaps device defaults.

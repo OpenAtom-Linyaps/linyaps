@@ -13,10 +13,8 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <cstdint>
+#include <string>
 
 #include "linglong/api/types/v1/PackageManager1GetRepoInfoResultRepoInfo.hpp"
 
@@ -30,7 +28,6 @@ namespace v1 {
 * this is common error result of ll-cli command --json
 */
 
-using nlohmann::json;
 
 /**
 * result of package manager get repo info

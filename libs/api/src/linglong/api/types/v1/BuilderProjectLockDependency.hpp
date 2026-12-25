@@ -13,10 +13,7 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <string>
 
 #include "linglong/api/types/v1/BuilderProjectLockDependencyResolved.hpp"
 
@@ -28,7 +25,6 @@ namespace v1 {
 * requested and resolved builder dependency
 */
 
-using nlohmann::json;
 
 /**
 * requested and resolved builder dependency

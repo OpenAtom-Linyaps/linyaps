@@ -13,15 +13,9 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi_drv/types/helper.hpp"
-
 namespace linglong {
 namespace cdi_drv {
 namespace types {
-using nlohmann::json;
 
 enum class Node : int { Primary, Render };
 }

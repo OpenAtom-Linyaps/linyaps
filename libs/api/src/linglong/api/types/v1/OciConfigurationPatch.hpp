@@ -13,10 +13,9 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
+#include <string>
+#include <vector>
 #include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
 
 namespace linglong {
 namespace api {
@@ -26,7 +25,6 @@ namespace v1 {
 * oci configuration patch
 */
 
-using nlohmann::json;
 
 /**
 * oci configuration patch

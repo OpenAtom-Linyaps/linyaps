@@ -14,15 +14,14 @@
 #pragma once
 
 #include <optional>
-#include <nlohmann/json.hpp>
-#include "linglong/cdi/types/helper.hpp"
+#include <map>
+#include <string>
 
 #include "linglong/cdi/types/ContainerEdits.hpp"
 
 namespace linglong {
 namespace cdi {
 namespace types {
-using nlohmann::json;
 
 struct Device {
 std::optional<std::map<std::string, std::string>> annotations;

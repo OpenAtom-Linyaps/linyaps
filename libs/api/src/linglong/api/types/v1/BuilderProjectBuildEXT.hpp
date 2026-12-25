@@ -14,9 +14,6 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
 
 #include "linglong/api/types/v1/Apt.hpp"
 
@@ -28,7 +25,6 @@ namespace v1 {
 * build extension for builder project
 */
 
-using nlohmann::json;
 
 /**
 * build extension for builder project

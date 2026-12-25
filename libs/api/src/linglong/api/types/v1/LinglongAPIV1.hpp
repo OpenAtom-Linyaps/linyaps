@@ -14,9 +14,7 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <vector>
 
 #include "linglong/api/types/v1/ApplicationConfiguration.hpp"
 #include "linglong/api/types/v1/ApplicationConfigurationPermissions.hpp"
@@ -93,7 +91,6 @@ namespace v1 {
 * top level type is a place holder to make quicktype work.
 */
 
-using nlohmann::json;
 
 /**
 * Types used as v1 API of linglong D-Bus service, configuration files and CLI output. The

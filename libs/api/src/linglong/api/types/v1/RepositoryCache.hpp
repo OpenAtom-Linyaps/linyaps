@@ -14,9 +14,8 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <string>
+#include <vector>
 
 #include "linglong/api/types/v1/RepoConfigV2.hpp"
 #include "linglong/api/types/v1/RepositoryCacheLayersItem.hpp"
@@ -30,7 +29,6 @@ namespace v1 {
 * storing information of all packages and config of repo
 */
 
-using nlohmann::json;
 
 /**
 * storing information of all packages and config of repo

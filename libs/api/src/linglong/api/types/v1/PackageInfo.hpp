@@ -14,9 +14,9 @@
 #pragma once
 
 #include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <cstdint>
+#include <string>
+#include <vector>
 
 #include "linglong/api/types/v1/ApplicationConfigurationPermissions.hpp"
 
@@ -28,7 +28,6 @@ namespace v1 {
 * this is the each item output of ll-cli list --json
 */
 
-using nlohmann::json;
 
 /**
 * this is the each item output of ll-cli list --json

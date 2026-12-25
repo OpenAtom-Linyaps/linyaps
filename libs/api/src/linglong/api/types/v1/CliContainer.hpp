@@ -13,10 +13,8 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
-#include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
+#include <cstdint>
+#include <string>
 
 namespace linglong {
 namespace api {
@@ -26,7 +24,6 @@ namespace v1 {
 * this is the output result of ll-cli ps --json
 */
 
-using nlohmann::json;
 
 /**
 * this is the output result of ll-cli ps --json

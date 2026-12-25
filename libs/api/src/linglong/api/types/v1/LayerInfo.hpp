@@ -13,10 +13,8 @@
 
 #pragma once
 
-#include <optional>
-#include <variant>
+#include <string>
 #include <nlohmann/json.hpp>
-#include "linglong/api/types/v1/helper.hpp"
 
 namespace linglong {
 namespace api {
@@ -26,7 +24,6 @@ namespace v1 {
 * Meta information on the head of layer file.
 */
 
-using nlohmann::json;
 
 /**
 * Meta information on the head of layer file.

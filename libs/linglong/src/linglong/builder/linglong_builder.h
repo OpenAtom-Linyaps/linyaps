@@ -125,6 +125,9 @@ public:
     static auto importLayer(repo::OSTreeRepo &repo, const std::filesystem::path &path)
       -> utils::error::Result<void>;
 
+    static auto importUAB(repo::OSTreeRepo &repo, const std::filesystem::path &path)
+      -> utils::error::Result<void>;
+
     auto run(std::vector<std::string> modules,
              std::vector<std::string> args,
              bool debug = false,

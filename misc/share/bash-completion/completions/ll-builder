@@ -99,8 +99,12 @@ _ll_builder_complete() {
         ;;
     import)
         output_options="${common_options}"
-        if [[ ${COMP_CWORD} -eq 2 && "$cur" != -* ]]; then
+        if [[ "${COMP_WORDS[2]:-}" == "uab" && ${COMP_CWORD} -eq 3 && "$cur" != -* ]]; then
             COMPREPLY=($(compgen -f -- "${cur}"))
+            return 0
+        fi
+        if [[ ${COMP_CWORD} -eq 2 && "$cur" != -* ]]; then
+            COMPREPLY=($(compgen -W "uab" -- "${cur}") $(compgen -f -- "${cur}"))
             return 0
         fi
         ;;

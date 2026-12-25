@@ -73,7 +73,17 @@ _ll-builder() {
                     _values '' -f --file --repo-url --repo-name --module -h --help --help-all
                     ;;
                 import)
-                    _arguments '1: :_files' '(-h --help --help-all)'{-h,--help,--help-all}
+                    if [[ $words[2] == "uab" ]]; then
+                        _arguments \
+                            '1: :(uab)' \
+                            '2: :_files -g "*.uab"' \
+                            '(-h --help --help-all)'{-h,--help,--help-all}
+                    elif (( CURRENT == 2 )) && [[ $words[CURRENT] != -* ]]; then
+                        compadd uab
+                        _files
+                    else
+                        _arguments '(-h --help --help-all)'{-h,--help,--help-all}
+                    fi
                     ;;
                 extract)
                     _arguments '1: :_files -g "*.layer"' '2: :_directories' '(-h --help --help-all)'{-h,--help,--help-all}

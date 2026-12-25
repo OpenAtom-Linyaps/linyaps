@@ -20,6 +20,7 @@
 #include "linglong/package/layer_dir.h"
 #include "linglong/package/layer_packager.h"
 #include "linglong/package/reference.h"
+#include "linglong/package/uab_file.h"
 #include "linglong/package/uab_packager.h"
 #include "linglong/repo/config.h"
 #include "linglong/repo/ostree_repo.h"
@@ -32,9 +33,11 @@
 #include "linglong/utils/serialize/json.h"
 #include "linglong/utils/serialize/packageinfo_handler.h"
 #include "linglong/utils/temporary_directory.h"
+#include "linglong/utils/transaction.h"
 #include "linglong/utils/xdp.h"
 #include "ocppi/runtime/RunOption.hpp"
 #include "project_lock.h"
+#include "project_validation.h"
 
 #include <fmt/ranges.h>
 #include <nlohmann/json.hpp>
@@ -2266,6 +2269,181 @@ utils::error::Result<void> Builder::importLayer(repo::OSTreeRepo &ostree,
     if (!result) {
         return LINGLONG_ERR(result);
     }
+
+    return LINGLONG_OK;
+}
+
+utils::error::Result<void> Builder::importUAB(repo::OSTreeRepo &ostree,
+                                              const std::filesystem::path &path)
+{
+    LINGLONG_TRACE("import uab");
+
+    // The UABFile destructor unmounts the bundle, so it must be destroyed before the
+    // temporary directory is removed.
+    auto tempDir = utils::TemporaryDirectory::create("linglong-import-uab-");
+    if (!tempDir) {
+        return LINGLONG_ERR(tempDir);
+    }
+
+    auto uabFile = package::UABFile::loadFromFile(path);
+    if (!uabFile) {
+        return LINGLONG_ERR(uabFile);
+    }
+
+    auto verifyRet = (*uabFile)->verify();
+    if (!verifyRet) {
+        return LINGLONG_ERR(verifyRet);
+    }
+    if (!*verifyRet) {
+        return LINGLONG_ERR(fmt::format("failed to verify uab file {}", path.string()));
+    }
+
+    auto metaRet = (*uabFile)->getMetaInfo();
+    if (!metaRet) {
+        return LINGLONG_ERR(metaRet);
+    }
+    const auto &meta = metaRet->get();
+
+    if (meta.onlyApp.value_or(false)) {
+        return LINGLONG_ERR("executable UAB (UABX) is not supported by import, only distribution "
+                            "UAB can be imported");
+    }
+
+    if (meta.layers.empty()) {
+        return LINGLONG_ERR("uab contains no layers");
+    }
+
+    const auto &frontInfo = meta.layers.front().info;
+    std::unordered_set<std::string> modules;
+    for (const auto &layer : meta.layers) {
+        const auto &info = layer.info;
+
+        if (layer.minified) {
+            return LINGLONG_ERR(
+              fmt::format("minified layer {} is not supported", info.packageInfoV2Module));
+        }
+
+        if (auto ret = validatePackageId(info.id); !ret) {
+            return LINGLONG_ERR(ret);
+        }
+        if (auto ret = validateModuleName(info.packageInfoV2Module); !ret) {
+            return LINGLONG_ERR(ret);
+        }
+        if (info.kind.empty()) {
+            return LINGLONG_ERR(
+              fmt::format("layer {} has an empty kind", info.packageInfoV2Module));
+        }
+        if (info.arch.size() != 1) {
+            return LINGLONG_ERR(fmt::format("layer {} must target exactly one architecture",
+                                            info.packageInfoV2Module));
+        }
+        if (auto ret = package::Reference::fromPackageInfo(info); !ret) {
+            return LINGLONG_ERR(ret);
+        }
+
+        if (info.id != frontInfo.id || info.channel != frontInfo.channel
+            || info.version != frontInfo.version || info.arch != frontInfo.arch
+            || info.kind != frontInfo.kind) {
+            return LINGLONG_ERR("all layers in a distribution UAB must belong to the same package");
+        }
+
+        if (!modules.emplace(info.packageInfoV2Module).second) {
+            return LINGLONG_ERR(
+              fmt::format("duplicate module {} in uab", info.packageInfoV2Module));
+        }
+    }
+
+    for (const auto &layer : meta.layers) {
+        const auto &info = layer.info;
+        auto ref = package::Reference::fromPackageInfo(info);
+        if (!ref) {
+            return LINGLONG_ERR(ref);
+        }
+
+        auto existing = ostree.listLocalBy(repo::repoCacheQuery{
+          .id = info.id,
+          .channel = info.channel,
+          .version = info.version,
+          .module = info.packageInfoV2Module,
+          .architecture = info.arch.front(),
+        });
+        if (!existing) {
+            return LINGLONG_ERR(existing);
+        }
+        if (!existing->empty()) {
+            return LINGLONG_ERR(fmt::format(
+              "layer {} module {} already exists in build repository, run 'll-builder remove {}' "
+              "first",
+              ref->toString(),
+              info.packageInfoV2Module,
+              ref->toString()));
+        }
+    }
+
+    auto bundleDir = tempDir->path() / "bundle";
+    auto unpackRet = (*uabFile)->unpack(bundleDir);
+    if (!unpackRet) {
+        return LINGLONG_ERR(unpackRet);
+    }
+
+    auto signPathRet = (*uabFile)->extractSignData(tempDir->path() / "sign-data");
+    if (!signPathRet) {
+        return LINGLONG_ERR(signPathRet);
+    }
+    std::vector<std::filesystem::path> overlays;
+    if (!signPathRet->empty()) {
+        overlays.emplace_back(*signPathRet);
+    }
+
+    utils::Transaction transaction;
+    for (const auto &layer : meta.layers) {
+        const auto &info = layer.info;
+        auto layerPath = bundleDir / "layers" / info.id / info.packageInfoV2Module;
+
+        std::error_code ec;
+        if (!std::filesystem::is_directory(layerPath, ec)) {
+            if (ec) {
+                return LINGLONG_ERR(fmt::format("failed to inspect layer directory {}: {}",
+                                                layerPath.string(),
+                                                ec.message()));
+            }
+            return LINGLONG_ERR(
+              fmt::format("layer directory {} doesn't exist", layerPath.string()));
+        }
+
+        package::LayerDir layerDir{ layerPath };
+        auto innerInfoRet = layerDir.info();
+        if (!innerInfoRet) {
+            return LINGLONG_ERR(innerInfoRet);
+        }
+        const auto &innerInfo = *innerInfoRet;
+        if (innerInfo.id != info.id || innerInfo.channel != info.channel
+            || innerInfo.version != info.version || innerInfo.arch != info.arch
+            || innerInfo.kind != info.kind
+            || innerInfo.packageInfoV2Module != info.packageInfoV2Module) {
+            return LINGLONG_ERR(
+              fmt::format("layer {} metadata does not match uab meta", layerPath.string()));
+        }
+
+        auto item = ostree.importLayerDir(layerDir, overlays);
+        if (!item) {
+            return LINGLONG_ERR(item);
+        }
+
+        transaction.addRollBack([&ostree, imported = *item]() noexcept {
+            auto ret = ostree.remove(imported);
+            if (!ret) {
+                LogE("failed to roll back imported layer {}: {}", imported.commit, ret.error());
+            }
+        });
+
+        LogI("imported layer {} module {} commit {}",
+             info.id,
+             info.packageInfoV2Module,
+             item->commit);
+    }
+
+    transaction.commit();
 
     return LINGLONG_OK;
 }

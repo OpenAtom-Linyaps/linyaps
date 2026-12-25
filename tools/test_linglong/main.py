@@ -428,6 +428,8 @@ class SmokeTest(
         # layer 往返：export --layer -> import / extract / import-dir。
         # import-dir 是【隐藏子命令】（->group("")），--help 里看不到。
         ("layer 导入导出往返", "test_builder_layer_roundtrip", "构建器覆盖"),
+        # UAB 导入往返：export -o -> remove -> import uab -> list/export --layer。
+        ("UAB 导入往返", "test_builder_uab_import_roundtrip", "构建器覆盖"),
         # 隐藏的运行/卸载选项：run --privileged（需 root）/--caps-add/
         # --run-context，以及 uninstall 的 --prune/--all 兼容标志。
         # 这些在 --help 里都不显示（->group("")）。

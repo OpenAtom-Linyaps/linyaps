@@ -337,6 +337,11 @@ int handleRemove(linglong::repo::OSTreeRepo &repo, const RemoveCommandOptions &o
 
 int handleImport(linglong::repo::OSTreeRepo &repo, const ImportCommandOptions &options)
 {
+    if (options.layerFile.empty()) {
+        LogE("LAYER is required, usage: ll-builder import [OPTIONS] LAYER");
+        return -1;
+    }
+
     LogI("Handling import command for layer file: {}", options.layerFile);
 
     auto result = linglong::builder::Builder::importLayer(repo, options.layerFile);
@@ -346,6 +351,20 @@ int handleImport(linglong::repo::OSTreeRepo &repo, const ImportCommandOptions &o
     }
 
     LogI("Layer import completed successfully.");
+    return 0;
+}
+
+int handleImportUAB(linglong::repo::OSTreeRepo &repo, const ImportUABCommandOptions &options)
+{
+    LogI("Handling import uab command for file: {}", options.uabFile);
+
+    auto result = linglong::builder::Builder::importUAB(repo, options.uabFile);
+    if (!result) {
+        LogE("Import UAB failed: {}", result.error());
+        return result.error().code();
+    }
+
+    LogI("UAB import completed successfully.");
     return 0;
 }
 
@@ -479,6 +498,7 @@ You can report bugs to the linyaps team under this project: https://github.com/O
     ListCommandOptions listOpts;
     RemoveCommandOptions removeOpts;
     ImportCommandOptions importOpts;
+    ImportUABCommandOptions importUABOpts;
     ImportDirCommandOptions importDirOpts;
     ExtractCommandOptions extractOpts;
     CleanCommandOptions cleanOpts;
@@ -674,9 +694,16 @@ You can report bugs to the linyaps team under this project: https://github.com/O
 
     // add build import
     auto buildImport =
-      commandParser.add_subcommand("import", _("Import linyaps layer to build repo"));
-    buildImport->usage(_("Usage: ll-builder import [OPTIONS] LAYER"));
+      commandParser.add_subcommand("import", _("Import linyaps layer or UAB to build repo"));
+    buildImport->usage(_("Usage: ll-builder import [OPTIONS] LAYER\n"
+                         "       ll-builder import uab [OPTIONS] UAB"));
     buildImport->add_option("LAYER", importOpts.layerFile, _("Layer file path"))
+      ->type_name("FILE")
+      ->check(CLI::ExistingFile);
+    auto *buildImportUab =
+      buildImport->add_subcommand("uab", _("Import distribution UAB to build repo"));
+    buildImportUab->usage(_("Usage: ll-builder import uab [OPTIONS] UAB"));
+    buildImportUab->add_option("UAB", importUABOpts.uabFile, _("Distribution UAB file path"))
       ->type_name("FILE")
       ->required()
       ->check(CLI::ExistingFile);
@@ -828,6 +855,10 @@ You can report bugs to the linyaps team under this project: https://github.com/O
         }
 
         return 0;
+    }
+
+    if (buildImportUab->parsed()) {
+        return handleImportUAB(**repo, importUABOpts);
     }
 
     if (buildImport->parsed()) {

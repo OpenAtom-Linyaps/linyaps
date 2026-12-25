@@ -13,6 +13,10 @@ function __ll_builder_get_layer_files
     find . -maxdepth 1 -name '*.layer' -printf '%f\n' 2>/dev/null
 end
 
+function __ll_builder_get_uab_files
+    find . -maxdepth 1 -name '*.uab' -printf '%f\n' 2>/dev/null
+end
+
 complete -c ll-builder -n "__fish_use_subcommand" -l version
 
 complete -c ll-builder -s h -l help
@@ -56,4 +60,7 @@ complete -c ll-builder -f -n "__fish_seen_subcommand_from repo; and __fish_seen_
 complete -c ll-builder -f -n "__fish_seen_subcommand_from repo; and __fish_seen_subcommand_from enable-mirror" -l region
 
 # 10. File completions for specific commands
-complete -c ll-builder -f -n "__fish_seen_subcommand_from import extract" -a "(__ll_builder_get_layer_files)"
+complete -c ll-builder -f -n "__fish_seen_subcommand_from import; and not __fish_seen_subcommand_from uab" -a "uab"
+complete -c ll-builder -f -n "__fish_seen_subcommand_from import; and not __fish_seen_subcommand_from uab" -a "(__ll_builder_get_layer_files)"
+complete -c ll-builder -f -n "__fish_seen_subcommand_from import; and __fish_seen_subcommand_from uab" -a "(__ll_builder_get_uab_files)"
+complete -c ll-builder -f -n "__fish_seen_subcommand_from extract" -a "(__ll_builder_get_layer_files)"

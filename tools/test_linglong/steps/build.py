@@ -1454,5 +1454,97 @@ class BuildSteps:
                              timeout=600, check=False)
             shutil.rmtree(workdir, ignore_errors=True)
 
+    # ── Test: UAB 导入往返 ──
+    #
+    # 覆盖新增的 `ll-builder import uab <UAB>`：
+    # build -> export -o <uab> -> remove -> import uab -> list / export --layer。
+    # 环境缺满足版本要求的 builder-utils 时 UAB 导出做不成，沿用
+    # _uab_utils_missing() 跳过。
+    def test_builder_uab_import_roundtrip(self):
+        workdir = Path(tempfile.mkdtemp(prefix="uabimport-"))
+        app_id = f"org.deepin.uabimport{os.getpid()}"
+        try:
+            (workdir / "linglong.yaml").write_text(
+                'version: "1"\n\n'
+                "package:\n"
+                f"  id: {app_id}\n"
+                "  name: uab import probe\n"
+                "  version: 1.0.0.1\n"
+                "  kind: app\n"
+                "  description: probe uab import\n"
+                f"  architecture: {DEMO_ARCH}\n\n"
+                "base: org.deepin.base/25.2.2\n\n"
+                "command:\n"
+                "  - /bin/true\n\n"
+                "build: |\n"
+                '  mkdir -p "$PREFIX/bin"\n'
+                "  printf '#!/bin/sh\\necho uab-import-ok\\n' > \"$PREFIX/bin/probe\"\n"
+                '  chmod 755 "$PREFIX/bin/probe"\n')
+
+            r = self._ll_builder("build", cwd=str(workdir), timeout=1800,
+                                 check=False)
+            if r.returncode != 0:
+                raise AssertionError(
+                    f"UAB 导入探针构建失败: {(r.stdout + r.stderr)[-400:]}")
+
+            out = workdir / "probe.uab"
+            r = self._ll_builder("export", "-o", str(out), cwd=str(workdir),
+                                 timeout=1800, check=False)
+            if r.returncode != 0:
+                if self._uab_utils_missing(r):
+                    return
+                raise AssertionError(
+                    f"export -o 失败: {(r.stdout + r.stderr)[-400:]}")
+            if not out.exists() or out.stat().st_size == 0:
+                raise AssertionError("export -o 没有产出 UAB 文件")
+
+            # 无参数调用 import：非 0 且提示缺少 LAYER
+            r = self._ll_builder("import", timeout=300, check=False)
+            combined = (r.stdout or "") + (r.stderr or "")
+            if r.returncode == 0 or "LAYER" not in combined:
+                raise AssertionError(
+                    f"ll-builder import 缺参未提示 LAYER: "
+                    f"rc={r.returncode} {combined[-300:]}")
+
+            # 先移除构建仓库里的产物，再验证 import uab 能恢复
+            self._ll_builder("remove", self._builder_ref(app_id),
+                             cwd=str(workdir), timeout=600, check=False)
+
+            r = self._ll_builder("import", "uab", str(out), timeout=900,
+                                 check=False)
+            if r.returncode != 0:
+                raise AssertionError(
+                    f"import uab 失败: {(r.stdout + r.stderr)[-400:]}")
+
+            r = self._ll_builder("list", timeout=300, check=False)
+            if r.returncode != 0 or app_id not in (r.stdout or ""):
+                raise AssertionError(
+                    f"import uab 后 list 未包含 {app_id}: "
+                    f"{(r.stdout + r.stderr)[-300:]}")
+
+            # 重复导入必须拒绝，并提示先 ll-builder remove
+            r = self._ll_builder("import", "uab", str(out), timeout=900,
+                                 check=False)
+            combined = (r.stdout or "") + (r.stderr or "")
+            if r.returncode == 0 or "ll-builder remove" not in combined:
+                raise AssertionError(
+                    f"重复 import uab 未被拒绝: "
+                    f"rc={r.returncode} {combined[-300:]}")
+
+            # 用 export --layer 校验导入的 layer 可用于后续导出
+            r = self._ll_builder("export", "--layer", cwd=str(workdir),
+                                 timeout=1800, check=False)
+            if r.returncode != 0:
+                raise AssertionError(
+                    f"import uab 后 export --layer 失败: "
+                    f"{(r.stdout + r.stderr)[-300:]}")
+            if not sorted(workdir.glob("*.layer")):
+                raise AssertionError(
+                    "import uab 后 export --layer 没有产出 .layer 文件")
+        finally:
+            self._ll_builder("remove", self._builder_ref(app_id), cwd=str(workdir),
+                             timeout=600, check=False)
+            shutil.rmtree(workdir, ignore_errors=True)
+
 
 # ── Main ──

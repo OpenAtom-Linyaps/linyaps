@@ -1,19 +1,23 @@
 ---
-description: "ll-builder-import - 导入如意玲珑 layer 文件到构建仓库"
+description: "ll-builder-import - 导入如意玲珑 layer 或分发型 UAB 文件到构建仓库"
 ---
 % ll-builder-import 1
 
 ## NAME
 
-ll-builder-import - 导入如意玲珑 layer 文件到构建仓库
+ll-builder-import - 导入如意玲珑 layer 或分发型 UAB 文件到构建仓库
 
 ## SYNOPSIS
 
-**ll-builder import** [*options*] _file_
+**ll-builder import** [*options*] _layer_
+
+**ll-builder import uab** [*options*] _uab_
 
 ## DESCRIPTION
 
-`ll-builder import` 命令用于导入如意玲珑 layer 文件到构建仓库。
+`ll-builder import` 命令用于导入如意玲珑 layer 文件或分发型 UAB 文件到构建仓库。
+
+`ll-builder import uab` 只接受分发型 UAB（distribution UAB），导入前会执行双层摘要校验与元数据一致性校验，并把 UAB 中 `meta.layers` 声明的全部 layer 导入构建仓库。执行型 UABX 不受支持，会被明确拒绝。同一 `channel:id/version/arch/module` 已存在于构建仓库时不会覆盖，需先使用 `ll-builder remove` 移除。
 
 ## OPTIONS
 
@@ -23,8 +27,11 @@ ll-builder-import - 导入如意玲珑 layer 文件到构建仓库
 **--help-all**
 : 展开所有帮助
 
-**file** (必需)
+**layer** (导入 layer 时必需)
 : 要导入的 layer 文件路径
+
+**UAB** (仅 `uab` 子命令，必需)
+: 要导入的分发型 UAB 文件路径
 
 ## EXAMPLES
 
@@ -34,9 +41,22 @@ ll-builder-import - 导入如意玲珑 layer 文件到构建仓库
 ll-builder import org.deepin.demo_binary.layer
 ```
 
+导入分发型 UAB 文件到构建仓库：
+
+```bash
+ll-builder import uab org.deepin.demo_1.0.0.0_x86_64_main.uab
+```
+
+若构建仓库中已存在相同引用，先移除再导入：
+
+```bash
+ll-builder remove main:org.deepin.demo/1.0.0.0/x86_64
+ll-builder import uab org.deepin.demo_1.0.0.0_x86_64_main.uab
+```
+
 ## SEE ALSO
 
-**[ll-builder(1)](./ll-builder.md)**, **[ll-builder-export(1)](export.md)**
+**[ll-builder(1)](./ll-builder.md)**, **[ll-builder-export(1)](export.md)**, **[ll-builder-remove(1)](remove.md)**
 
 ## HISTORY
 

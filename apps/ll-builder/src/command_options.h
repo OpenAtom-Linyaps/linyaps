@@ -68,6 +68,11 @@ struct ImportDirCommandOptions
     std::string layerDir; // Path to the layer directory
 };
 
+struct ImportUABCommandOptions
+{
+    std::string uabFile; // Path to the UAB file
+};
+
 struct ExtractCommandOptions
 {
     std::string layerFile;

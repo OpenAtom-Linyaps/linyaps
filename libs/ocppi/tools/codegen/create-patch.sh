@@ -18,7 +18,10 @@ cp -r "$include" "$origin"
 
 chmod -R u-w "$origin"
 
-USER_SHELL=${USER_SHELL:="$(getent passwd | awk -F: -v user="$USER" '$1 == user {print $NF}')"}
+USER_SHELL=${USER_SHELL:-$(getent passwd | awk -F: -v user="$USER" '$1 == user {print $NF}')}
+if [ -z "$USER_SHELL" ]; then
+	USER_SHELL=${SHELL:-/bin/sh}
+fi
 
 echo "Make your change in include directory then exit shell"
 

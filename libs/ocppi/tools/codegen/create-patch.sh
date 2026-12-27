@@ -5,7 +5,7 @@ set -o pipefail
 
 GIT=${GIT:="git"}
 
-repoRoot="$("$GIT" rev-parse --show-toplevel)"
+repoRoot="$("$GIT" rev-parse --show-toplevel)"/libs/ocppi
 cd "$repoRoot"/tools/codegen || exit 255
 
 include="$repoRoot/include"
@@ -20,7 +20,7 @@ chmod -R u-w "$origin"
 
 USER_SHELL=${USER_SHELL:-$(getent passwd | awk -F: -v user="$USER" '$1 == user {print $NF}')}
 if [ -z "$USER_SHELL" ]; then
-	USER_SHELL=${SHELL:-/bin/sh}
+    USER_SHELL=${SHELL:-/bin/sh}
 fi
 
 echo "Make your change in include directory then exit shell"
@@ -30,8 +30,8 @@ cd "$repoRoot"
 "$USER_SHELL"
 
 diff -ruN "${origin#"$repoRoot/"}" "${include#"$repoRoot/"}" \
-	>"$repoRoot"/tools/codegen/fix.patch &&
-	exit 1
+    > "$repoRoot"/tools/codegen/fix.patch &&
+    exit 1
 
 chmod -R u+w "$origin"
 rm -rf "$origin"

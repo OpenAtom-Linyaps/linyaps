@@ -6,8 +6,11 @@
 
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/package_manager/action.h"
+#include "linglong/repo/ostree_repo.h"
 #include "linglong/repo/remote_packages.h"
-#include "linglong/utils/transaction.h"
+
+#include <algorithm>
+#include <set>
 
 namespace linglong::service {
 
@@ -22,7 +25,8 @@ public:
            PackageManager &pm,
            repo::OSTreeRepo &repo,
            api::types::v1::CommonOptions options,
-           std::optional<api::types::v1::Repo> usedRepo);
+           std::optional<std::string> repoAlias,
+           std::vector<std::string> optionalModules = {});
 
     static void checkModules(const std::vector<std::string> &modules,
                              bool &hasBinary,
@@ -36,27 +40,49 @@ public:
     utils::error::Result<void> doAction(PackageTask &task) override;
 
 private:
-    utils::error::Result<void> preInstall(Task &task);
-    utils::error::Result<void> install(Task &task);
-    utils::error::Result<void> postInstall(Task &task);
+    struct InstallPlan
+    {
+        package::Reference targetRef;
+        bool isApp;
+        // Target module names before the plan is completed.
+        std::vector<std::string> modules;
+        std::set<std::string> installedModules;
+        bool modulesAvailableLocally{ true };
+        std::vector<RefToInstall> refs;
+
+        // Download work is known after completeInstallPlan() has resolved the sources.
+        bool needsDownload() const noexcept
+        {
+            return std::any_of(refs.begin(), refs.end(), [](const auto &group) {
+                return group.needsDownload();
+            });
+        }
+    };
+
+    utils::error::Result<InstallPlan> preInstall(Task &task);
+    utils::error::Result<void> install(Task &task, const InstallPlan &plan);
+    utils::error::Result<void> postInstall(Task &task, const InstallPlan &plan);
+
+    utils::error::Result<InstallPlan> createInstallPlan(package::Reference targetRef, bool isApp);
+    utils::error::Result<InstallPlan>
+    completeInstallPlan(InstallPlan plan, const std::optional<repo::RemotePackages> &candidates);
 
     RefInstallationAction(package::FuzzyReference fuzzyRef,
                           std::vector<std::string> modules,
+                          std::vector<std::string> optionalModules,
                           PackageManager &pm,
                           repo::OSTreeRepo &repo,
                           api::types::v1::CommonOptions options,
-                          std::optional<api::types::v1::Repo> usedRepo);
-
-    utils::error::Result<void> postInstallApp(Task &task);
+                          std::optional<std::string> repoAlias);
 
     package::FuzzyReference fuzzyRef;
-    std::vector<std::string> modules;
-    bool installingExtraModulesOnly{ false };
+    // Modules that must be available in the selected remote group.
+    const std::vector<std::string> modules;
+    // Modules installed when available, otherwise ignored.
+    const std::vector<std::string> optionalModules;
+    const bool installingExtraModulesOnly = extraModuleOnly(modules);
 
-    ActionOperation operation;
-    utils::Transaction transaction;
-    std::optional<api::types::v1::Repo> usedRepo;
-    repo::RemotePackages candidates;
+    std::optional<std::string> repoAlias;
     PackageTask *mainTask;
     uint64_t taskTotalSize;
     uint64_t taskNeededSize;

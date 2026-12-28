@@ -79,6 +79,10 @@ pfl_add_library(
   src/linglong/package_manager/action.h
   src/linglong/package_manager/data_monitor.cpp
   src/linglong/package_manager/data_monitor.h
+  src/linglong/package_manager/file_installation.cpp
+  src/linglong/package_manager/file_installation.h
+  src/linglong/package_manager/layer_installation.cpp
+  src/linglong/package_manager/layer_installation.h
   src/linglong/package_manager/package_manager.cpp
   src/linglong/package_manager/package_manager.h
   src/linglong/package_manager/package_task.cpp
@@ -112,6 +116,8 @@ pfl_add_library(
   src/linglong/repo/config.h
   src/linglong/repo/http2.cpp
   src/linglong/repo/http2.h
+  src/linglong/repo/layer_query.h
+  src/linglong/repo/layer_utils.h
   src/linglong/repo/migrate.cpp
   src/linglong/repo/migrate.h
   src/linglong/repo/ostree_repo.cpp
@@ -120,6 +126,8 @@ pfl_add_library(
   src/linglong/repo/remote_packages.h
   src/linglong/repo/repo_cache.cpp
   src/linglong/repo/repo_cache.h
+  src/linglong/repo/repository_write_lock.cpp
+  src/linglong/repo/repository_write_lock.h
   src/linglong/runtime/cdi_config.cpp
   src/linglong/runtime/cdi_config.h
   src/linglong/runtime/container_builder.cpp
@@ -128,8 +136,6 @@ pfl_add_library(
   src/linglong/runtime/container.h
   src/linglong/runtime/layer.cpp
   src/linglong/runtime/layer.h
-  src/linglong/runtime/overlayfs_driver.cpp
-  src/linglong/runtime/overlayfs_driver.h
   src/linglong/runtime/run_context.cpp
   src/linglong/runtime/run_context.h
   src/linglong/runtime/security_context.cpp

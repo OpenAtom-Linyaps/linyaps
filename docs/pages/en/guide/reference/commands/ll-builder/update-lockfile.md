@@ -23,6 +23,8 @@ The lock does not record the build architecture. Dependency references preserve 
 
 Ordinary builds reuse locked resources whose declarations have not changed. Use this command to refresh resources explicitly, then review and commit the lock changes before rebuilding.
 
+Each Base and Runtime dependency selects its own channel for both local and remote lookups. An omitted channel means `main`, even for a project on another channel. The lock keeps the original declaration in `requested` and the selected channel in `resolved.reference`. Refresh the lock if these channels disagree.
+
 ## OPTIONS
 
 **-h, --help**

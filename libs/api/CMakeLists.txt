@@ -57,7 +57,7 @@ pfl_add_library(
   src/linglong/api/types/v1/RepoConfig.hpp
   src/linglong/api/types/v1/RepositoryCache.hpp
   src/linglong/api/types/v1/RepositoryCacheLayersItem.hpp
-  src/linglong/api/types/v1/RepositoryCacheMergedItem.hpp
+  src/linglong/api/types/v1/RepositoryLayerState.hpp
   src/linglong/api/types/v1/Sections.hpp
   src/linglong/api/types/v1/State.hpp
   src/linglong/api/types/v1/UabLayer.hpp

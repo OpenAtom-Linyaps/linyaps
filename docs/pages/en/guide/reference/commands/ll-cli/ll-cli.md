@@ -15,6 +15,10 @@ ll\-cli - Linyaps command-line tool for managing applications and runtimes
 
 ll-cli is a package manager frontend for managing Linyaps application installation, uninstallation, viewing, launching, termination, debugging, updating, and other operations. It provides complete application lifecycle management functionality.
 
+When selecting a single installed component, `run`, `info`, `content`, `inspect dir --type layer`, `analyze depends`, `upgrade`, and `uninstall` filter by channel or version only if you specify it. They use a single match even if its channel differs from `main`. If multiple distinct references match, the command lists each full reference and stops. Retry with one of the listed references, for example `ll-cli info main:org.deepin.runtime.dtk/23.1.0/x86_64`.
+
+Installation, additional module installation, and dependency resolution use only `main` when you omit the channel.
+
 ## GLOBAL OPTIONS
 
 **-h, --help**

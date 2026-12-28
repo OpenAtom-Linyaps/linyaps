@@ -10,6 +10,7 @@
 #include "linglong/api/types/v1/BuilderProject.hpp"
 #include "linglong/builder/builder_directory.h"
 #include "linglong/builder/project_lock.h"
+#include "linglong/package/fuzzy_reference.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/container_builder.h"
 #include "linglong/runtime/run_context.h"
@@ -74,16 +75,24 @@ utils::error::Result<void> mergeOutput(const std::vector<std::filesystem::path> 
 utils::error::Result<void> pullResolvedRef(const package::ReferenceWithRepo &refRepo,
                                            repo::OSTreeRepo &repo,
                                            const std::string &module) noexcept;
-using DependencyReference =
-  std::pair<std::optional<package::ReferenceWithRepo>, std::optional<package::Reference>>;
-utils::error::Result<DependencyReference>
-clearDependency(const std::string &fuzzyRefStr,
-                repo::OSTreeRepo &repo,
-                bool useRemote,
-                std::optional<std::string> module = std::nullopt) noexcept;
-utils::error::Result<package::Reference> pullDependency(const std::string &fuzzyRefStr,
-                                                        repo::OSTreeRepo &repo,
-                                                        const std::string &module) noexcept;
+
+struct DependencyReference
+{
+    std::optional<package::ReferenceWithRepo> remote;
+    std::optional<package::Reference> local;
+    // All module sources for the selected Reference in one matched priority group.
+    // Disengaged means no remote group has been selected yet.
+    std::optional<repo::ModuleSources> sources;
+};
+
+utils::error::Result<package::Reference> resolveExportReference(
+  const repo::OSTreeRepo &repository, const package::FuzzyReference &fuzzy) noexcept;
+
+utils::error::Result<DependencyReference> clearDependency(const package::FuzzyReference &fuzzyRef,
+                                                          repo::OSTreeRepo &repo,
+                                                          bool useRemote) noexcept;
+utils::error::Result<package::Reference> pullDependency(const package::FuzzyReference &fuzzyRef,
+                                                        repo::OSTreeRepo &repo) noexcept;
 auto prepareBuildOverlays(const BuilderDirectoryLayout &directories,
                           const std::string &dependencyState,
                           bool hasRuntime) -> utils::error::Result<bool>;
@@ -156,7 +165,7 @@ private:
       -> utils::error::Result<package::Reference>;
     auto ensureDependencyModule(const package::Reference &reference,
                                 const std::string &module,
-                                std::optional<package::ReferenceWithRepo> &remote) noexcept
+                                std::optional<repo::ModuleSources> &sources) noexcept
       -> utils::error::Result<void>;
     auto recordProjectDependency(const DependencyFetchRequest &request,
                                  const package::Reference &reference) noexcept
@@ -175,8 +184,9 @@ private:
     utils::error::Result<void> generateEntries() noexcept;
     utils::error::Result<void> processBuildDepends() noexcept;
     utils::error::Result<void> commitToLocalRepo() noexcept;
-    std::unique_ptr<utils::OverlayFS> makeOverlay(const std::filesystem::path &lowerdir,
-                                                  const std::filesystem::path &overlayDir) noexcept;
+    std::unique_ptr<utils::OverlayFS>
+    makeOverlay(const std::vector<std::filesystem::path> &lowerdirs,
+                const std::filesystem::path &overlayDir) noexcept;
     void fixLocaltimeInOverlay(std::unique_ptr<utils::OverlayFS> &base);
     utils::error::Result<package::Reference>
     ensureUtils(const std::string &id, const package::Architecture &arch) noexcept;

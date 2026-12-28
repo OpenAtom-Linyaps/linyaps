@@ -5,34 +5,21 @@
 #pragma once
 
 #include "linglong/api/types/v1/CommonOptions.hpp"
+#include "linglong/api/types/v1/InteractionMessageType.hpp"
 #include "linglong/package/reference.h"
+#include "linglong/repo/ostree_repo.h"
+#include "linglong/utils/error/error.h"
 
 #include <mutex>
+#include <optional>
 #include <string>
-
-namespace linglong::repo {
-class OSTreeRepo;
-}
+#include <vector>
 
 namespace linglong::service {
 
 class PackageManager;
 class PackageTask;
-
-struct ActionOperation
-{
-    enum Policy {
-        Upgrade,
-        Install,
-        Remove,
-        Overwrite,
-        Downgrade,
-    } operation;
-
-    std::string kind;
-    std::optional<package::Reference> oldRef;
-    std::optional<package::ReferenceWithRepo> newRef;
-};
+class Task;
 
 // Action is used to run some operations
 // prepare and doAction may be run in different context
@@ -57,8 +44,65 @@ protected:
     void setTaskMessage(std::string message);
     std::string getTaskMessage() const;
 
-    utils::error::Result<ActionOperation>
-    getActionOperation(const api::types::v1::PackageInfoV2 &target, bool extraModuleOnly);
+    struct ModuleToDownload
+    {
+        std::string module;
+        repo::RefMetaData meta;
+        api::types::v1::Repo repo;
+    };
+
+    struct RefToInstall
+    {
+        package::Reference ref;
+        std::vector<std::string> modules;
+        std::vector<ModuleToDownload> modulesToDownload;
+        // Local content whose checkout or deployment is not complete yet.
+        bool hasPendingModules{ false };
+
+        bool needsDownload() const noexcept { return !modulesToDownload.empty(); }
+
+        bool needsInstall() const noexcept { return hasPendingModules || needsDownload(); }
+
+        repo::ModuleSources sources() const
+        {
+            repo::ModuleSources result;
+            for (const auto &module : modulesToDownload) {
+                result.emplace(module.module, module.repo);
+            }
+            return result;
+        }
+    };
+
+    utils::error::Result<void>
+    checkAppInstallPolicy(PackageTask &task,
+                          const package::Reference &targetRef,
+                          const std::optional<package::Reference> &defaultRef,
+                          bool confirmDowngrade = false);
+
+    utils::error::Result<void> confirmInstallChange(PackageTask &task,
+                                                    api::types::v1::InteractionMessageType type,
+                                                    const package::Reference &currentRef,
+                                                    const package::Reference &targetRef);
+
+    // Only the default App version may receive extra modules.
+    static utils::error::Result<void> checkAppExtraModuleInstallPolicy(
+      const package::Reference &targetRef, const std::optional<package::Reference> &defaultRef);
+
+    utils::error::Result<RefToInstall> gatherRefToInstall(package::Reference ref,
+                                                          const std::vector<std::string> &modules,
+                                                          const repo::ModuleSources &sources,
+                                                          bool fetchInfo = false);
+    utils::error::Result<void> gatherModuleToInstall(RefToInstall &group,
+                                                     std::string module,
+                                                     std::optional<api::types::v1::Repo> remoteRepo,
+                                                     bool fetchInfo = false);
+    utils::error::Result<void> gatherAppDependencies(std::vector<RefToInstall> &refs,
+                                                     const api::types::v1::PackageInfoV2 &info,
+                                                     const package::Architecture &appArch);
+    utils::error::Result<api::types::v1::PackageInfoV2>
+    getInstallPackageInfo(const RefToInstall &group);
+    void runPostInstallHooks(const package::Reference &ref,
+                             const std::vector<std::string> &modules);
 
     PackageManager &pm;
     repo::OSTreeRepo &repo;

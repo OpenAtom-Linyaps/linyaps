@@ -13,6 +13,7 @@
 #include "ocppi/runtime/config/types/Config.hpp"
 #include "ocppi/runtime/config/types/Process.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -21,11 +22,26 @@
 
 namespace linglong::utils {
 class OverlayFS;
-}
+enum class OverlayMode;
+} // namespace linglong::utils
 
 namespace linglong::runtime {
 
 class RunContext;
+
+enum class ContainerMode : uint8_t {
+    Init,
+    Build,
+    Run,
+};
+
+struct LayerMountOptions
+{
+    ContainerMode mode;
+    // Builder supplies the writable overlays it prepared for these dependencies.
+    std::filesystem::path basePath;
+    std::optional<std::filesystem::path> runtimePath;
+};
 
 class ContainerContext
 {
@@ -47,6 +63,7 @@ public:
     ContainerContext(constract_passkey key,
                      std::string containerID,
                      std::filesystem::path bundleDir,
+                     utils::OverlayMode mode,
                      std::optional<std::filesystem::path> appCache = std::nullopt);
     ~ContainerContext();
 
@@ -59,15 +76,27 @@ public:
     [[nodiscard]] auto getBundleDir() const -> const std::filesystem::path &;
     [[nodiscard]] auto getContainerCache() const -> const std::optional<std::filesystem::path> &;
     void addSecurityContext(std::unique_ptr<SecurityContext> securityContext);
-    auto setupOverlayFS(RunContext &context, bool persistent) -> utils::error::Result<void>;
+    utils::error::Result<void> setupLayerMounts(const RunContext &context,
+                                                const LayerMountOptions &options,
+                                                generator::ContainerCfgBuilder &builder);
     auto genLdConf(const std::string &ldConf, bool overlayEnabled) -> utils::error::Result<void>;
 
 private:
+    utils::error::Result<std::filesystem::path>
+    mountModules(const std::vector<std::filesystem::path> &paths);
+    utils::error::Result<void> mountRootfs(std::vector<std::filesystem::path> lowerdirs,
+                                           bool persistent);
+    utils::error::Result<void>
+    mountOverlay(std::vector<std::filesystem::path> lowerdirs,
+                 const std::filesystem::path &mountPoint,
+                 const std::optional<std::filesystem::path> &writableDir = std::nullopt);
+
     std::string containerID;
     std::filesystem::path bundleDir;
     std::optional<std::filesystem::path> appCache;
     std::vector<std::unique_ptr<SecurityContext>> securityContexts;
-    std::unique_ptr<utils::OverlayFS> overlayFS;
+    utils::OverlayMode overlayMode;
+    std::vector<std::unique_ptr<utils::OverlayFS>> overlays;
 };
 
 class Container

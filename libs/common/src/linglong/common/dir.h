@@ -16,6 +16,10 @@ constexpr auto containerLockPath = "/run/linglong/.lock";
 constexpr auto repoLockPath = "/run/linglong/lock";
 
 constexpr auto cdiDriverRuntimeDir = "/run/linglong-cdi-drv";
+constexpr auto containerInfoRootPath = "/run/linglong";
+
+// Directory for the current user's container usage records and CLI locks.
+std::filesystem::path getUserContainerInfoDir() noexcept;
 
 std::filesystem::path getRuntimeDir() noexcept;
 

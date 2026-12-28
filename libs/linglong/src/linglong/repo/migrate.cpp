@@ -5,18 +5,51 @@
 #include "migrate.h"
 
 #include "configure.h"
-#include "linglong/package/version.h"
+#include "linglong/common/strings.h"
+#include "linglong/package/reference.h"
 #include "linglong/repo/config.h"
+#include "linglong/repo/layer_utils.h"
+#include "linglong/repo/ostree_repo.h"
+#include "linglong/utils/file.h"
+#include "linglong/utils/log/log.h"
 
-#include <gio/gio.h>
-#include <glib.h>
-#include <ostree.h>
-
-#include <filesystem>
+#include <algorithm>
 #include <fstream>
-#include <iostream>
-#include <optional>
-#include <unordered_map>
+#include <map>
+#include <unordered_set>
+#include <vector>
+
+namespace linglong::repo::detail {
+
+std::optional<Version> parseVersion(std::string_view version)
+{
+    auto p1 = version.find('.');
+    if (p1 == std::string::npos) {
+        return std::nullopt;
+    }
+    auto p2 = version.find('.', p1 + 1);
+    if (p2 == std::string::npos) {
+        return std::nullopt;
+    }
+    if (version.find('.', p2 + 1) != std::string::npos) {
+        return std::nullopt;
+    }
+    Version v;
+    try {
+        v.major = std::stoi(std::string{ version.substr(0, p1) });
+        v.minor = std::stoi(std::string{ version.substr(p1 + 1, p2 - p1 - 1) });
+        v.patch = std::stoi(std::string{ version.substr(p2 + 1) });
+    } catch (const std::exception &) {
+        return std::nullopt;
+    }
+    return v;
+}
+
+} // namespace linglong::repo::detail
+
+namespace linglong::repo {
+namespace {
+using detail::Version;
 
 struct MigrateRefData
 {
@@ -24,246 +57,327 @@ struct MigrateRefData
     std::string repoName;
 };
 
-namespace linglong::repo::detail {
-
-std::optional<Version> parseVersion(std::string_view version)
-try {
-    Version v;
-    auto p1 = version.find('.');
-    if (p1 == std::string::npos) {
-        return std::nullopt;
-    }
-    v.major = std::stoi(std::string{ version.substr(0, p1) });
-
-    auto p2 = version.find('.', p1 + 1);
-    if (p2 == std::string::npos) {
-        return std::nullopt;
-    }
-    v.minor = std::stoi(std::string{ version.substr(p1 + 1, p2 - p1 - 1) });
-
-    if (version.find('.', p2 + 1) != std::string::npos) {
-        return std::nullopt;
-    }
-    v.patch = std::stoi(std::string{ version.substr(p2 + 1) });
-
-    return v;
-} catch (std::exception &e) {
-    std::cerr << e.what() << " cause an exception" << std::endl;
-    return std::nullopt;
-}
-
-} // namespace linglong::repo::detail
-
-using linglong::repo::detail::parseVersion;
-using linglong::repo::detail::Version;
-
-int migrateRef(OstreeRepo *repo, const MigrateRefData &data)
+utils::error::Result<void> migrateRef(OstreeRepo *repo, const MigrateRefData &data)
 {
+    LINGLONG_TRACE("migrate legacy repository refs");
+
     g_autoptr(GError) gErr = nullptr;
     g_autoptr(GHashTable) refsTable{ nullptr };
     if (ostree_repo_list_refs(repo, nullptr, &refsTable, nullptr, &gErr) == FALSE) {
-        std::cerr << "couldn't list refs in repo: " << gErr->message << std::endl;
-        return -1;
+        return LINGLONG_ERR(fmt::format("couldn't list refs in repo: {}", gErr->message));
     }
 
-    std::unordered_map<std::string_view, std::string_view> allRefs;
-    g_hash_table_foreach(
-      refsTable,
-      [](gpointer key, gpointer value, gpointer data) { // NOLINT
-          auto &refs = *static_cast<std::unordered_map<std::string_view, std::string_view> *>(data);
-          refs.emplace(static_cast<const char *>(key), static_cast<const char *>(value));
-      },
-      &allRefs);
-
-    if (allRefs.empty()) {
-        return 0;
-    }
-
-    std::unordered_map<std::string_view, std::string_view> needMigrate;
-    auto refPrefix = data.repoName + ":";
-    for (auto it = allRefs.begin(); it != allRefs.end();) {
-        if (it->first.rfind(refPrefix, 0) == 0) {
-            ++it;
-        } else {
-            needMigrate.emplace(it->first, it->second);
-            it = allRefs.erase(it);
+    using Ref = std::pair<std::string_view, std::string_view>;
+    std::vector<Ref> refsToCreate;
+    std::vector<Ref> legacyRefs;
+    const auto refPrefix = data.repoName + ":";
+    GHashTableIter iter;
+    gpointer key = nullptr;
+    gpointer value = nullptr;
+    g_hash_table_iter_init(&iter, refsTable);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        const std::string_view ref(static_cast<const char *>(key));
+        if (ref.find(':') != std::string_view::npos) {
+            continue;
         }
-    }
-
-    for (auto it = needMigrate.begin(); it != needMigrate.end();) {
-        auto tmpRef = refPrefix + std::string{ it->first };
-        if (allRefs.find(tmpRef) != allRefs.end()) {
-            it = needMigrate.erase(it);
-        } else {
-            ++it;
+        const auto parts = common::strings::split(ref, '/');
+        if (parts.size() != 5
+            || !package::Reference::parse(
+              fmt::format("{}:{}/{}/{}", parts[0], parts[1], parts[2], parts[3]))) {
+            continue;
         }
+
+        const std::string_view checksum(static_cast<const char *>(value));
+        const auto prefixed = refPrefix + std::string{ ref };
+        const auto *existing =
+          static_cast<const char *>(g_hash_table_lookup(refsTable, prefixed.c_str()));
+        if (!existing) {
+            refsToCreate.emplace_back(ref, checksum);
+        } else if (checksum != existing) {
+            continue;
+        }
+        // A previous attempt may have committed the new ref but left the old one.
+        legacyRefs.emplace_back(ref, checksum);
     }
 
-    if (needMigrate.empty()) {
-        return 0;
-    }
-
-    if (ostree_repo_prepare_transaction(repo, nullptr, nullptr, &gErr) == FALSE) {
-        std::cerr << "failed to prepare transaction:" << gErr->message << std::endl;
-        return -1;
-    }
-
-    for (auto [ref, checksum] : needMigrate) {
-        ostree_repo_transaction_set_ref(repo, data.repoName.c_str(), ref.data(), checksum.data());
-    }
-
-    if (ostree_repo_commit_transaction(repo, nullptr, nullptr, &gErr) == 0) {
-        std::cerr << "failed to commit transaction:" << gErr->message << std::endl;
-        return -1;
+    if (legacyRefs.empty()) {
+        return LINGLONG_OK;
     }
 
     std::error_code ec;
     auto layers = data.root / "layers";
-    if (!std::filesystem::exists(layers, ec)) {
-        if (ec) {
-            std::cerr << "couldn't get status of " << layers << std::endl;
-        }
-
-        std::cerr << "layers not found: " << layers << std::endl;
-        return -1;
+    const auto layersExist = std::filesystem::exists(layers, ec);
+    if (ec) {
+        return LINGLONG_ERR(fmt::format("couldn't get status of {}", layers), ec);
     }
 
-    for (auto [ref, checksum] : needMigrate) {
-        std::string realRef{ ref };
-        auto lastSlash = ref.find_last_of('/');
-        if (lastSlash == std::string::npos) {
-            std::cerr << "failed to get last slash in " << ref << std::endl;
-            continue;
-        }
-
-        auto module = ref.substr(lastSlash + 1);
-        auto oldLayerPath = layers / ref;
-        if (!std::filesystem::exists(oldLayerPath, ec)) {
-            if (ec) {
-                std::cerr << "couldn't get status of layer directory " << oldLayerPath << std::endl;
-                continue;
-            }
-
-            if (module == "runtime") {
-                auto fallback = std::string{ ref.substr(0, lastSlash) } + "/binary";
-                auto fallbackPath = layers / fallback;
-                if (!std::filesystem::exists(fallbackPath, ec)) {
-                    if (ec) {
-                        std::cerr << "couldn't get status of layer directory " << fallbackPath
-                                  << std::endl;
-                    }
-
+    if (layersExist) {
+        for (auto [ref, checksum] : legacyRefs) {
+            std::string realRef{ ref };
+            auto lastSlash = ref.find_last_of('/');
+            auto module = ref.substr(lastSlash + 1);
+            auto oldLayerPath = layers / ref;
+            if (!std::filesystem::exists(oldLayerPath, ec)) {
+                if (ec) {
+                    LogW("couldn't get status of layer directory {}: {}",
+                         oldLayerPath.string(),
+                         ec.message());
                     continue;
                 }
 
-                realRef = std::move(fallback);
-            } else {
-                continue;
+                if (module == "runtime") {
+                    auto fallback = std::string{ ref.substr(0, lastSlash) } + "/binary";
+                    auto fallbackPath = layers / fallback;
+                    if (!std::filesystem::exists(fallbackPath, ec)) {
+                        if (ec) {
+                            LogW("couldn't get status of layer directory {}: {}",
+                                 fallbackPath.string(),
+                                 ec.message());
+                        }
+
+                        continue;
+                    }
+
+                    realRef = std::move(fallback);
+                } else {
+                    continue;
+                }
+            }
+
+            auto newLayerPath = layers / checksum;
+            std::filesystem::create_symlink(realRef, newLayerPath, ec);
+            if (ec && ec != std::errc::file_exists) {
+                return LINGLONG_ERR(fmt::format("couldn't create symlink from {} to {}",
+                                                oldLayerPath.string(),
+                                                newLayerPath.string()),
+                                    ec);
             }
         }
 
-        auto newLayerPath = layers / checksum;
-        std::filesystem::create_symlink(realRef, newLayerPath, ec);
-        if (ec && ec != std::errc::file_exists) {
-            std::cerr << "couldn't create symlink from " << oldLayerPath << " to " << newLayerPath
-                      << std::endl;
-            return -1;
+        auto synced = utils::syncDirectory(layers);
+        if (!synced) {
+            return LINGLONG_ERR("cannot sync migrated layer links", synced);
+        }
+    } else {
+        LogW("layers not found: {}", layers);
+    }
+
+    if (!refsToCreate.empty()) {
+        if (ostree_repo_prepare_transaction(repo, nullptr, nullptr, &gErr) == FALSE) {
+            return LINGLONG_ERR(fmt::format("failed to prepare transaction: {}", gErr->message));
+        }
+
+        for (auto [ref, checksum] : refsToCreate) {
+            ostree_repo_transaction_set_ref(repo,
+                                            data.repoName.c_str(),
+                                            ref.data(),
+                                            checksum.data());
+        }
+
+        if (ostree_repo_commit_transaction(repo, nullptr, nullptr, &gErr) == 0) {
+            return LINGLONG_ERR(fmt::format("failed to commit transaction: {}", gErr->message));
         }
     }
 
-    return 1;
+    // Keep the old refs until every replacement is committed. A retry can finish any
+    // remaining deletions without losing the only ref to a commit.
+    for (const auto &[ref, checksum] : legacyRefs) {
+        if (!ostree_repo_set_ref_immediate(repo, nullptr, ref.data(), nullptr, nullptr, &gErr)) {
+            return LINGLONG_ERR(
+              fmt::format("failed to remove legacy ref {}: {}", ref, gErr->message));
+        }
+    }
+
+    return LINGLONG_OK;
 }
 
-int dispatchMigrations(const Version &from,
-                       const std::filesystem::path &root,
-                       const linglong::api::types::v1::RepoConfigV2 &cfg)
+// Recover each reference independently. Only the package manager enforces a
+// single application version during installation and pruning.
+void selectInstalledLayers(std::vector<LayerItem> &layers)
 {
-    std::error_code ec;
-    std::filesystem::path ostreeRepo = root / "repo";
-    if (!std::filesystem::exists(ostreeRepo, ec)) {
-        if (ec) {
-            std::cerr << "couldn't get status of " << ostreeRepo << std::endl;
+    std::map<std::string, std::map<std::string, LayerItem *>> groups;
+    for (auto &layer : layers) {
+        if (layer.state != LayerState::Ready) {
+            continue;
         }
-
-        return 0;
+        auto ref = package::Reference::fromPackageInfo(layer.info);
+        if (!ref) {
+            continue;
+        }
+        auto &slot = groups[ref->toString()][layer.info.packageInfoV2Module];
+        if (!slot || !isAvailable(*slot) || isAvailable(layer)) {
+            if (slot) {
+                slot->deleted = true;
+            }
+            slot = &layer;
+        } else {
+            layer.deleted = true;
+        }
     }
-
-    g_autoptr(GError) gErr = nullptr;
-    g_autoptr(GFile) repoPath = nullptr;
-    g_autoptr(OstreeRepo) repo = nullptr;
-
-    repoPath = g_file_new_for_path(ostreeRepo.c_str());
-    repo = ostree_repo_new(repoPath);
-    if (ostree_repo_open(repo, nullptr, &gErr) == FALSE) {
-        std::cerr << "couldn't open repo " << ostreeRepo << ":" << gErr->message << std::endl;
-        return -1;
+    for (auto &[name, group] : groups) {
+        auto main = group.find("binary");
+        if (main == group.end()) {
+            main = group.find("runtime");
+        }
+        if (main != group.end() && isAvailable(*main->second)) {
+            continue;
+        }
+        for (auto &[module, layer] : group) {
+            layer->deleted = true;
+        }
     }
-
-    int ret{ std::numeric_limits<int>::max() };
-    auto version_1_7_0 = parseVersion("1.7.0");
-    if (from < *version_1_7_0) {
-        const auto &defaultRepo = linglong::repo::getDefaultRepo(cfg);
-        ret = migrateRef(repo, MigrateRefData{ .root = root, .repoName = defaultRepo.name });
-    }
-
-    return ret;
 }
 
-namespace linglong::repo {
-MigrateResult tryMigrate(const std::filesystem::path &root,
-                         const linglong::api::types::v1::RepoConfigV2 &cfg) noexcept
+} // namespace
+
+utils::error::Result<bool> detail::migrateLegacyLayout(::OstreeRepo *repo,
+                                                       const std::filesystem::path &root,
+                                                       const api::types::v1::RepoConfigV2 &config)
 {
+    LINGLONG_TRACE("migrate refs and directories from before 1.7");
+
     std::error_code ec;
-    if (!std::filesystem::exists(root, ec)) {
-        if (ec) {
-            std::cerr << "couldn't get status of " << root << std::endl;
-            return MigrateResult::Failed;
+    const auto marker = root / ".version";
+    std::string programVersion = "1.5.0";
+    if (std::filesystem::exists(marker, ec)) {
+        auto contents = utils::readFile(marker);
+        if (!contents) {
+            return LINGLONG_ERR(contents);
         }
-
-        return MigrateResult::NoChange;
+        programVersion = std::move(*contents);
+    } else if (ec) {
+        return LINGLONG_ERR("cannot inspect repository version", ec);
     }
 
-    std::optional<std::string> repoVersion;
-    std::filesystem::path version = std::filesystem::path{ root } / ".version";
-    if (std::filesystem::exists(version, ec)) {
-        std::ifstream in{ version };
-        if (!in.is_open()) {
-            std::cerr << "couldn't open " << version << std::endl;
-            return MigrateResult::Failed;
+    if (programVersion == LINGLONG_VERSION) {
+        return false;
+    }
+
+    auto parsed = detail::parseVersion(programVersion);
+    if (!parsed) {
+        return LINGLONG_ERR("invalid repository program version: " + programVersion);
+    }
+
+    if (!(*parsed < Version{ 1, 7, 0 })) {
+        return true;
+    }
+
+    const auto &remote = getDefaultRepo(config);
+    auto migrated = migrateRef(repo, { root, remote.name });
+    if (!migrated) {
+        return LINGLONG_ERR("cannot migrate legacy repository layout", migrated);
+    }
+    return true;
+}
+
+utils::error::Result<void> OSTreeRepo::migrateState(std::vector<LayerItem> layers)
+{
+    LINGLONG_TRACE("migrate legacy repository state");
+
+    api::types::v1::RepositoryCache snapshot{
+        .config = cfg,
+        .llVersion = LINGLONG_VERSION,
+        .version = RepoCache::currentVersion,
+    };
+
+    std::unordered_set<std::string> seen;
+    for (auto &item : layers) {
+        if (!package::Reference::fromPackageInfo(item.info)
+            || !ostree_validate_checksum_string(item.commit.c_str(), nullptr)) {
+            LogW("Skipping invalid legacy layer {}", item.commit);
+            continue;
         }
-
-        std::stringstream buffer;
-        buffer << in.rdbuf();
-        repoVersion = buffer.str();
+        if (seen.insert(item.commit).second) {
+            item.state = LayerState::Ready;
+            snapshot.layers.push_back(std::move(item));
+        }
     }
+    selectInstalledLayers(snapshot.layers);
 
-    auto repoVer = repoVersion.value_or("1.5.0");
-    if (repoVer == LINGLONG_VERSION) {
-        return MigrateResult::NoChange;
+    cache = std::make_unique<RepoCache>(cacheFilePath());
+    auto staged = cache->replaceSnapshot(std::move(snapshot));
+    if (!staged) {
+        return LINGLONG_ERR(staged);
     }
-
-    auto from = parseVersion(repoVer);
-    if (!from) {
-        std::cerr << "failed to parse repo version " << repoVer << std::endl;
-        return MigrateResult::Failed;
+    auto committed = cache->commit();
+    if (!committed) {
+        return LINGLONG_ERR("cannot save migrated repository", committed);
     }
+    return LINGLONG_OK;
+}
 
-    auto ret = dispatchMigrations(*from, root, cfg);
-    if (ret == -1) {
-        return MigrateResult::Failed;
+utils::error::Result<void>
+OSTreeRepo::recoverCache(const RepositoryWriteLock &writeLock,
+                         const api::types::v1::RepoConfigV2 &recoveredConfig) noexcept
+{
+    LINGLONG_TRACE("recover missing repository state");
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
     }
-
-    auto result = ret == 0 ? MigrateResult::NoChange : MigrateResult::Success;
-
-    std::ofstream out;
-    out.open(version, std::ios_base::out | std::ios_base::trunc);
-    if (!out.is_open()) {
-        std::cerr << "couldn't open " << version << std::endl;
-        return MigrateResult::Failed;
+    auto layers = scanOstreeLayers();
+    if (!layers) {
+        return LINGLONG_ERR(layers);
     }
-    out << LINGLONG_VERSION;
-    out.close();
+    std::vector<LayerItem> recovered;
+    for (auto &item : *layers) {
+        if (package::Reference::fromPackageInfo(item.info)) {
+            item.state = LayerState::Ready;
+            recovered.push_back(std::move(item));
+        }
+    }
+    selectInstalledLayers(recovered);
+    // Retired layers remain addressable for cleanup but have no deployment to prepare.
+    std::vector<LayerItem> retired;
+    auto unselected = std::stable_partition(recovered.begin(), recovered.end(), isAvailable);
+    retired.assign(unselected, recovered.end());
+    recovered.erase(unselected, recovered.end());
+    for (auto &item : recovered) {
+        auto directory = prepareLayerDirectory(item);
+        if (!directory) {
+            return LINGLONG_ERR("cannot restore layer " + item.commit, directory);
+        }
+        item.state = LayerState::CheckingOut;
+    }
+    auto finished = finishLayers(writeLock, recovered);
+    if (!finished) {
+        return LINGLONG_ERR(finished);
+    }
+    recovered.insert(recovered.end(), retired.begin(), retired.end());
+    cache = std::make_unique<RepoCache>(cacheFilePath());
+    auto initialized = cache->initialize(recoveredConfig, std::move(recovered));
+    if (!initialized) {
+        return LINGLONG_ERR(initialized);
+    }
+    auto published = publishRepositoryViews(writeLock);
+    if (!published) {
+        return LINGLONG_ERR(published);
+    }
+    // Publish only a fully prepared snapshot. Until this commit, retries still enter
+    // recovery because no intermediate state file has been written.
+    auto committed = cache->commit();
+    if (!committed) {
+        return LINGLONG_ERR("cannot save recovered repository", committed);
+    }
+    return LINGLONG_OK;
+}
 
-    return result;
+utils::error::Result<void>
+OSTreeRepo::publishRepositoryViews(const RepositoryWriteLock &writeLock) noexcept
+{
+    LINGLONG_TRACE("publish default repository views before committing state");
+    const auto layers = queryLayers(LayerQuery::available());
+    auto views = selectDefaultViews(layers);
+    if (!views) {
+        return LINGLONG_ERR(views);
+    }
+    auto exported = exportAllEntries(writeLock, layers, *views);
+    if (!exported) {
+        return LINGLONG_ERR("cannot publish prepared repository views", exported);
+    }
+    auto marked = utils::writeFile(getEntriesDir() / ".version", LINGLONG_EXPORT_VERSION);
+    if (!marked) {
+        return LINGLONG_ERR(marked);
+    }
+    return LINGLONG_OK;
 }
 } // namespace linglong::repo

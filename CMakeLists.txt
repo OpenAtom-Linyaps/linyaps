@@ -522,7 +522,7 @@ endif()
 message(STATUS "compiling with Qt${QT_VERSION_MAJOR}")
 
 pkg_search_module(glib2 REQUIRED IMPORTED_TARGET glib-2.0)
-pkg_search_module(ostree1 REQUIRED IMPORTED_TARGET ostree-1)
+pkg_search_module(ostree1 REQUIRED IMPORTED_TARGET ostree-1>=2017.1)
 pkg_search_module(ELF REQUIRED IMPORTED_TARGET libelf)
 pkg_search_module(uuid REQUIRED IMPORTED_TARGET uuid)
 

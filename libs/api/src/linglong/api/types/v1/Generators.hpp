@@ -30,8 +30,8 @@
 #include "linglong/api/types/v1/Device.hpp"
 #include "linglong/api/types/v1/RunContextConfig.hpp"
 #include "linglong/api/types/v1/RepositoryCache.hpp"
-#include "linglong/api/types/v1/RepositoryCacheMergedItem.hpp"
 #include "linglong/api/types/v1/RepositoryCacheLayersItem.hpp"
+#include "linglong/api/types/v1/RepositoryLayerState.hpp"
 #include "linglong/api/types/v1/RepoConfigV2.hpp"
 #include "linglong/api/types/v1/RepoConfig.hpp"
 #include "linglong/api/types/v1/Repo.hpp"
@@ -266,9 +266,6 @@ void to_json(json & j, const RepoConfigV2 & x);
 void from_json(const json & j, RepositoryCacheLayersItem & x);
 void to_json(json & j, const RepositoryCacheLayersItem & x);
 
-void from_json(const json & j, RepositoryCacheMergedItem & x);
-void to_json(json & j, const RepositoryCacheMergedItem & x);
-
 void from_json(const json & j, RepositoryCache & x);
 void to_json(json & j, const RepositoryCache & x);
 
@@ -301,6 +298,9 @@ void to_json(json & j, const DeviceOption & x);
 
 void from_json(const json & j, InteractionMessageType & x);
 void to_json(json & j, const InteractionMessageType & x);
+
+void from_json(const json & j, RepositoryLayerState & x);
+void to_json(json & j, const RepositoryLayerState & x);
 
 void from_json(const json & j, State & x);
 void to_json(json & j, const State & x);
@@ -783,6 +783,7 @@ j["export-paths"] = x.exportPaths;
 
 inline void from_json(const json & j, ExtensionDefine& x) {
 x.allowEnv = get_stack_optional<std::map<std::string, std::string>>(j, "allow_env");
+x.channel = get_stack_optional<std::string>(j, "channel");
 x.directory = j.at("directory").get<std::string>();
 x.name = j.at("name").get<std::string>();
 x.version = j.at("version").get<std::string>();
@@ -792,6 +793,9 @@ inline void to_json(json & j, const ExtensionDefine & x) {
 j = json::object();
 if (x.allowEnv) {
 j["allow_env"] = x.allowEnv;
+}
+if (x.channel) {
+j["channel"] = x.channel;
 }
 j["directory"] = x.directory;
 j["name"] = x.name;
@@ -1098,6 +1102,7 @@ inline void from_json(const json & j, PackageManager1InstallParametersPacakge& x
 x.channel = get_stack_optional<std::string>(j, "channel");
 x.id = j.at("id").get<std::string>();
 x.modules = get_stack_optional<std::vector<std::string>>(j, "modules");
+x.optionalModules = get_stack_optional<std::vector<std::string>>(j, "optionalModules");
 x.version = get_stack_optional<std::string>(j, "version");
 }
 
@@ -1109,6 +1114,9 @@ j["channel"] = x.channel;
 j["id"] = x.id;
 if (x.modules) {
 j["modules"] = x.modules;
+}
+if (x.optionalModules) {
+j["optionalModules"] = x.optionalModules;
 }
 if (x.version) {
 j["version"] = x.version;
@@ -1142,6 +1150,7 @@ j["repos"] = x.repos;
 }
 
 inline void from_json(const json & j, PackageManager1Package& x) {
+x.arch = get_stack_optional<std::string>(j, "arch");
 x.channel = get_stack_optional<std::string>(j, "channel");
 x.id = j.at("id").get<std::string>();
 x.packageManager1PackageModule = get_stack_optional<std::string>(j, "module");
@@ -1150,6 +1159,9 @@ x.version = get_stack_optional<std::string>(j, "version");
 
 inline void to_json(json & j, const PackageManager1Package & x) {
 j = json::object();
+if (x.arch) {
+j["arch"] = x.arch;
+}
 if (x.channel) {
 j["channel"] = x.channel;
 }
@@ -1317,6 +1329,7 @@ x.commit = j.at("commit").get<std::string>();
 x.deleted = get_stack_optional<bool>(j, "deleted");
 x.info = j.at("info").get<PackageInfoV2>();
 x.repo = j.at("repo").get<std::string>();
+x.state = get_stack_optional<RepositoryLayerState>(j, "state");
 }
 
 inline void to_json(json & j, const RepositoryCacheLayersItem & x) {
@@ -1327,26 +1340,8 @@ j["deleted"] = x.deleted;
 }
 j["info"] = x.info;
 j["repo"] = x.repo;
-}
-
-inline void from_json(const json & j, RepositoryCacheMergedItem& x) {
-x.binaryCommit = get_stack_optional<std::string>(j, "binaryCommit");
-x.commits = j.at("commits").get<std::vector<std::string>>();
-x.id = j.at("id").get<std::string>();
-x.modules = j.at("modules").get<std::vector<std::string>>();
-x.name = get_stack_optional<std::string>(j, "name");
-}
-
-inline void to_json(json & j, const RepositoryCacheMergedItem & x) {
-j = json::object();
-if (x.binaryCommit) {
-j["binaryCommit"] = x.binaryCommit;
-}
-j["commits"] = x.commits;
-j["id"] = x.id;
-j["modules"] = x.modules;
-if (x.name) {
-j["name"] = x.name;
+if (x.state) {
+j["state"] = x.state;
 }
 }
 
@@ -1354,7 +1349,6 @@ inline void from_json(const json & j, RepositoryCache& x) {
 x.config = j.at("config").get<RepoConfigV2>();
 x.layers = j.at("layers").get<std::vector<RepositoryCacheLayersItem>>();
 x.llVersion = j.at("ll-version").get<std::string>();
-x.merged = get_stack_optional<std::vector<RepositoryCacheMergedItem>>(j, "merged");
 x.version = j.at("version").get<std::string>();
 }
 
@@ -1363,9 +1357,6 @@ j = json::object();
 j["config"] = x.config;
 j["layers"] = x.layers;
 j["ll-version"] = x.llVersion;
-if (x.merged) {
-j["merged"] = x.merged;
-}
 j["version"] = x.version;
 }
 
@@ -1376,6 +1367,7 @@ x.cdiDevices = get_stack_optional<std::vector<CdiDeviceEntry>>(j, "cdiDevices");
 x.extensions = get_stack_optional<std::map<std::string, std::vector<std::string>>>(j, "extensions");
 x.hostDynamic = get_stack_optional<std::vector<Mount>>(j, "hostDynamic");
 x.instance = get_stack_optional<std::string>(j, "instance");
+x.modules = get_stack_optional<std::map<std::string, std::map<std::string, std::string>>>(j, "modules");
 x.mounts = get_stack_optional<std::vector<Mount>>(j, "mounts");
 x.overlayfs = get_stack_optional<std::string>(j, "overlayfs");
 x.resolvConf = get_stack_optional<std::string>(j, "resolvConf");
@@ -1403,6 +1395,9 @@ j["hostDynamic"] = x.hostDynamic;
 }
 if (x.instance) {
 j["instance"] = x.instance;
+}
+if (x.modules) {
+j["modules"] = x.modules;
 }
 if (x.mounts) {
 j["mounts"] = x.mounts;
@@ -1432,6 +1427,7 @@ x.env = get_stack_optional<std::map<std::string, std::string>>(j, "env");
 x.extDefs = get_stack_optional<std::map<std::string, std::vector<ExtensionDefine>>>(j, "ext_defs");
 x.instances = get_stack_optional<std::map<std::string, RuntimeConfigure>>(j, "instances");
 x.mounts = get_stack_optional<std::vector<Mount>>(j, "mounts");
+x.overlayfs = get_stack_optional<std::string>(j, "overlayfs");
 }
 
 inline void to_json(json & j, const RuntimeConfigure & x) {
@@ -1462,6 +1458,9 @@ j["instances"] = x.instances;
 }
 if (x.mounts) {
 j["mounts"] = x.mounts;
+}
+if (x.overlayfs) {
+j["overlayfs"] = x.overlayfs;
 }
 }
 
@@ -1588,6 +1587,7 @@ x.repo = get_stack_optional<Repo>(j, "Repo");
 x.repoConfig = get_stack_optional<RepoConfig>(j, "RepoConfig");
 x.repoConfigV2 = get_stack_optional<RepoConfigV2>(j, "RepoConfigV2");
 x.repositoryCache = get_stack_optional<RepositoryCache>(j, "RepositoryCache");
+x.repositoryLayerState = get_stack_optional<RepositoryLayerState>(j, "RepositoryLayerState");
 x.runContextConfig = get_stack_optional<RunContextConfig>(j, "RunContextConfig");
 x.runtimeConfigure = get_stack_optional<RuntimeConfigure>(j, "RuntimeConfigure");
 x.state = get_stack_optional<State>(j, "State");
@@ -1752,6 +1752,9 @@ j["RepoConfigV2"] = x.repoConfigV2;
 if (x.repositoryCache) {
 j["RepositoryCache"] = x.repositoryCache;
 }
+if (x.repositoryLayerState) {
+j["RepositoryLayerState"] = x.repositoryLayerState;
+}
 if (x.runContextConfig) {
 j["RunContextConfig"] = x.runContextConfig;
 }
@@ -1790,9 +1793,11 @@ default: throw std::runtime_error("Unexpected value in enumeration \"DeviceOptio
 inline void from_json(const json & j, InteractionMessageType & x) {
 if (j == "Downgrade") x = InteractionMessageType::Downgrade;
 else if (j == "Install") x = InteractionMessageType::Install;
+else if (j == "Overwrite") x = InteractionMessageType::Overwrite;
 else if (j == "Uninstall") x = InteractionMessageType::Uninstall;
 else if (j == "Unknown") x = InteractionMessageType::Unknown;
 else if (j == "Upgrade") x = InteractionMessageType::Upgrade;
+else if (j == "UseNewChannel") x = InteractionMessageType::UseNewChannel;
 else { throw std::runtime_error("Input JSON does not conform to schema!"); }
 }
 
@@ -1800,10 +1805,28 @@ inline void to_json(json & j, const InteractionMessageType & x) {
 switch (x) {
 case InteractionMessageType::Downgrade: j = "Downgrade"; break;
 case InteractionMessageType::Install: j = "Install"; break;
+case InteractionMessageType::Overwrite: j = "Overwrite"; break;
 case InteractionMessageType::Uninstall: j = "Uninstall"; break;
 case InteractionMessageType::Unknown: j = "Unknown"; break;
 case InteractionMessageType::Upgrade: j = "Upgrade"; break;
+case InteractionMessageType::UseNewChannel: j = "UseNewChannel"; break;
 default: throw std::runtime_error("Unexpected value in enumeration \"InteractionMessageType\": " + std::to_string(static_cast<int>(x)));
+}
+}
+
+inline void from_json(const json & j, RepositoryLayerState & x) {
+if (j == "checking-out") x = RepositoryLayerState::CheckingOut;
+else if (j == "ready") x = RepositoryLayerState::Ready;
+else if (j == "removing") x = RepositoryLayerState::Removing;
+else { throw std::runtime_error("Input JSON does not conform to schema!"); }
+}
+
+inline void to_json(json & j, const RepositoryLayerState & x) {
+switch (x) {
+case RepositoryLayerState::CheckingOut: j = "checking-out"; break;
+case RepositoryLayerState::Ready: j = "ready"; break;
+case RepositoryLayerState::Removing: j = "removing"; break;
+default: throw std::runtime_error("Unexpected value in enumeration \"RepositoryLayerState\": " + std::to_string(static_cast<int>(x)));
 }
 }
 

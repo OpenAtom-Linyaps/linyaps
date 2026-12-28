@@ -78,6 +78,7 @@ namespace types {
 namespace v1 {
 enum class DeviceOption : int;
 enum class InteractionMessageType : int;
+enum class RepositoryLayerState : int;
 enum class State : int;
 }
 }
@@ -151,6 +152,7 @@ std::optional<Repo> repo;
 std::optional<RepoConfig> repoConfig;
 std::optional<RepoConfigV2> repoConfigV2;
 std::optional<RepositoryCache> repositoryCache;
+std::optional<RepositoryLayerState> repositoryLayerState;
 std::optional<RunContextConfig> runContextConfig;
 std::optional<RuntimeConfigure> runtimeConfigure;
 std::optional<State> state;

@@ -12,6 +12,7 @@
 #include "linglong/utils/log/formatter.h"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +21,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace linglong::utils::filelock;
 using namespace linglong::utils::error;
@@ -342,6 +345,50 @@ TEST_F(FileLockTest, MoveAssignment)
     ASSERT_TRUE(reopened) << fmt::format("{}", reopened.error());
 }
 
+TEST_F(FileLockTest, MoveAssignmentReleasesPreviousResources)
+{
+    TempDir tempDir;
+    const auto oldPath = tempDir.path() / "old.lock";
+    const auto newPath = tempDir.path() / "new.lock";
+    auto target = FileLock::create(oldPath, LockType::Write);
+    auto source = FileLock::create(newPath, LockType::Write);
+    ASSERT_TRUE(target);
+    ASSERT_TRUE(source);
+    ASSERT_TRUE(target->lock(LockType::Write));
+    ASSERT_TRUE(source->lock(LockType::Write));
+    const int oldFd = target->nativeHandle();
+    const int newFd = source->nativeHandle();
+
+    *target = std::move(*source);
+    EXPECT_EQ(target->nativeHandle(), newFd);
+    EXPECT_TRUE(target->isLocked());
+    EXPECT_EQ(source->nativeHandle(), -1);
+    EXPECT_EQ(::fcntl(oldFd, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+
+    // Another process can lock the old file, but cannot lock the transferred file.
+    TestProcess oldProbe({ "filelock", "write-available", oldPath.string() });
+    ASSERT_EQ(oldProbe.wait(), 0) << oldProbe.stderrOutput();
+    TestProcess newProbe({ "filelock", "write-busy", newPath.string() });
+    ASSERT_EQ(newProbe.wait(), 0) << newProbe.stderrOutput();
+
+    // The old path registration was removed; the new path still belongs to target.
+    EXPECT_TRUE(FileLock::create(oldPath, LockType::Write, false));
+    EXPECT_FALSE(FileLock::create(newPath, LockType::Write, false));
+}
+
+TEST_F(FileLockTest, DestructorClosesDescriptorZero)
+{
+    TempDir tempDir;
+    const auto path = tempDir.path() / "zero.lock";
+    {
+        auto initial = FileLock::create(path, LockType::Write);
+        ASSERT_TRUE(initial);
+    }
+    TestProcess child({ "filelock", "descriptor-zero", path.string() });
+    ASSERT_EQ(child.wait(), 0) << child.stderrOutput();
+}
+
 // Test tryLock when already locked same type
 TEST_F(FileLockTest, TryLockAlreadyLockedSameType)
 {
@@ -396,9 +443,22 @@ int runFileLockHelper(const std::vector<std::string> &arguments)
 {
     if (arguments.size() != 2
         || (arguments[0] != "write-busy" && arguments[0] != "timeout"
-            && arguments[0] != "read-shared" && arguments[0] != "write-exclusive")) {
+            && arguments[0] != "read-shared" && arguments[0] != "write-exclusive"
+            && arguments[0] != "write-available" && arguments[0] != "descriptor-zero")) {
         std::cerr << "invalid filelock helper arguments\n";
         return 2;
+    }
+
+    if (arguments[0] == "descriptor-zero") {
+        // Isolate stdin changes from the test runner, including failure paths.
+        ::close(STDIN_FILENO);
+        {
+            auto lock = FileLock::create(arguments[1], LockType::Write, false);
+            if (!lock || lock->nativeHandle() != STDIN_FILENO || !lock->lock(LockType::Write)) {
+                return 1;
+            }
+        }
+        return ::fcntl(STDIN_FILENO, F_GETFD) == -1 && errno == EBADF ? 0 : 1;
     }
 
     const auto type = arguments[0] == "read-shared" ? LockType::Read : LockType::ReadWrite;
@@ -431,7 +491,7 @@ int runFileLockHelper(const std::vector<std::string> &arguments)
         return 1;
     }
 
-    return check(lock->tryLock(LockType::Write), false) ? 0 : 1;
+    return check(lock->tryLock(LockType::Write), arguments[0] == "write-available") ? 0 : 1;
 }
 
 } // namespace linglong::test

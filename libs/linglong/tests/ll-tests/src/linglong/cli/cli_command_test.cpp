@@ -49,6 +49,7 @@
 namespace {
 
 using namespace linglong;
+using repo::LocalResolvePolicy;
 namespace v1 = api::types::v1;
 
 constexpr const char *kObjectPath = "/org/deepin/linglong/PackageManager1";
@@ -347,15 +348,15 @@ class MockRepo : public repo::OSTreeRepo
 {
 public:
     explicit MockRepo(const std::filesystem::path &path)
-        : repo::OSTreeRepo(path, makeRepoConfig())
+        : repo::OSTreeRepo(path)
     {
     }
 
-    bool initialize() { return this->init(true).has_value(); }
+    bool initialize() { return this->createNew(makeRepoConfig()).has_value(); }
 
     MOCK_METHOD(utils::error::Result<package::Reference>,
-                clearReferenceLocal,
-                (const package::FuzzyReference &, bool),
+                resolveLocal,
+                (const package::FuzzyReference &, LocalResolvePolicy),
                 (override, const, noexcept));
     MOCK_METHOD(utils::error::Result<package::LayerDir>,
                 getLayerDir,
@@ -374,8 +375,8 @@ public:
                 (const package::ReferenceWithRepo &, const std::string &),
                 (override, noexcept));
     MOCK_METHOD(utils::error::Result<package::ReferenceWithRepo>,
-                latestRemoteReference,
-                (const package::FuzzyReference &),
+                resolveRemoteRequirement,
+                (const package::FuzzyReference &, const std::string &module),
                 (override, const, noexcept));
 };
 
@@ -611,15 +612,15 @@ TEST_F(CliCommandTest, InstallRunsTaskAndPrintsSuccess)
 
 TEST_F(CliCommandTest, InstallFromFileRunsTaskAndPrintsSuccess)
 {
-    const auto packagePath = tempDir->path() / "org.example.App_1.0_x86_64_binary.layer";
-    std::ofstream(packagePath) << "layer placeholder";
+    const auto packagePath = tempDir->path() / "org.example.App_1.0_x86_64.uab";
+    std::ofstream(packagePath) << "uab placeholder";
     publishTask(commonResult("installed from file"));
 
     EXPECT_CALL(*printer, printMessage("installed from file"));
 
     EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = packagePath.string() }), 0);
     EXPECT_EQ(pkgManService->lastMethod, QStringLiteral("InstallFromFile"));
-    EXPECT_EQ(pkgManService->lastParams.value("fileType").toString(), QStringLiteral("layer"));
+    EXPECT_EQ(pkgManService->lastParams.value("fileType").toString(), QStringLiteral("uab"));
 }
 
 TEST_F(CliCommandTest, InstallMapsKnownErrorCodesToUserMessages)
@@ -747,15 +748,52 @@ TEST_F(CliCommandTest, UninstallRunsTaskAndMapsErrorCodes)
     }
 }
 
-TEST_F(CliCommandTest, UninstallReportsMultipleVersionsWithDetail)
+TEST_F(CliCommandTest, UninstallReportsAmbiguityAndForwardsCompleteReferenceOnRetry)
 {
-    useError(static_cast<int>(utils::error::ErrorCode::AppUninstallMultipleVersions),
-             "org.example.App/1.0.0\norg.example.App/2.0.0");
-
+    const std::string beta = "beta:org.example.App/1.0.0/x86_64";
+    const std::string main = "main:org.example.App/1.0.0/x86_64";
+    useError(static_cast<int>(utils::error::ErrorCode::AmbiguousReference), beta + "\n" + main);
     EXPECT_CALL(*printer,
-                printMessage(testing::AllOf(testing::HasSubstr("Multiple versions"),
-                                            testing::HasSubstr("org.example.App/2.0.0"))));
+                printMessage(testing::AllOf(testing::HasSubstr("Multiple installed references"),
+                                            testing::HasSubstr(beta + "\n" + main))));
     EXPECT_EQ(cli->uninstall(cli::UninstallOptions{ .appid = "org.example.App" }), -1);
+
+    useError(0);
+    publishTask(commonResult("uninstalled"));
+    EXPECT_CALL(*printer, printMessage("uninstalled"));
+    EXPECT_EQ(cli->uninstall(cli::UninstallOptions{ .appid = beta }), 0);
+    const auto packageArgument = pkgManService->lastParams.value("package");
+    ASSERT_TRUE(packageArgument.canConvert<QDBusArgument>());
+    const auto package = qdbus_cast<QVariantMap>(packageArgument.value<QDBusArgument>());
+    EXPECT_EQ(package.value("id").toString(), QStringLiteral("org.example.App"));
+    EXPECT_EQ(package.value("channel").toString(), QStringLiteral("beta"));
+    EXPECT_EQ(package.value("version").toString(), QStringLiteral("1.0.0"));
+    EXPECT_EQ(package.value("arch").toString(), QStringLiteral("x86_64"));
+}
+
+TEST_F(CliCommandTest, AmbiguousLocalCommandsShowMatchingReferences)
+{
+    const std::string refs = "beta:org.example.App/1.0.0/x86_64\nmain:org.example.App/1.0.0/x86_64";
+    EXPECT_CALL(*repoOwner, resolveLocal(testing::_, LocalResolvePolicy::Target))
+      .Times(5)
+      .WillRepeatedly([&]() -> utils::error::Result<package::Reference> {
+          LINGLONG_TRACE("multiple installed references");
+          return LINGLONG_ERR(refs, utils::error::ErrorCode::AmbiguousReference);
+      });
+    EXPECT_CALL(*printer, printMessage(testing::HasSubstr(refs))).Times(5);
+    EXPECT_CALL(*printer, printErr(testing::_)).Times(0);
+    EXPECT_CALL(*repoOwner, getLayerItem(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*repoOwner, getLayerDir(testing::_, testing::_)).Times(0);
+
+    CLI::App app;
+    app.add_subcommand("dir");
+    app.add_subcommand("remote-info");
+    app.parse("dir");
+    EXPECT_EQ(cli->inspect(&app, cli::InspectOptions{ .appid = "org.example.App" }), -1);
+    EXPECT_EQ(cli->info({ "org.example.App" }), -1);
+    EXPECT_EQ(cli->content({ "org.example.App" }), -1);
+    EXPECT_EQ(cli->depends(cli::DependsOptions{ .appid = "org.example.App" }), -1);
+    EXPECT_EQ(cli->upgrade(cli::UpgradeOptions{ .appid = "org.example.App" }), -1);
 }
 
 TEST_F(CliCommandTest, UninstallReportsRunningApplicationThroughNotifier)
@@ -767,10 +805,33 @@ TEST_F(CliCommandTest, UninstallReportsRunningApplicationThroughNotifier)
     EXPECT_EQ(cli->uninstall(cli::UninstallOptions{ .appid = "org.example.App" }), -1);
 }
 
+TEST_F(CliCommandTest, UpgradeDoesNotFallBackToAnotherInstalledChannel)
+{
+    EXPECT_CALL(*repoOwner,
+                resolveLocal(testing::Field(&package::FuzzyReference::channel, "beta"),
+                             LocalResolvePolicy::Target))
+      .WillOnce([]() -> utils::error::Result<package::Reference> {
+          LINGLONG_TRACE("missing installed channel");
+          return LINGLONG_ERR("not installed", utils::error::ErrorCode::AppNotFoundFromLocal);
+      });
+    EXPECT_CALL(*printer, printMessage(testing::HasSubstr("ll-cli install")));
+    EXPECT_CALL(*repoOwner, getLayerItem(testing::_, testing::_)).Times(0);
+    EXPECT_EQ(cli->upgrade(cli::UpgradeOptions{ .appid = "beta:org.example.App" }), -1);
+}
+
 TEST_F(CliCommandTest, UpgradeMapsErrorCodes)
 {
     useError(static_cast<int>(utils::error::ErrorCode::AppUpgradeLocalNotFound));
     EXPECT_CALL(*printer, printMessage("Application is not installed."));
+    EXPECT_EQ(cli->upgrade(cli::UpgradeOptions{}), -1);
+    testing::Mock::VerifyAndClearExpectations(printer.get());
+
+    useError(static_cast<int>(utils::error::ErrorCode::AppUpgradeTargetMismatch),
+             "beta:org.example.App/2.0.0/x86_64");
+    EXPECT_CALL(*printer,
+                printMessage("The requested channel or version does not match the current "
+                             "application (beta:org.example.App/2.0.0/x86_64). "
+                             "Use ll-cli install to switch channels."));
     EXPECT_EQ(cli->upgrade(cli::UpgradeOptions{}), -1);
     testing::Mock::VerifyAndClearExpectations(printer.get());
 
@@ -789,9 +850,9 @@ TEST_F(CliCommandTest, UpgradeRunsTaskAndPrintsSuccess)
     const auto ref = package::Reference::parse("stable:org.example.App/1.0.0/x86_64");
     ASSERT_TRUE(ref);
     auto local = *ref;
-    EXPECT_CALL(*repoOwner, clearReferenceLocal(testing::_, false))
+    EXPECT_CALL(*repoOwner, resolveLocal(testing::_, LocalResolvePolicy::Target))
       .WillOnce(testing::Return(local));
-    EXPECT_CALL(*repoOwner, getLayerItem(testing::_, testing::_))
+    EXPECT_CALL(*repoOwner, getLayerItem(local, testing::_))
       .WillOnce(testing::Return(v1::RepositoryCacheLayersItem{
         .commit = "commit",
         .deleted = std::nullopt,
@@ -1010,7 +1071,8 @@ TEST_F(CliCommandTest, InspectDirPrintsLayerPath)
 
     const auto ref = package::Reference::parse("stable:org.example.App/1.0.0/x86_64");
     ASSERT_TRUE(ref);
-    EXPECT_CALL(*repoOwner, clearReferenceLocal(testing::_, false)).WillOnce(testing::Return(*ref));
+    EXPECT_CALL(*repoOwner, resolveLocal(testing::_, LocalResolvePolicy::Target))
+      .WillOnce(testing::Return(*ref));
     const std::filesystem::path layerPath = tempDir->path() / "layer";
     EXPECT_CALL(*repoOwner, getLayerDir(testing::_, "binary"))
       .WillOnce(testing::Return(package::LayerDir{ layerPath }));
@@ -1025,13 +1087,13 @@ TEST_F(CliCommandTest, InspectDirReportsMissingReference)
     app.add_subcommand("remote-info");
     app.parse("dir");
 
-    EXPECT_CALL(*repoOwner, clearReferenceLocal(testing::_, false))
+    EXPECT_CALL(*repoOwner, resolveLocal(testing::_, LocalResolvePolicy::Target))
       .WillOnce(testing::Invoke([]() -> utils::error::Result<package::Reference> {
           LINGLONG_TRACE("missing reference");
           return LINGLONG_ERR("not found");
       }));
     EXPECT_CALL(*printer, printErr(testing::_)).WillOnce([](const utils::error::Error &error) {
-        EXPECT_THAT(error.message(), testing::HasSubstr("Can not find such application."));
+        EXPECT_THAT(error.message(), testing::HasSubstr("not found"));
     });
 
     EXPECT_EQ(cli->inspect(&app, cli::InspectOptions{ .appid = "org.example.App" }), -1);
@@ -1083,7 +1145,7 @@ TEST_F(CliCommandTest, RunReportsLocalReferenceError)
         GTEST_SKIP() << linglong::test::isolatedRuntimeRequirement();
     }
 
-    EXPECT_CALL(*repoOwner, clearReferenceLocal(testing::_, false))
+    EXPECT_CALL(*repoOwner, resolveLocal(testing::_, LocalResolvePolicy::Target))
       .WillOnce(testing::Invoke([]() -> utils::error::Result<package::Reference> {
           LINGLONG_TRACE("local reference");
           return LINGLONG_ERR("not installed");
@@ -1091,6 +1153,22 @@ TEST_F(CliCommandTest, RunReportsLocalReferenceError)
     EXPECT_CALL(*printer, printErr(testing::_)).WillOnce([](const utils::error::Error &error) {
         EXPECT_THAT(error.message(), testing::HasSubstr("not installed"));
     });
+    EXPECT_EQ(cli->run(cli::RunOptions{ .appid = "org.example.App" }), -1);
+}
+
+TEST_F(CliCommandTest, RunReportsAmbiguousLocalReference)
+{
+    if (!linglong::test::isIsolatedRuntime()) {
+        GTEST_SKIP() << linglong::test::isolatedRuntimeRequirement();
+    }
+
+    const std::string refs = "beta:org.example.App/1.0.0/x86_64\nmain:org.example.App/1.0.0/x86_64";
+    EXPECT_CALL(*repoOwner, resolveLocal(testing::_, LocalResolvePolicy::Target))
+      .WillOnce([&]() -> utils::error::Result<package::Reference> {
+          LINGLONG_TRACE("multiple installed references");
+          return LINGLONG_ERR(refs, utils::error::ErrorCode::AmbiguousReference);
+      });
+    EXPECT_CALL(*printer, printMessage(testing::HasSubstr(refs)));
     EXPECT_EQ(cli->run(cli::RunOptions{ .appid = "org.example.App" }), -1);
 }
 
@@ -1113,6 +1191,42 @@ TEST_F(CliCommandTest, InteractionRepliesToTaskWithNotifierDecision)
     EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = "org.example.App" }), 0);
     EXPECT_TRUE(taskOwner->interactionReplied);
     EXPECT_EQ(taskOwner->lastInteractionReply.value("action").toString(), QStringLiteral("yes"));
+}
+
+TEST_F(CliCommandTest, ChannelChangeRequiresExplicitConfirmation)
+{
+    publishTask(commonResult("installed"), true);
+    taskOwner->interactionMessageId = static_cast<int>(v1::InteractionMessageType::UseNewChannel);
+    taskOwner->interactionMessage =
+      common::serialize::toQVariantMap(v1::PackageManager1RequestInteractionAdditionalMessage{
+        .localRef = "main:org.example.App/1.0.0/x86_64",
+        .remoteRef = "beta:org.example.App/1.0.0/x86_64",
+      });
+    EXPECT_CALL(*notifier, request(testing::_)).WillOnce([](const v1::InteractionRequest &request) {
+        EXPECT_THAT(request.body.value_or(""), testing::HasSubstr("main:org.example.App"));
+        EXPECT_THAT(request.body.value_or(""), testing::HasSubstr("beta:org.example.App"));
+        return v1::InteractionReply{ .action = "yes" };
+    });
+    EXPECT_CALL(*printer, printMessage("installed"));
+    EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = "beta:org.example.App" }), 0);
+    EXPECT_EQ(taskOwner->lastInteractionReply.value("action").toString(), QStringLiteral("yes"));
+}
+
+TEST_F(CliCommandTest, DummyNotifierCannotApproveChannelChange)
+{
+    publishTask(commonResult("finished"), true);
+    taskOwner->interactionMessageId = static_cast<int>(v1::InteractionMessageType::UseNewChannel);
+    taskOwner->interactionMessage =
+      common::serialize::toQVariantMap(v1::PackageManager1RequestInteractionAdditionalMessage{
+        .localRef = "beta:org.example.App/1.0.0/x86_64",
+        .remoteRef = "main:org.example.App/1.0.0/x86_64",
+      });
+    EXPECT_CALL(*notifier, request(testing::_)).WillOnce([](const v1::InteractionRequest &) {
+        return v1::InteractionReply{ .action = "dummy" };
+    });
+    EXPECT_CALL(*printer, printMessage("finished"));
+    EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = "org.example.App" }), 0);
+    EXPECT_EQ(taskOwner->lastInteractionReply.value("action").toString(), QStringLiteral("no"));
 }
 
 TEST_F(CliCommandTest, InteractionTreatsUnknownMessageAsUnknownRequest)
@@ -1223,9 +1337,9 @@ TEST_F(CliCommandTest, InfoRejectsInvalidFuzzyReference)
 
 TEST_F(CliCommandTest, InfoReportsMissingLocalApplication)
 {
-    ON_CALL(*repoOwner, clearReferenceLocal(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, bool) {
-          LINGLONG_TRACE("clearReferenceLocal");
+    ON_CALL(*repoOwner, resolveLocal(::testing::_, LocalResolvePolicy::Target))
+      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, LocalResolvePolicy) {
+          LINGLONG_TRACE("resolveLocal");
           return LINGLONG_ERR("not installed");
       }));
     EXPECT_CALL(*printer, printErr(::testing::_));
@@ -1246,8 +1360,8 @@ TEST_F(CliCommandTest, InfoPrintsPackageInfoFromLayerDir)
 {
     auto ref = package::Reference::parse("main:org.example.App/1.0.0/x86_64");
     ASSERT_TRUE(ref) << ref.error().message();
-    ON_CALL(*repoOwner, clearReferenceLocal(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, bool) {
+    ON_CALL(*repoOwner, resolveLocal(::testing::_, LocalResolvePolicy::Target))
+      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, LocalResolvePolicy) {
           return utils::error::Result<package::Reference>{
               package::Reference::parse("main:org.example.App/1.0.0/x86_64").value()
           };
@@ -1277,8 +1391,8 @@ TEST_F(CliCommandTest, InfoReportsUnreadableLayerMetadata)
 {
     auto ref = package::Reference::parse("main:org.example.App/1.0.0/x86_64");
     ASSERT_TRUE(ref) << ref.error().message();
-    ON_CALL(*repoOwner, clearReferenceLocal(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, bool) {
+    ON_CALL(*repoOwner, resolveLocal(::testing::_, LocalResolvePolicy::Target))
+      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, LocalResolvePolicy) {
           return utils::error::Result<package::Reference>{
               package::Reference::parse("main:org.example.App/1.0.0/x86_64").value()
           };
@@ -1303,9 +1417,9 @@ TEST_F(CliCommandTest, ContentRejectsInvalidFuzzyReference)
 
 TEST_F(CliCommandTest, ContentReportsMissingLocalApplication)
 {
-    ON_CALL(*repoOwner, clearReferenceLocal(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, bool) {
-          LINGLONG_TRACE("clearReferenceLocal");
+    ON_CALL(*repoOwner, resolveLocal(::testing::_, LocalResolvePolicy::Target))
+      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, LocalResolvePolicy) {
+          LINGLONG_TRACE("resolveLocal");
           return LINGLONG_ERR("not installed");
       }));
     EXPECT_CALL(*printer, printErr(::testing::_));
@@ -1317,8 +1431,8 @@ TEST_F(CliCommandTest, ContentRejectsNonAppLayer)
 {
     auto ref = package::Reference::parse("main:org.example.App/1.0.0/x86_64");
     ASSERT_TRUE(ref) << ref.error().message();
-    ON_CALL(*repoOwner, clearReferenceLocal(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, bool) {
+    ON_CALL(*repoOwner, resolveLocal(::testing::_, LocalResolvePolicy::Target))
+      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, LocalResolvePolicy) {
           return utils::error::Result<package::Reference>{
               package::Reference::parse("main:org.example.App/1.0.0/x86_64").value()
           };
@@ -1349,14 +1463,14 @@ TEST_F(CliCommandTest, ContentReportsMissingEntriesDirectory)
 {
     auto ref = package::Reference::parse("main:org.example.App/1.0.0/x86_64");
     ASSERT_TRUE(ref) << ref.error().message();
-    ON_CALL(*repoOwner, clearReferenceLocal(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, bool) {
+    ON_CALL(*repoOwner, resolveLocal(::testing::_, LocalResolvePolicy::Target))
+      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, LocalResolvePolicy) {
           return utils::error::Result<package::Reference>{
               package::Reference::parse("main:org.example.App/1.0.0/x86_64").value()
           };
       }));
-    ON_CALL(*repoOwner, getLayerItem(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([](const package::Reference &, std::string) {
+    EXPECT_CALL(*repoOwner, getLayerItem(::testing::_, ::testing::_))
+      .WillOnce(::testing::Invoke([](const package::Reference &, std::string) {
           return utils::error::Result<v1::RepositoryCacheLayersItem>{ v1::RepositoryCacheLayersItem{
             .commit = "commit",
             .deleted = std::nullopt,
@@ -1370,14 +1484,12 @@ TEST_F(CliCommandTest, ContentReportsMissingEntriesDirectory)
                 .version = "1.0.0",
               },
             .repo = "stable",
+            .state = repo::LayerState::Ready,
           } };
       }));
-    auto layerDir = tempDir->path() / "app-layer";
+    auto layerDir = tempDir->path() / "repo/layers/commit";
     std::filesystem::create_directories(layerDir);
-    ON_CALL(*repoOwner, getLayerDir(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([layerDir](const package::Reference &, const std::string &) {
-          return utils::error::Result<package::LayerDir>{ package::LayerDir{ layerDir } };
-      }));
+    EXPECT_CALL(*repoOwner, getLayerDir(::testing::_, ::testing::_)).Times(0);
     EXPECT_CALL(*printer, printErr(::testing::_));
 
     EXPECT_EQ(cli->content({ "org.example.App" }), -1);
@@ -1387,14 +1499,14 @@ TEST_F(CliCommandTest, ContentPrintsExportedEntries)
 {
     auto ref = package::Reference::parse("main:org.example.App/1.0.0/x86_64");
     ASSERT_TRUE(ref) << ref.error().message();
-    ON_CALL(*repoOwner, clearReferenceLocal(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, bool) {
+    ON_CALL(*repoOwner, resolveLocal(::testing::_, LocalResolvePolicy::Target))
+      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, LocalResolvePolicy) {
           return utils::error::Result<package::Reference>{
               package::Reference::parse("main:org.example.App/1.0.0/x86_64").value()
           };
       }));
-    ON_CALL(*repoOwner, getLayerItem(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([](const package::Reference &, std::string) {
+    EXPECT_CALL(*repoOwner, getLayerItem(::testing::_, ::testing::_))
+      .WillOnce(::testing::Invoke([](const package::Reference &, std::string) {
           return utils::error::Result<v1::RepositoryCacheLayersItem>{ v1::RepositoryCacheLayersItem{
             .commit = "commit",
             .deleted = std::nullopt,
@@ -1408,17 +1520,15 @@ TEST_F(CliCommandTest, ContentPrintsExportedEntries)
                 .version = "1.0.0",
               },
             .repo = "stable",
+            .state = repo::LayerState::Ready,
           } };
       }));
-    auto layerDir = tempDir->path() / "app-layer";
+    auto layerDir = tempDir->path() / "repo/layers/commit";
     std::filesystem::create_directories(layerDir / "entries" / "usr/share/applications");
     std::filesystem::create_directories(layerDir / "entries" / "lib/systemd/user");
     std::ofstream{ layerDir / "entries" / "usr/share/applications/org.example.App.desktop" }
       << "[Desktop Entry]\nName=App\n";
-    ON_CALL(*repoOwner, getLayerDir(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([layerDir](const package::Reference &, const std::string &) {
-          return utils::error::Result<package::LayerDir>{ package::LayerDir{ layerDir } };
-      }));
+    EXPECT_CALL(*repoOwner, getLayerDir(::testing::_, ::testing::_)).Times(0);
     EXPECT_CALL(*printer, printContent(::testing::_));
 
     EXPECT_EQ(cli->content({ "org.example.App" }), 0);
@@ -1458,7 +1568,7 @@ TEST_F(CliCommandTest, SizeReportsImportedModulesAndSortOrders)
 {
     const auto repoRoot = tempDir->path() / "size-repo";
     std::filesystem::create_directories(repoRoot);
-    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto realRepo = std::move(*created);
 
@@ -1514,7 +1624,7 @@ TEST_F(CliCommandTest, DependsBuildsTreeForImportedApplications)
 {
     const auto repoRoot = tempDir->path() / "depends-repo";
     std::filesystem::create_directories(repoRoot);
-    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto realRepo = std::move(*created);
 
@@ -1569,7 +1679,7 @@ TEST_F(CliCommandTest, ListReportsImportedLayersAndFiltersByType)
 {
     const auto repoRoot = tempDir->path() / "list-repo";
     std::filesystem::create_directories(repoRoot);
-    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto realRepo = std::move(*created);
 
@@ -1619,8 +1729,8 @@ TEST_F(CliCommandTest, ListUpgradableReportsNewerRemoteVersions)
         .repo = makeRepoConfig().repos.front(),
         .reference = *remoteRef,
     };
-    ON_CALL(*repoOwner, latestRemoteReference(testing::_))
-      .WillByDefault(testing::Invoke([remote](const package::FuzzyReference &)
+    ON_CALL(*repoOwner, resolveRemoteRequirement(testing::_, testing::_))
+      .WillByDefault(testing::Invoke([remote](const package::FuzzyReference &, const std::string &)
                                        -> utils::error::Result<package::ReferenceWithRepo> {
           return remote;
       }));
@@ -1645,7 +1755,7 @@ TEST_F(CliCommandTest, RunWithContextResolvesImportedLayersAndReportsRuntimeFail
     linglong::utils::EnvironmentVariableGuard homeGuard("HOME", tempDir->path().string());
     const auto repoRoot = tempDir->path() / "run-repo";
     std::filesystem::create_directories(repoRoot);
-    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto realRepo = std::move(*created);
 
@@ -1673,17 +1783,24 @@ TEST_F(CliCommandTest, RunWithContextResolvesImportedLayersAndReportsRuntimeFail
     ASSERT_TRUE(importInfo(runtimeInfo));
     ASSERT_TRUE(importInfo(appInfo));
 
-    auto merged = realRepo->mergeModules();
-    ASSERT_TRUE(merged.has_value()) << merged.error().message();
-
     cli->setRepo(realRepo.get());
 
     auto config = v1::RunContextConfig{
         .app = "stable:org.example.run/1.0.0/x86_64",
         .base = "stable:org.deepin.base/23.0.0/x86_64",
+        .overlayfs = "kernel",
         .runtime = "stable:org.deepin.runtime/23.0.0/x86_64",
         .version = "1",
     };
+
+    config.modules = std::map<std::string, std::map<std::string, std::string>>{};
+    for (const auto &reference : { *config.base, *config.runtime, *config.app }) {
+        auto ref = package::Reference::parse(reference);
+        ASSERT_TRUE(ref);
+        auto item = realRepo->getLayerItem(*ref);
+        ASSERT_TRUE(item);
+        (*config.modules)[reference][item->info.packageInfoV2Module] = item->commit;
+    }
 
     EXPECT_CALL(*printer, printErr(testing::_)).Times(testing::AtLeast(1));
 
@@ -1710,7 +1827,7 @@ TEST_F(CliCommandTest, RunPreparesImportedApplicationAndReportsCacheFailure)
     linglong::utils::EnvironmentVariableGuard homeGuard("HOME", tempDir->path().string());
     const auto repoRoot = tempDir->path() / "run-cache-repo";
     std::filesystem::create_directories(repoRoot);
-    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto realRepo = std::move(*created);
 
@@ -1723,10 +1840,9 @@ TEST_F(CliCommandTest, RunPreparesImportedApplicationAndReportsCacheFailure)
         return dir.valid() && realRepo->importLayerDir(dir).has_value();
     };
 
+    // The unqualified app ID selects the only installed channel. Its dependencies default to main.
     auto baseInfo = makePackage("org.deepin.base", "23.0.0", "base", "binary");
-    baseInfo.channel = "stable";
     auto runtimeInfo = makePackage("org.deepin.runtime", "23.0.0", "runtime", "binary");
-    runtimeInfo.channel = "stable";
     runtimeInfo.base = "org.deepin.base/23.0.0";
     auto appInfo = makePackage("org.example.cache", "1.0.0", "app", "binary");
     appInfo.channel = "stable";
@@ -1738,8 +1854,6 @@ TEST_F(CliCommandTest, RunPreparesImportedApplicationAndReportsCacheFailure)
     ASSERT_TRUE(importInfo(runtimeInfo));
     ASSERT_TRUE(importInfo(appInfo));
 
-    auto merged = realRepo->mergeModules();
-    ASSERT_TRUE(merged.has_value()) << merged.error().message();
     cli->setRepo(realRepo.get());
 
     useError(static_cast<int>(utils::error::ErrorCode::AppInstallFailed), "cache unavailable");
@@ -1772,32 +1886,37 @@ TEST_F(CliCommandTest, InstallWithoutExplicitModuleBuildsLanguageModules)
     const auto packageArgument = pkgManService->lastParams.value("package");
     ASSERT_TRUE(packageArgument.canConvert<QDBusArgument>());
     const auto package = qdbus_cast<QVariantMap>(packageArgument.value<QDBusArgument>());
-    const auto modulesArgument = package.value("modules");
-    QStringList moduleNames;
-    if (modulesArgument.canConvert<QDBusArgument>()) {
-        const auto argument = modulesArgument.value<QDBusArgument>();
-        const auto modules = qdbus_cast<QVariantList>(argument);
-        for (const auto &module : modules) {
-            moduleNames.push_back(module.toString());
+    auto moduleNames = [&package](const QString &key) {
+        const auto argument = package.value(key);
+        QStringList names;
+        if (argument.canConvert<QDBusArgument>()) {
+            const auto dbusArgument = argument.value<QDBusArgument>();
+            const auto modules = qdbus_cast<QVariantList>(dbusArgument);
+            for (const auto &module : modules) {
+                names.push_back(module.toString());
+            }
+            if (names.isEmpty()) {
+                names = qdbus_cast<QStringList>(dbusArgument);
+            }
+        } else {
+            for (const auto &module : argument.toList()) {
+                names.push_back(module.toString());
+            }
         }
-        if (moduleNames.isEmpty()) {
-            moduleNames = qdbus_cast<QStringList>(argument);
-        }
-    } else {
-        for (const auto &module : modulesArgument.toList()) {
-            moduleNames.push_back(module.toString());
-        }
-    }
+        return names;
+    };
 
-    const auto joined = moduleNames.join(",").toStdString();
-    EXPECT_TRUE(moduleNames.contains("binary")) << joined;
-    EXPECT_TRUE(moduleNames.contains("lang_zh")) << joined;
-    EXPECT_TRUE(moduleNames.contains("lang_zh_CN")) << joined;
-    EXPECT_TRUE(moduleNames.contains("lang_en")) << joined;
-    EXPECT_TRUE(moduleNames.contains("lang_de")) << joined;
-    EXPECT_TRUE(moduleNames.contains("lang_de_DE")) << joined;
-    EXPECT_TRUE(moduleNames.contains("lang_fr")) << joined;
-    EXPECT_TRUE(moduleNames.contains("lang_fr_FR")) << joined;
+    const auto required = moduleNames("modules");
+    EXPECT_EQ(required, QStringList{ "binary" });
+    const auto optional = moduleNames("optionalModules");
+    const auto joined = optional.join(",").toStdString();
+    EXPECT_TRUE(optional.contains("lang_zh")) << joined;
+    EXPECT_TRUE(optional.contains("lang_zh_CN")) << joined;
+    EXPECT_TRUE(optional.contains("lang_en")) << joined;
+    EXPECT_TRUE(optional.contains("lang_de")) << joined;
+    EXPECT_TRUE(optional.contains("lang_de_DE")) << joined;
+    EXPECT_TRUE(optional.contains("lang_fr")) << joined;
+    EXPECT_TRUE(optional.contains("lang_fr_FR")) << joined;
 }
 
 namespace {
@@ -2203,9 +2322,9 @@ TEST_F(CliCommandTest, RunReportsMissingLocalApplication)
     const auto userDir = std::filesystem::path{ "/run/linglong" } / std::to_string(::getuid());
     std::filesystem::create_directories(userDir);
 
-    ON_CALL(*repoOwner, clearReferenceLocal(::testing::_, ::testing::_))
-      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, bool) {
-          LINGLONG_TRACE("clearReferenceLocal");
+    ON_CALL(*repoOwner, resolveLocal(::testing::_, LocalResolvePolicy::Target))
+      .WillByDefault(::testing::Invoke([](const package::FuzzyReference &, LocalResolvePolicy) {
+          LINGLONG_TRACE("resolveLocal");
           return LINGLONG_ERR("package not found");
       }));
 

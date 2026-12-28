@@ -8,6 +8,8 @@
 
 namespace linglong::common {
 
+inline constexpr char default_channel[] = "main";
+
 constexpr auto default_file_mode = 0644;
 
 constexpr auto shared_directory_permissions = std::filesystem::perms::owner_all

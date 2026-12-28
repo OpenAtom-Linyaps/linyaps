@@ -7,7 +7,14 @@
 #include "configure.h"
 #include "linglong/common/xdg.h"
 
+#include <unistd.h>
+
 namespace linglong::common::dir {
+
+std::filesystem::path getUserContainerInfoDir() noexcept
+{
+    return std::filesystem::path{ containerInfoRootPath } / std::to_string(::getuid());
+}
 
 std::filesystem::path getRuntimeDir() noexcept
 {

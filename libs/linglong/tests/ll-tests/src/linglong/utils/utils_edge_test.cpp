@@ -94,6 +94,19 @@ TEST(UtilsFileEdge, WriteFileReportsWriteFailure)
     EXPECT_THAT(result.error().message(), ::testing::HasSubstr(expected));
 }
 
+TEST(UtilsFileEdge, AtomicWritePreservesDestinationOnRenameFailure)
+{
+    TempDir tempDir;
+    const auto target = tempDir.path() / "target";
+    ASSERT_TRUE(fs::create_directory(target));
+    std::ofstream(target / "original") << "keep";
+    EXPECT_FALSE(linglong::utils::writeFileAtomically(target, "replace"));
+    EXPECT_EQ(linglong::utils::readFile(target / "original").value(), "keep");
+    for (const auto &entry : fs::directory_iterator(tempDir.path())) {
+        EXPECT_EQ(entry.path(), target);
+    }
+}
+
 TEST(UtilsFileEdge, WriteFileOverridesPermissions)
 {
     TempDir tempDir;
@@ -323,7 +336,7 @@ TEST(UtilsCmdEdge, ExecFeedsStdinToChild)
     EXPECT_EQ(*result, "payload-through-stdin");
 }
 
-TEST(UtilsOverlayEdge, AutoModeRefusesMountUntilResolved)
+TEST(UtilsOverlayEdge, RejectsUnpairedUpperAndWorkDirectories)
 {
     TempDir tempDir;
     const auto lower = tempDir.path() / "lower";
@@ -332,7 +345,7 @@ TEST(UtilsOverlayEdge, AutoModeRefusesMountUntilResolved)
     fs::create_directories(merged);
 
     linglong::utils::OverlayFS overlay({ lower },
-                                       std::nullopt,
+                                       tempDir.path() / "upper",
                                        std::nullopt,
                                        merged,
                                        linglong::utils::OverlayMode::Auto);

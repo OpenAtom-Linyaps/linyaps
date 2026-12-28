@@ -754,6 +754,10 @@
         "id"
       ],
       "properties": {
+        "arch": {
+          "type": "string",
+          "description": "architecture of the selected package"
+        },
         "channel": {
           "type": "string",
           "description": "channel of package manager"
@@ -1034,7 +1038,9 @@
         "Install",
         "Uninstall",
         "Upgrade",
-        "Downgrade"
+        "Downgrade",
+        "Overwrite",
+        "UseNewChannel"
       ]
     },
     "PackageManager1RequestInteractionAdditionalMessage": {
@@ -1118,7 +1124,15 @@
               "type": "array",
               "items": {
                 "type": "string"
-              }
+              },
+              "description": "modules that must be available"
+            },
+            "optionalModules": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "modules installed when available, otherwise ignored"
             }
           }
         },
@@ -1305,6 +1319,15 @@
         }
       }
     },
+    "RepositoryLayerState": {
+      "title": "RepositoryLayerState",
+      "type": "string",
+      "enum": [
+        "checking-out",
+        "ready",
+        "removing"
+      ]
+    },
     "RepositoryCache": {
       "title": "RepositoryCache",
       "type": "object",
@@ -1344,8 +1367,11 @@
                 "description": "which repo is this app belongs to"
               },
               "deleted": {
-                "description": "deleted mark",
+                "description": "exclude from resolution and schedule removal",
                 "type": "boolean"
+              },
+              "state": {
+                "$ref": "#/$defs/RepositoryLayerState"
               },
               "commit": {
                 "type": "string",
@@ -1353,47 +1379,6 @@
               },
               "info": {
                 "$ref": "#/$defs/PackageInfoV2"
-              }
-            }
-          }
-        },
-        "merged": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "description": "Merge multiple modules into one directory",
-            "title": "RepositoryCacheMergedItem",
-            "required": [
-              "id",
-              "modules",
-              "commits"
-            ],
-            "properties": {
-              "id": {
-                "type": "string",
-                "description": "binary module ostree commit hash"
-              },
-              "name": {
-                "type": "string",
-                "description": "human readable name"
-              },
-              "binaryCommit": {
-                "type": "string",
-                "description": "binary module ostree commit hash"
-              },
-              "modules": {
-                "type": "array",
-                "description": "list of merged module names",
-                "items": {
-                  "type": "string"
-                }
-              },
-              "commits": {
-                "type": "array",
-                "description": "list of ostree commit hashes for each module",
-                "items": {
-                  "type": "string"
-                }
               }
             }
           }
@@ -1477,6 +1462,10 @@
         "directory"
       ],
       "properties": {
+        "channel": {
+          "description": "channel of the extension, defaults to main",
+          "type": "string"
+        },
         "name": {
           "description": "extension name",
           "type": "string"
@@ -1546,6 +1535,10 @@
       "title": "RuntimeConfigure",
       "type": "object",
       "properties": {
+        "overlayfs": {
+          "description": "Preferred OverlayFS backend (auto, kernel or fuse). Defaults to auto.",
+          "type": "string"
+        },
         "env": {
           "type": "object",
           "additionalProperties": {
@@ -1639,6 +1632,16 @@
         },
         "app": {
           "type": "string"
+        },
+        "modules": {
+          "description": "Exact module commits selected for each full reference",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
         },
         "extensions": {
           "type": "object",
@@ -1887,6 +1890,9 @@
     },
     "PackageManager1GetRepoInfoResult": {
       "$ref": "#/$defs/PackageManager1GetRepoInfoResult"
+    },
+    "RepositoryLayerState": {
+      "$ref": "#/$defs/RepositoryLayerState"
     },
     "RepositoryCache": {
       "$ref": "#/$defs/RepositoryCache"

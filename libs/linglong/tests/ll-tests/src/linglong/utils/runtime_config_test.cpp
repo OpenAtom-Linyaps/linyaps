@@ -388,6 +388,7 @@ TEST(RuntimeConfigTest, LoadRuntimeConfigWithInstanceMounts)
 
     RuntimeConfigure config;
     config.disableXdp = false;
+    config.overlayfs = "kernel";
     config.mounts = std::vector<Mount>{
         { .destination = "/tmp/base", .source = "/host/base", .type = "bind" },
     };
@@ -400,6 +401,7 @@ TEST(RuntimeConfigTest, LoadRuntimeConfigWithInstanceMounts)
               std::vector<Mount>{
                 { .destination = "/tmp/dev", .source = "/host/dev", .type = "bind" },
               },
+            .overlayfs = "fuse",
           } },
     };
 
@@ -419,6 +421,7 @@ TEST(RuntimeConfigTest, LoadRuntimeConfigWithInstanceMounts)
     ASSERT_TRUE(loadedDefault.has_value());
     EXPECT_TRUE(loadedDefault->has_value());
     auto &defaultConfig = **loadedDefault;
+    EXPECT_EQ(defaultConfig.overlayfs, "kernel");
     EXPECT_FALSE(*defaultConfig.disableXdp);
     ASSERT_TRUE(defaultConfig.mounts.has_value());
     EXPECT_EQ(defaultConfig.mounts->size(), 1);
@@ -429,6 +432,7 @@ TEST(RuntimeConfigTest, LoadRuntimeConfigWithInstanceMounts)
     ASSERT_TRUE(loadedDev.has_value());
     EXPECT_TRUE(loadedDev->has_value());
     auto &devConfig = **loadedDev;
+    EXPECT_EQ(devConfig.overlayfs, "fuse");
     EXPECT_TRUE(*devConfig.disableXdp);
     ASSERT_TRUE(devConfig.mounts.has_value());
     EXPECT_EQ(devConfig.mounts->size(), 2);

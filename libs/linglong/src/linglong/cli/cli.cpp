@@ -515,7 +515,7 @@ Result<void> waitForDBusPeerReady(const QString &service,
     return LINGLONG_OK;
 }
 
-std::vector<std::string> getAutoModuleList() noexcept
+std::vector<std::string> getAutoLanguageModules() noexcept
 {
     auto getModuleFromLanguageEnv = [](const std::string &lang) -> std::vector<std::string> {
         if (lang.length() < 2) {
@@ -574,7 +574,7 @@ std::vector<std::string> getAutoModuleList() noexcept
         "LC_NUMERIC",     "LC_PAPER",    "LC_TELEPHONE", "LC_TIME",
     };
 
-    std::vector<std::string> result = { "binary" };
+    std::vector<std::string> result;
 
     for (const auto &env : envs) {
         auto lang = getenv(env);
@@ -970,7 +970,18 @@ void Cli::interaction(const QString &interactionId,
                 .arg(QString::fromStdString(msg->localRef), QString::fromStdString(msg->remoteRef));
             req.body = tips.toStdString();
         } break;
+        case api::types::v1::InteractionMessageType::UseNewChannel:
+            req.body = fmt::format(_("Switch channels from {} to {} and install? Future updates "
+                                     "will use the new channel."),
+                                   msg->localRef,
+                                   msg->remoteRef);
+            break;
         case api::types::v1::InteractionMessageType::Downgrade:
+            req.body = fmt::format(_("Downgrade {} to {}?"), msg->localRef, msg->remoteRef);
+            break;
+        case api::types::v1::InteractionMessageType::Overwrite:
+            req.body = fmt::format(_("Overwrite installed modules for {}?"), msg->localRef);
+            break;
         case api::types::v1::InteractionMessageType::Install:
         case api::types::v1::InteractionMessageType::Uninstall:
             [[fallthrough]];
@@ -993,7 +1004,9 @@ void Cli::interaction(const QString &interactionId,
     // FIXME: if the notifier is a DummyNotifier, treat the action as yes.(for deepin-app-store)
     // But this behavior is no correct. We should treat it as no and tell people to add additional
     // option '-y'.
-    if (action == "Y" || action == "y" || action == "Yes" || action == "yes" || action == "dummy") {
+    const bool switchChannel = messageType == api::types::v1::InteractionMessageType::UseNewChannel;
+    if (action == "Y" || action == "y" || action == "Yes" || action == "yes"
+        || (action == "dummy" && !switchChannel)) {
         action = "yes";
     } else {
         action = "no";
@@ -1564,45 +1577,28 @@ int Cli::run(const RunOptions &options)
 {
     LINGLONG_TRACE("command run");
 
-    auto userContainerDir = std::filesystem::path{ "/run/linglong" } / std::to_string(getuid());
-    if (auto ret = utils::ensureDirectory(userContainerDir, common::shared_directory_permissions);
-        !ret) {
-        this->printer.printErr(ret.error());
-        return -1;
-    }
-
     auto fuzzyRef = package::FuzzyReference::parse(options.appid);
     if (!fuzzyRef) {
         this->printer.printErr(fuzzyRef.error());
         return -1;
     }
 
-    auto repo = this->getRepo();
-    if (!repo) {
-        this->printer.printErr(repo.error());
-        return -1;
-    }
-
-    auto curAppRef = (*repo)->clearReferenceLocal(*fuzzyRef);
-    if (!curAppRef) {
-        this->printer.printErr(curAppRef.error());
-        return -1;
-    }
-
-    const auto instance = options.instance.value_or("");
-    auto loaded = linglong::utils::loadRuntimeConfig(options.appid, instance);
+    auto loaded = linglong::utils::loadRuntimeConfig(options.appid, options.instance.value_or(""));
     if (!loaded) {
         this->printer.printErr(loaded.error());
         return -1;
     }
+    auto runtimeConfig = std::move(loaded).value();
+
     linglong::runtime::ResolveOptions opts;
-    auto applied = opts.applyOptions(*loaded, options);
+    auto applied = opts.applyOptions(runtimeConfig, options);
     if (!applied) {
         this->printer.printErr(applied.error());
         return -1;
     }
+
     const auto generation = runtime::loadCdiDriverGeneration(common::dir::cdiDriverRuntimeDir);
-    auto devices = runtime::resolveCdiDevices(generation, *loaded, options);
+    auto devices = runtime::resolveCdiDevices(generation, runtimeConfig, options);
     if (!devices) {
         this->printer.printErr(devices.error());
         return -1;
@@ -1625,74 +1621,79 @@ int Cli::run(const RunOptions &options)
         detectDrivers();
     }
 
-    auto runContext = std::make_unique<runtime::RunContext>(**repo);
-    auto res = runContext->resolve(*curAppRef, opts);
-    if (!res) {
-        handleCommonError(res.error());
-        return -1;
-    }
-
-    if (options.debug) {
-        auto installRes = ensureBaseDevelopModule(*runContext);
-        if (!installRes) {
-            this->printer.printErr(installRes.error());
-            return -1;
-        }
-
-        repo = this->getRepo(true);
-        if (!repo) {
-            this->printer.printErr(repo.error());
-            return -1;
-        }
-
-        runContext = std::make_unique<runtime::RunContext>(**repo);
-        res = runContext->resolve(*curAppRef, opts);
-        if (!res) {
-            handleCommonError(res.error());
-            return -1;
-        }
-    }
-
-    auto runContextCfg = runContext->getConfig();
-    LogD("RunContext Config:\n{}", nlohmann::json(runContextCfg).dump());
-
-    auto containerID = runContext->getContainerId();
-    LogD("run {} with container id: {}", curAppRef->toString(), containerID);
-
-    auto targetItem = runContext->getCachedTargetItem();
-    if (!targetItem) {
-        this->printer.printErr(LINGLONG_ERRV("failed to get cached target item", targetItem));
-        return -1;
-    }
-    const auto &info = targetItem->info;
-
-    auto commands = options.commands;
-    if (options.commands.empty()) {
-        commands = info.command.value_or(std::vector<std::string>{ "bash" });
-    }
-    commands = filePathMapping(commands, options);
-
-    const auto lockName = fmt::format(".cli.{}.lock", containerID);
-    auto cliLockRet = utils::filelock::FileLock::create(userContainerDir / lockName,
-                                                        utils::filelock::LockType::Write);
-    if (!cliLockRet) {
-        this->printer.printErr(cliLockRet.error());
-        return -1;
-    }
-    auto cli_lock = std::move(cliLockRet).value();
+    std::unique_ptr<runtime::RunContext> runContext;
+    std::optional<utils::filelock::FileLock> cliLock;
 
     while (true) {
-        auto lock_ret = cli_lock.tryLock(utils::filelock::LockType::Write);
-        if (!lock_ret) {
-            this->printer.printErr(lock_ret.error());
-            return -1;
+        bool needsBaseDevelopModule = false;
+        {
+            auto repoLock = utils::filelock::FileLock::create(common::dir::repoLockPath,
+                                                              utils::filelock::LockType::Read,
+                                                              false);
+            if (!repoLock) {
+                this->printer.printErr(repoLock.error());
+                return -1;
+            }
+            auto lockResult = repoLock->lock(utils::filelock::LockType::Read);
+            if (!lockResult) {
+                this->printer.printErr(lockResult.error());
+                return -1;
+            }
+
+            auto resolved = resolveRunContext(*fuzzyRef, opts);
+            if (!resolved) {
+                handleCommonError(resolved.error());
+                return -1;
+            }
+            runContext = std::move(*resolved);
+
+            if (options.debug) {
+                const auto &baseLayer = runContext->getBaseLayer();
+                if (!baseLayer) {
+                    this->printer.printErr(LINGLONG_ERRV("run context has no base layer"));
+                    return -1;
+                }
+                auto modules = runContext->getRepo().getModuleList(baseLayer->getReference());
+                needsBaseDevelopModule =
+                  std::find(modules.begin(), modules.end(), DebugDevelopModule) == modules.end();
+            }
+
+            if (!needsBaseDevelopModule) {
+                auto registered = tryRegisterContainer(*runContext);
+                if (!registered) {
+                    this->printer.printErr(registered.error());
+                    return -1;
+                }
+                cliLock = std::move(*registered);
+            }
         }
 
-        if (*lock_ret) {
+        if (needsBaseDevelopModule) {
+            auto installRes = ensureBaseDevelopModule(*runContext);
+            if (!installRes) {
+                this->printer.printErr(installRes.error());
+                return -1;
+            }
+            continue;
+        }
+
+        if (cliLock) {
             break;
         }
 
-        auto ret = reuseContainer(containerID, commands);
+        auto targetItem = runContext->getTargetPrimaryItem();
+        if (!targetItem) {
+            this->printer.printErr(LINGLONG_ERRV("failed to get target primary item", targetItem));
+            return -1;
+        }
+
+        auto commands = options.commands;
+        if (commands.empty()) {
+            commands = targetItem->info.command.value_or(std::vector<std::string>{ "bash" });
+        }
+        commands = filePathMapping(commands, options);
+
+        auto ret = reuseContainer(runContext->getContainerId(), commands);
         if (!ret) {
             LogW("unexpected reuse error: {}", ret.error());
             return -1;
@@ -1714,48 +1715,86 @@ int Cli::run(const RunOptions &options)
     }
 
     LogD("start a new container");
-    // this lambda will dump reference of containerID, app, base and runtime to
-    // /run/linglong/<uid>/<pid> to store these needed information
-    auto dumpContainerInfo = [&userContainerDir, &runContext, this]() -> bool {
-        LINGLONG_TRACE("dump info")
-        auto repoLock = utils::filelock::FileLock::create(common::dir::repoLockPath,
-                                                          utils::filelock::LockType::Read,
-                                                          false);
-        if (!repoLock) {
-            LogD("failed to create repo lock");
-            this->printer.printErr(repoLock.error());
-            return false;
-        }
-        auto lock = std::move(repoLock).value();
-        auto ret = lock.lock(utils::filelock::LockType::Read);
-        if (!ret) {
-            LogD("failed to lock repo");
-            this->printer.printErr(ret.error());
-            return false;
-        }
-
-        auto pidFile = userContainerDir / std::to_string(getpid());
-        auto result = utils::writeFile(pidFile,
-                                       nlohmann::json(runContext->stateInfo()).dump(),
-                                       common::shared_file_permissions);
-        if (!result) {
-            this->printer.printErr(result.error());
-            return false;
-        }
-
-        return true;
-    };
-
-    if (!dumpContainerInfo()) {
-        return -1;
-    }
-
-    auto pidFileGuard = utils::finally::finally([&userContainerDir]() {
+    auto unregisterContainer = utils::finally::finally([]() {
         std::error_code ec;
-        std::filesystem::remove(userContainerDir / std::to_string(::getpid()), ec);
+        std::filesystem::remove(common::dir::getUserContainerInfoDir() / std::to_string(::getpid()),
+                                ec);
     });
 
-    auto cacheRes = this->ensureCache(*runContext);
+    return startNewContainer(*runContext, options, std::move(runtimeConfig));
+}
+
+utils::error::Result<std::unique_ptr<runtime::RunContext>> Cli::resolveRunContext(
+  const package::FuzzyReference &fuzzyRef, const runtime::ResolveOptions &options)
+{
+    LINGLONG_TRACE("resolve run context");
+
+    auto repo = this->getRepo(true);
+    if (!repo) {
+        return LINGLONG_ERR(repo);
+    }
+
+    auto ref = (*repo)->resolveLocal(fuzzyRef);
+    if (!ref) {
+        return LINGLONG_ERR(ref);
+    }
+
+    auto runContext = std::make_unique<runtime::RunContext>(**repo);
+    auto resolved = runContext->resolve(*ref, options);
+    if (!resolved) {
+        return LINGLONG_ERR(resolved);
+    }
+
+    LogD("RunContext Config:\n{}", nlohmann::json(runContext->getConfig()).dump());
+    LogD("run {} with container id: {}", ref->toString(), runContext->getContainerId());
+
+    return runContext;
+}
+
+utils::error::Result<std::optional<utils::filelock::FileLock>>
+Cli::tryRegisterContainer(runtime::RunContext &runContext)
+{
+    LINGLONG_TRACE("try to register container");
+
+    const auto infoDir = common::dir::getUserContainerInfoDir();
+    auto ensured = utils::ensureDirectory(infoDir, common::shared_directory_permissions);
+    if (!ensured) {
+        return LINGLONG_ERR(ensured);
+    }
+
+    const auto lockName = fmt::format(".cli.{}.lock", runContext.getContainerId());
+    auto cliLock =
+      utils::filelock::FileLock::create(infoDir / lockName, utils::filelock::LockType::Write);
+    if (!cliLock) {
+        return LINGLONG_ERR(cliLock);
+    }
+
+    auto locked = cliLock->tryLock(utils::filelock::LockType::Write);
+    if (!locked) {
+        return LINGLONG_ERR(locked);
+    }
+    if (!*locked) {
+        return std::optional<utils::filelock::FileLock>{};
+    }
+
+    auto pidFile = infoDir / std::to_string(getpid());
+    auto written = utils::writeFile(pidFile,
+                                    nlohmann::json(runContext.stateInfo()).dump(),
+                                    common::shared_file_permissions);
+    if (!written) {
+        return LINGLONG_ERR(written);
+    }
+
+    return std::optional<utils::filelock::FileLock>{ std::move(*cliLock) };
+}
+
+int Cli::startNewContainer(runtime::RunContext &runContext,
+                           const RunOptions &options,
+                           std::optional<api::types::v1::RuntimeConfigure> runtimeConfig)
+{
+    LINGLONG_TRACE("start new container");
+
+    auto cacheRes = this->ensureCache(runContext);
     if (!cacheRes) {
         handleCommonError(cacheRes.error());
         return -1;
@@ -1789,7 +1828,7 @@ int Cli::run(const RunOptions &options)
             return -1;
         }
 
-        auto contextJson = nlohmann::json(runContext->getConfig()).dump();
+        auto contextJson = nlohmann::json(runContext.getConfig()).dump();
         args.insert(insertPos + 1, { "--run-context", contextJson });
 
         std::vector<char *> argPointers;
@@ -1811,7 +1850,7 @@ int Cli::run(const RunOptions &options)
         return *runRes;
     }
 
-    return this->runResolvedContext(*runContext, options, std::move(*loaded));
+    return this->runResolvedContext(runContext, options, std::move(runtimeConfig));
 }
 
 int Cli::runWithContext(const RunOptions &options)
@@ -1891,9 +1930,9 @@ int Cli::runResolvedContext(runtime::RunContext &runContext,
 {
     LINGLONG_TRACE("run resolved context");
 
-    auto targetItem = runContext.getCachedTargetItem();
+    auto targetItem = runContext.getTargetPrimaryItem();
     if (!targetItem) {
-        this->printer.printErr(LINGLONG_ERRV("failed to get cached target item", targetItem));
+        this->printer.printErr(LINGLONG_ERRV("failed to get target primary item", targetItem));
         return -1;
     }
 
@@ -2054,7 +2093,7 @@ Cli::getCurrentContainers() const noexcept
     auto containers = std::move(containersRet).value();
 
     std::vector<api::types::v1::CliContainer> myContainers;
-    auto infoDir = std::filesystem::path{ "/run/linglong" } / std::to_string(::getuid());
+    auto infoDir = common::dir::getUserContainerInfoDir();
 
     std::error_code ec;
     auto it = std::filesystem::directory_iterator{ infoDir, ec };
@@ -2322,6 +2361,15 @@ int Cli::install(const InstallOptions &options)
         return -1;
     }
 
+    if (fuzzyRef->arch && *fuzzyRef->arch != package::Architecture::currentCPUArchitecture()) {
+        this->printer.printErr(
+          LINGLONG_ERRV(fmt::format(_("Architecture {} is not supported on host architecture {}."),
+                                    fuzzyRef->arch->toString(),
+                                    package::Architecture::currentCPUArchitecture().toString()),
+                        utils::error::ErrorCode::AppInstallArchNotMatch));
+        return -1;
+    }
+
     params.package.id = fuzzyRef->id;
     if (fuzzyRef->channel) {
         params.package.channel = fuzzyRef->channel;
@@ -2333,10 +2381,14 @@ int Cli::install(const InstallOptions &options)
     if (!options.module.empty()) {
         params.package.modules = { options.module };
     } else {
-        params.package.modules = getAutoModuleList();
+        params.package.modules = { "binary" };
+        params.package.optionalModules = getAutoLanguageModules();
     }
 
-    LogD("install module: {}", common::strings::join(*params.package.modules));
+    LogD("install required modules: {}, optional modules: {}",
+         common::strings::join(*params.package.modules),
+         params.package.optionalModules ? common::strings::join(*params.package.optionalModules)
+                                        : std::string{});
 
     auto pkgMan = this->getPkgMan();
     if (!pkgMan) {
@@ -2377,10 +2429,19 @@ int Cli::upgrade(const UpgradeOptions &options)
             return -1;
         }
 
-        auto localRef = (*repo)->clearReferenceLocal(*fuzzyRef);
+        auto localRef = (*repo)->resolveLocal(*fuzzyRef);
         if (!localRef) {
-            this->printer.printMessage(
-              fmt::format(_("Application {} is not installed."), options.appid));
+            if (localRef.error().code()
+                == static_cast<int>(utils::error::ErrorCode::AmbiguousReference)) {
+                handleCommonError(localRef.error());
+            } else if (fuzzyRef->channel) {
+                this->printer.printMessage(fmt::format(
+                  _("Application {} is not installed. Use ll-cli install to switch channels."),
+                  options.appid));
+            } else {
+                this->printer.printMessage(
+                  fmt::format(_("Application {} is not installed."), options.appid));
+            }
             return -1;
         }
 
@@ -2403,6 +2464,8 @@ int Cli::upgrade(const UpgradeOptions &options)
         api::types::v1::PackageManager1Package package;
         package.id = ref.id;
         package.channel = ref.channel;
+        package.arch = ref.arch.toString();
+        package.version = ref.version.toString();
         params.packages.emplace_back(std::move(package));
     }
 
@@ -2540,6 +2603,9 @@ int Cli::uninstall(const UninstallOptions &options)
     if (fuzzyRef->version) {
         params.package.version = fuzzyRef->version;
     }
+    if (fuzzyRef->arch) {
+        params.package.arch = fuzzyRef->arch->toString();
+    }
     if (!options.module.empty()) {
         params.package.packageManager1PackageModule = options.module;
     }
@@ -2585,13 +2651,12 @@ int Cli::list(const ListOptions &options)
         return -1;
     }
 
-    auto items = (*repo)->listLayerItem();
-    if (!items) {
-        this->printer.printErr(items.error());
-        return -1;
+    auto query = repo::LayerQuery::available();
+    if (!options.type.empty() && options.type != "all") {
+        query.kind(options.type);
     }
     std::vector<api::types::v1::PackageInfoDisplay> list;
-    for (const auto &item : *items) {
+    for (const auto &item : (*repo)->queryLayers(query)) {
         nlohmann::json json = item.info;
         auto m = json.get<api::types::v1::PackageInfoDisplay>();
         auto t = (*repo)->getLayerCreateTime(item);
@@ -2599,9 +2664,6 @@ int Cli::list(const ListOptions &options)
             m.installTime = *t;
         }
         list.push_back(std::move(m));
-    }
-    if (!options.type.empty()) {
-        filterPackageInfosByType(list, options.type);
     }
     // 按id排序
     std::sort(list.begin(), list.end(), [](const auto &lhs, const auto &rhs) {
@@ -2619,32 +2681,17 @@ int Cli::size(const SizeOptions &options)
         return -1;
     }
 
-    auto items = (*repo)->listLayerItem();
-    if (!items) {
-        this->printer.printErr(items.error());
-        return -1;
-    }
+    const auto items = (*repo)->queryLayers(repo::LayerQuery::all());
 
     std::vector<Printer::ModuleSizeInfo> moduleSizes;
-    moduleSizes.reserve(items->size());
+    moduleSizes.reserve(items.size());
     std::vector<std::filesystem::path> modulePaths;
-    modulePaths.reserve(items->size());
+    modulePaths.reserve(items.size());
 
-    for (const auto &item : *items) {
-        if (item.deleted.value_or(false)) {
-            continue;
-        }
-
-        auto ref = package::Reference::fromPackageInfo(item.info);
-        if (!ref) {
-            this->printer.printErr(ref.error());
-            return -1;
-        }
-
-        auto layerDir = (*repo)->getLayerDir(*ref, item.info.packageInfoV2Module);
+    for (const auto &item : items) {
+        auto layerDir = (*repo)->getLayerDir(item);
         if (!layerDir) {
-            this->printer.printErr(layerDir.error());
-            return -1;
+            continue;
         }
 
         moduleSizes.push_back(Printer::ModuleSizeInfo{
@@ -2717,19 +2764,9 @@ int Cli::depends(const DependsOptions &options)
 
     std::vector<package::Reference> appRefs;
     if (options.appid.empty()) {
-        auto items = (*repo)->listLayerItem();
-        if (!items) {
-            this->printer.printErr(items.error());
-            return -1;
-        }
-
         std::unordered_set<std::string> seen;
-        for (const auto &item : *items) {
-            if (item.deleted.value_or(false) || item.info.kind != "app"
-                || item.info.packageInfoV2Module != "binary") {
-                continue;
-            }
-
+        for (const auto &item :
+             (*repo)->queryLayers(repo::LayerQuery::available().kind("app").primary())) {
             auto ref = package::Reference::fromPackageInfo(item.info);
             if (!ref) {
                 this->printer.printErr(ref.error());
@@ -2747,9 +2784,9 @@ int Cli::depends(const DependsOptions &options)
             return -1;
         }
 
-        auto appRef = (*repo)->clearReferenceLocal(*fuzzyRef);
+        auto appRef = (*repo)->resolveLocal(*fuzzyRef);
         if (!appRef) {
-            this->printer.printErr(appRef.error());
+            handleCommonError(appRef.error());
             return -1;
         }
 
@@ -2798,12 +2835,12 @@ int Cli::depends(const DependsOptions &options)
 
                 appendDependsNode(targetNode.children,
                                   extension.getReference().toString(),
-                                  extension.getCachedItem().info.kind);
+                                  extension.getPrimaryItem().info.kind);
             }
         };
 
         const auto baseRef = baseLayer->getReference().toString();
-        auto &baseNode = appendDependsNode(trees, baseRef, baseLayer->getCachedItem().info.kind);
+        auto &baseNode = appendDependsNode(trees, baseRef, baseLayer->getPrimaryItem().info.kind);
         addExtensions(baseNode, baseRef);
 
         DependsNode *appParent = &baseNode;
@@ -2812,7 +2849,7 @@ int Cli::depends(const DependsOptions &options)
             const auto runtimeRef = runtimeLayer->getReference().toString();
             auto &runtimeNode = appendDependsNode(baseNode.children,
                                                   runtimeRef,
-                                                  runtimeLayer->getCachedItem().info.kind);
+                                                  runtimeLayer->getPrimaryItem().info.kind);
             addExtensions(runtimeNode, runtimeRef);
             appParent = &runtimeNode;
         }
@@ -2826,7 +2863,7 @@ int Cli::depends(const DependsOptions &options)
 
         const auto appRefStr = appLayer->getReference().toString();
         auto &appNode =
-          appendDependsNode(appParent->children, appRefStr, appLayer->getCachedItem().info.kind);
+          appendDependsNode(appParent->children, appRefStr, appLayer->getPrimaryItem().info.kind);
         addExtensions(appNode, appRefStr);
     }
 
@@ -2951,11 +2988,9 @@ int Cli::info(const InfoOptions &options)
             return -1;
         }
 
-        auto ref = (*repo)->clearReferenceLocal(*fuzzyRef);
+        auto ref = (*repo)->resolveLocal(*fuzzyRef);
         if (!ref) {
-            LogD("{}", ref.error());
-            this->printer.printErr(LINGLONG_ERRV("Cannot find such application.",
-                                                 utils::error::ErrorCode::AppNotFoundFromLocal));
+            handleCommonError(ref.error());
             return -1;
         }
 
@@ -3011,10 +3046,9 @@ int Cli::content(const ContentOptions &options)
         return -1;
     }
 
-    auto ref = (*repo)->clearReferenceLocal(*fuzzyRef);
+    auto ref = (*repo)->resolveLocal(*fuzzyRef);
     if (!ref) {
-        LogD("{}", ref.error());
-        this->printer.printErr(LINGLONG_ERRV("Can not find such application."));
+        handleCommonError(ref.error());
         return -1;
     }
 
@@ -3029,7 +3063,11 @@ int Cli::content(const ContentOptions &options)
         return -1;
     }
 
-    auto layer = (*repo)->getLayerDir(*ref, "binary");
+    if (!repo::isAvailable(*layerItem)) {
+        this->printer.printErr(LINGLONG_ERRV("layer is not an available candidate"));
+        return -1;
+    }
+    auto layer = (*repo)->getLayerDir(*layerItem);
     if (!layer) {
         this->printer.printErr(layer.error());
         return -1;
@@ -3216,20 +3254,6 @@ void Cli::filterPackageInfosByType(
     list = std::move(filtered);
 }
 
-void Cli::filterPackageInfosByType(std::vector<api::types::v1::PackageInfoDisplay> &list,
-                                   const std::string &type)
-{
-    if (type == "all") {
-        return;
-    }
-    list.erase(std::remove_if(list.begin(),
-                              list.end(),
-                              [&type](const api::types::v1::PackageInfoDisplay &pkg) {
-                                  return pkg.kind != type;
-                              }),
-               list.end());
-}
-
 void Cli::filterPackageInfosByVersion(
   std::map<std::string, std::vector<api::types::v1::PackageInfoV2>> &list) noexcept
 {
@@ -3289,9 +3313,9 @@ utils::error::Result<std::filesystem::path> Cli::ensureCache(runtime::RunContext
     LINGLONG_TRACE("ensure cache via PM");
 
     const auto &containerID = context.getContainerId();
-    auto targetItem = context.getCachedTargetItem();
+    auto targetItem = context.getTargetPrimaryItem();
     if (!targetItem) {
-        return LINGLONG_ERR("failed to get cached target item", targetItem);
+        return LINGLONG_ERR("failed to get target primary item", targetItem);
     }
 
     auto appCache = common::dir::getContainerCacheDir(targetItem->commit, containerID);
@@ -3445,10 +3469,9 @@ int Cli::getLayerDir(const InspectOptions &options)
         return -1;
     }
 
-    auto ref = (*repo)->clearReferenceLocal(*fuzzyRef);
+    auto ref = (*repo)->resolveLocal(*fuzzyRef);
     if (!ref) {
-        LogD("{}", ref.error());
-        this->printer.printErr(LINGLONG_ERRV("Can not find such application."));
+        handleCommonError(ref.error());
         return -1;
     }
 
@@ -3652,7 +3675,14 @@ void Cli::handleInstallFromFileError(const utils::error::Error &error)
     auto errorCode = static_cast<utils::error::ErrorCode>(error.code());
     switch (errorCode) {
     case utils::error::ErrorCode::AppInstallAlreadyInstalled:
-        this->printer.printMessage(_("Application already installed"));
+        this->printer.printMessage(_("Package is already installed. Use --force to overwrite it."));
+        break;
+    case utils::error::ErrorCode::AppInstallModuleAlreadyExists:
+        this->printer.printMessage(
+          _("A module is already installed. Use --force to overwrite it."));
+        break;
+    case utils::error::ErrorCode::AppInstallNeedDowngrade:
+        this->printer.printMessage(_("A newer version is installed. Use --force to downgrade."));
         break;
     default:
         if (!handleCommonError(error)) {
@@ -3684,12 +3714,6 @@ void Cli::handleUninstallError(const utils::error::Error &error)
     case utils::error::ErrorCode::AppUninstallNotFoundFromLocal:
         this->printer.printMessage(_("Application is not installed."));
         break;
-    case utils::error::ErrorCode::AppUninstallMultipleVersions:
-        this->printer.printMessage(
-          fmt::format(_("Multiple versions of the package are installed. Please specify a single "
-                        "version to uninstall:\n{}"),
-                      error.message()));
-        break;
     case utils::error::ErrorCode::AppUninstallBaseOrRuntime:
         this->printer.printMessage(
           _("Base or runtime cannot be uninstalled, please use 'll-cli prune'."));
@@ -3717,6 +3741,12 @@ void Cli::handleUpgradeError(const utils::error::Error &error)
     case utils::error::ErrorCode::AppUpgradeLocalNotFound:
         this->printer.printMessage(_("Application is not installed."));
         break;
+    case utils::error::ErrorCode::AppUpgradeTargetMismatch:
+        this->printer.printMessage(fmt::format(
+          _("The requested channel or version does not match the current application ({}). "
+            "Use ll-cli install to switch channels."),
+          error.message()));
+        break;
     case utils::error::ErrorCode::AppUpgradeFailed:
     case utils::error::ErrorCode::Unknown:
         this->printer.printMessage(_("Upgrade failed"));
@@ -3737,6 +3767,11 @@ bool Cli::handleCommonError(const utils::error::Error &error)
 {
     auto errorCode = static_cast<utils::error::ErrorCode>(error.code());
     switch (errorCode) {
+    case utils::error::ErrorCode::AmbiguousReference:
+        this->printer.printMessage(fmt::format(
+          _("Multiple installed references match. Please specify one of the following.\n{}"),
+          error.message()));
+        break;
     case utils::error::ErrorCode::NetworkError:
         this->printer.printMessage(_("Network connection failed. Please:"
                                      "\n1. Check your internet connection"

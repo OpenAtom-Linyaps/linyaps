@@ -6,6 +6,7 @@
 
 #include "linglong/package/reference.h"
 
+#include "linglong/common/constants.h"
 #include "linglong/package/fuzzy_reference.h"
 
 #include <fmt/format.h>
@@ -156,10 +157,7 @@ Reference::fromBuilderProject(const api::types::v1::BuilderProject &project) noe
         }
         architecture = *targetArch;
     }
-    std::string channel = "main";
-    if (project.package.channel.has_value()) {
-        channel = *project.package.channel;
-    }
+    const auto channel = project.package.channel.value_or(common::default_channel);
     auto ref = package::Reference::create(channel, project.package.id, *version, architecture);
     if (!ref) {
         return LINGLONG_ERR(ref);

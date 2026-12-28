@@ -30,6 +30,10 @@ struct ExtensionDefine {
 */
 std::optional<std::map<std::string, std::string>> allowEnv;
 /**
+* channel of the extension, defaults to main
+*/
+std::optional<std::string> channel;
+/**
 * where extension to be mount
 */
 std::string directory;

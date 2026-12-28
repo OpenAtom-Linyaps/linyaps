@@ -31,7 +31,7 @@ using nlohmann::json;
 /**
 * To identify what message to print during interaction.
 */
-enum class InteractionMessageType : int { Downgrade, Install, Uninstall, Unknown, Upgrade };
+enum class InteractionMessageType : int { Downgrade, Install, Overwrite, Uninstall, Unknown, Upgrade, UseNewChannel };
 }
 }
 }

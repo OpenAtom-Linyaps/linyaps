@@ -831,7 +831,7 @@ utils::error::Result<void> ContainerCfgBuilder::checkValid() noexcept
         return LINGLONG_ERR("app id is empty");
     }
 
-    if (basePath.empty()) {
+    if (overlayMerged ? overlayMerged->first.empty() : basePath.empty()) {
         return LINGLONG_ERR("base path is not set");
     }
 

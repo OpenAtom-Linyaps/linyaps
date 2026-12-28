@@ -4,94 +4,109 @@
 
 #include "linglong/runtime/layer.h"
 
-#include "linglong/runtime/run_context.h"
-#include "linglong/utils/log/log.h"
-
-#include <fmt/ranges.h>
+#include "linglong/repo/layer_utils.h"
+#include "linglong/repo/ostree_repo.h"
 
 #include <algorithm>
 
 namespace linglong::runtime {
-utils::error::Result<RuntimeLayer> RuntimeLayer::create(package::Reference ref,
-                                                        const RunContext &context)
-{
-    LINGLONG_TRACE(fmt::format("create runtime layer from ref {}", ref.toString()));
-
-    try {
-        return RuntimeLayer(std::move(ref), context);
-    } catch (const std::exception &e) {
-        return LINGLONG_ERR("failed to create runtime layer", e);
-    }
-}
-
-RuntimeLayer::RuntimeLayer(package::Reference ref, const RunContext &context)
+ResolvedLayer::ResolvedLayer(package::Reference ref,
+                             repo::LayerItem primary,
+                             std::map<std::string, std::string> selectedModules,
+                             std::vector<std::filesystem::path> directories)
     : reference(std::move(ref))
-    , runContext(&context)
+    , primaryItem(std::move(primary))
+    , modules(std::move(selectedModules))
+    , filesDirs(std::move(directories))
 {
-    const auto &repo = context.getRepo();
-    auto item = repo.getLayerItem(reference);
-    if (!item) {
-        throw std::runtime_error("no cached item found");
-    }
-    cachedItem = std::move(item).value();
 }
 
-utils::error::Result<void>
-RuntimeLayer::resolveLayer(const std::optional<std::vector<std::string>> &includeModules,
-                           const std::optional<std::vector<std::string>> &excludeModules)
+utils::error::Result<ResolvedLayer>
+ResolvedLayer::create(package::Reference ref,
+                      const repo::OSTreeRepo &repository,
+                      const std::optional<std::vector<std::string>> &includeModules,
+                      const std::optional<std::vector<std::string>> &excludeModules)
 {
-    LINGLONG_TRACE("resolve layer");
+    auto view = repository.getDefaultView(ref);
+    return fromView(std::move(ref), repository, std::move(view), includeModules, excludeModules);
+}
 
-    if (this->runContext == nullptr) {
-        return LINGLONG_ERR("runContext is nullptr");
+utils::error::Result<ResolvedLayer>
+ResolvedLayer::restore(package::Reference ref,
+                       const repo::OSTreeRepo &repository,
+                       const std::map<std::string, std::string> &modules)
+{
+    LINGLONG_TRACE("restore recorded module deployments");
+    // One snapshot per reference. A running container may still use retired Ready layers.
+    auto layers =
+      repository.queryLayers(repo::LayerQuery::all().state(repo::LayerState::Ready).reference(ref));
+    repo::LayerView view;
+    for (const auto &[module, commit] : modules) {
+        auto item = std::find_if(layers.begin(), layers.end(), [&](const auto &layer) {
+            return layer.commit == commit && repo::moduleName(layer) == module;
+        });
+        if (item == layers.end()) {
+            return LINGLONG_ERR("recorded module is missing or not Ready: " + ref.toString() + "/"
+                                + module);
+        }
+        view.push_back(std::move(*item));
     }
+    return fromView(std::move(ref), repository, std::move(view));
+}
 
-    auto &repo = runContext->getRepo();
-    utils::error::Result<package::LayerDir> layer(LINGLONG_ERR("null"));
-    std::optional<package::TempLayerDir> resolvedTempLayer;
-    if (!includeModules && !excludeModules) {
-        layer = repo.getMergedModuleDir(reference, true);
-    } else {
-        auto normalizeModules = [](std::vector<std::string> modules) {
-            std::sort(modules.begin(), modules.end());
-            modules.erase(std::unique(modules.begin(), modules.end()), modules.end());
-            return modules;
-        };
-
-        const auto installedModules = normalizeModules(repo.getModuleList(reference));
-        auto modules = includeModules ? normalizeModules(*includeModules) : installedModules;
-        if (excludeModules) {
-            const auto &excluded = *excludeModules;
-            auto it = std::remove_if(modules.begin(), modules.end(), [&excluded](const auto &m) {
-                return std::find(excluded.begin(), excluded.end(), m) != excluded.end();
-            });
-            modules.erase(it, modules.end());
-        }
-        if (modules.empty()) {
-            return LINGLONG_ERR("no modules selected to resolve");
-        }
-
-        if (modules == installedModules) {
-            layer = repo.getMergedModuleDir(reference, true);
-        } else if (modules.size() == 1) {
-            layer = repo.getLayerDir(reference, modules.front());
-        } else {
-            auto mergedLayer = repo.createTempMergedModuleDir(reference, modules);
-            if (!mergedLayer) {
-                return LINGLONG_ERR(mergedLayer);
+utils::error::Result<ResolvedLayer>
+ResolvedLayer::fromView(package::Reference ref,
+                        const repo::OSTreeRepo &repository,
+                        repo::LayerView selected,
+                        const std::optional<std::vector<std::string>> &includeModules,
+                        const std::optional<std::vector<std::string>> &excludeModules)
+{
+    LINGLONG_TRACE("resolve module directories for " + ref.toString());
+    const auto primary = repo::findPrimaryModule(selected.begin(), selected.end());
+    if (primary == selected.end()) {
+        return LINGLONG_ERR("no primary module in view: " + ref.toString());
+    }
+    auto contains = [](const auto &modules, const auto &name) {
+        return std::find(modules.begin(), modules.end(), name) != modules.end();
+    };
+    auto excluded = [&](const auto &name) {
+        return excludeModules && contains(*excludeModules, name);
+    };
+    auto skip = [&](const auto &item) {
+        const auto &name = item.info.packageInfoV2Module;
+        return (includeModules && !contains(*includeModules, name)) || excluded(name);
+    };
+    if (skip(*primary)) {
+        return LINGLONG_ERR("selected modules must include the main module");
+    }
+    if (includeModules) {
+        for (const auto &name : *includeModules) {
+            if (!excluded(name)
+                && std::none_of(selected.begin(), selected.end(), [&](const auto &item) {
+                       return item.info.packageInfoV2Module == name;
+                   })) {
+                return LINGLONG_ERR("requested module is not installed: " + name);
             }
-            resolvedTempLayer = std::move(*mergedLayer);
-            layer = resolvedTempLayer->layerDir();
-            LogD("create temp merged module dir: {}", resolvedTempLayer->path());
         }
     }
 
-    if (!layer) {
-        return LINGLONG_ERR("layer doesn't exist: " + reference.toString(), layer);
+    selected.erase(std::remove_if(selected.begin(), selected.end(), skip), selected.end());
+    repo::orderModules(selected);
+    std::map<std::string, std::string> modules;
+    std::vector<std::filesystem::path> paths;
+    for (const auto &layer : selected) {
+        const auto &name = layer.info.packageInfoV2Module;
+        auto directory = repository.getLayerDir(layer);
+        if (!directory) {
+            return LINGLONG_ERR(directory);
+        }
+        modules.emplace(name, layer.commit);
+        paths.push_back(directory->filesDirPath());
     }
-
-    layerDir = *layer;
-    tempLayerDir = std::move(resolvedTempLayer);
-    return LINGLONG_OK;
+    return ResolvedLayer(std::move(ref),
+                         std::move(selected.front()),
+                         std::move(modules),
+                         std::move(paths));
 }
+
 } // namespace linglong::runtime

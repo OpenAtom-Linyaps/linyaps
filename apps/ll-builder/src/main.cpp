@@ -21,7 +21,6 @@
 #include "linglong/package/version.h"
 #include "linglong/repo/client_factory.h"
 #include "linglong/repo/config.h"
-#include "linglong/repo/migrate.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/file.h"
 #include "linglong/utils/gettext.h"
@@ -412,41 +411,6 @@ std::vector<std::string> getProjectModule(const linglong::api::types::v1::Builde
     return { modules.begin(), modules.end() };
 }
 
-std::optional<std::filesystem::path>
-backupFailedMigrationRepo(const std::filesystem::path &repoPath)
-{
-    LogW("Repository migration failed. Attempting to back up the old repository {}",
-         repoPath.string());
-
-    auto backupDirPattern = (repoPath.parent_path() / "linglong-builder.old-XXXXXX").string();
-    std::error_code ec;
-
-    char *backupDir = ::mkdtemp(backupDirPattern.data());
-    if (backupDir == nullptr) {
-        LogE("we couldn't generate a temporary directory for migrate, old repo will be removed.");
-        std::filesystem::remove_all(repoPath, ec); // Use remove_all for directories
-        if (ec) {
-            LogE("failed to remove the old repo: {}", repoPath);
-        }
-        return std::nullopt;
-    }
-
-    std::filesystem::rename(repoPath, backupDir, ec);
-    if (ec) {
-        LogE("Failed to move the old repository to the backup location ({}): {}\nPlease move or "
-             "remove it manually: {}",
-             backupDir,
-             ec.message(),
-             repoPath.string());
-        // Attempt to clean up the created backup directory if rename failed
-        return std::nullopt;
-    }
-
-    LogI("Old repository successfully backed up to: {}. All data will need to be pulled again.",
-         backupDir);
-    return backupDir;
-}
-
 } // namespace
 
 int main(int argc, char **argv)
@@ -775,13 +739,6 @@ You can report bugs to the linyaps team under this project: https://github.com/O
         return -1;
     }
 
-    auto result = linglong::repo::tryMigrate(builderCfg->repo, *repoCfg);
-    if (result == linglong::repo::MigrateResult::Failed) {
-        if (!backupFailedMigrationRepo(builderCfg->repo)) {
-            return -1;
-        }
-    }
-
     std::filesystem::path repoRoot(builderCfg->repo);
     auto res = linglong::utils::ensureDirectory(repoRoot);
     if (!res) {
@@ -789,9 +746,9 @@ You can report bugs to the linyaps team under this project: https://github.com/O
         return -1;
     }
 
-    auto repo = linglong::repo::OSTreeRepo::create(repoRoot, *repoCfg);
+    auto repo = linglong::repo::OSTreeRepo::loadOrCreate(repoRoot, *repoCfg);
     if (!repo) {
-        LogE("failed to create ostree repo {}", repo.error());
+        LogE("failed to load or create ostree repo {}", repo.error());
         return -1;
     }
 

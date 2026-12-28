@@ -7,11 +7,23 @@
 
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace linglong::utils {
 
 linglong::utils::error::Result<std::string> readFile(const std::filesystem::path &filepath);
+
+linglong::utils::error::Result<void> writeAll(int fd, std::string_view content) noexcept;
+linglong::utils::error::Result<void> fsyncRetry(int fd) noexcept;
+linglong::utils::error::Result<void> syncDirectory(const std::filesystem::path &directory) noexcept;
+// Write content to a temporary file in the target directory, sync it, then atomically
+// replace the target and sync the directory. Permissions default to the mkstemp defaults.
+linglong::utils::error::Result<void>
+writeFileAtomically(const std::filesystem::path &filepath,
+                    std::string_view content,
+                    std::optional<std::filesystem::perms> permissions = std::nullopt) noexcept;
 
 linglong::utils::error::Result<void> writeFile(const std::filesystem::path &filepath,
                                                const std::string &content);

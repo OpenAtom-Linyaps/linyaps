@@ -484,19 +484,15 @@ class FakeResolveRepo : public repo::OSTreeRepo
 {
 public:
     explicit FakeResolveRepo(const std::filesystem::path &path)
-        : repo::OSTreeRepo(
-            path, api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 })
+        : repo::OSTreeRepo(path)
     {
     }
 
-    MOCK_METHOD(utils::error::Result<api::types::v1::RepositoryCacheLayersItem>,
-                getLayerItem,
-                (const package::Reference &, std::string),
-                (override, const, noexcept));
-    MOCK_METHOD(utils::error::Result<package::LayerDir>,
-                getMergedModuleDir,
-                (const package::Reference &, bool),
-                (override, const, noexcept));
+    utils::error::Result<void> initialize()
+    {
+        return createNew(
+          api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 });
+    }
 };
 
 class ContainerBuilderCreateTest : public ::testing::Test
@@ -512,6 +508,7 @@ protected:
           std::make_unique<linglong::utils::EnvironmentVariableGuard>("HOME",
                                                                       tempDir->path().string());
         repo = std::make_unique<FakeResolveRepo>(tempDir->path() / "repo");
+        ASSERT_TRUE(repo->initialize());
         cli = ocppi::cli::crun::Crun::New("/bin/false").value();
         builder = std::make_unique<runtime::ContainerBuilder>(*cli);
 
@@ -546,13 +543,9 @@ protected:
         auto layerDir = tempDir->path() / ("base-" + version);
         std::filesystem::create_directories(layerDir / "files");
 
-        EXPECT_CALL(*repo, getLayerItem(*ref, testing::_)).WillRepeatedly(testing::Invoke([item]() {
-            return utils::error::Result<api::types::v1::RepositoryCacheLayersItem>{ item };
-        }));
-        EXPECT_CALL(*repo, getMergedModuleDir(*ref, true))
-          .WillRepeatedly(testing::Invoke([layerDir]() {
-              return utils::error::Result<package::LayerDir>{ package::LayerDir{ layerDir } };
-          }));
+        std::filesystem::create_directories(layerDir / "files/etc");
+        std::ofstream(layerDir / "info.json") << nlohmann::json(item.info).dump();
+        EXPECT_TRUE(repo->importLayerDir(package::LayerDir(layerDir)));
         return *ref;
     }
 
@@ -560,9 +553,23 @@ protected:
     {
         api::types::v1::RunContextConfig config;
         config.version = "1";
+        config.overlayfs = getuid() == 0 ? "kernel" : "fuse";
         config.base = ref.toString();
+        config.modules.emplace();
+        for (const auto &item : repo->getDefaultView(ref)) {
+            (*config.modules)[ref.toString()][item.info.packageInfoV2Module] = item.commit;
+        }
         auto resolved = context.resolve(config);
         ASSERT_TRUE(resolved) << resolved.error().message();
+    }
+
+    runtime::RunContainerOptions runOptionsWithInitCache()
+    {
+        runtime::RunContainerOptions options;
+        options.common.containerCachePath = tempDir->path() / "cache";
+        std::filesystem::create_directories(*options.common.containerCachePath
+                                            / "overlay/upperdir");
+        return options;
     }
 
     std::unique_ptr<TempDir> tempDir;
@@ -587,7 +594,12 @@ TEST_F(ContainerBuilderCreateTest, CreateBuildContainerNormalizesTimezoneAndMoun
 
     api::types::v1::RunContextConfig config;
     config.version = "1";
+    config.overlayfs = "kernel";
     config.base = baseRef.toString();
+    config.modules.emplace();
+    for (const auto &item : repo->getDefaultView(baseRef)) {
+        (*config.modules)[baseRef.toString()][item.info.packageInfoV2Module] = item.commit;
+    }
     config.timezone = "Asia/Shanghai";
     config.mounts = std::vector<api::types::v1::Mount>{
         { .destination = "/etc/created-file",
@@ -646,7 +658,12 @@ TEST_F(ContainerBuilderCreateTest, CreateBuildContainerRejectsMountOutsideRootfs
 
     api::types::v1::RunContextConfig config;
     config.version = "1";
+    config.overlayfs = "kernel";
     config.base = baseRef.toString();
+    config.modules.emplace();
+    for (const auto &item : repo->getDefaultView(baseRef)) {
+        (*config.modules)[baseRef.toString()][item.info.packageInfoV2Module] = item.commit;
+    }
     config.mounts = std::vector<api::types::v1::Mount>{
         { .destination = "/../escaped", .source = "/host/file", .srcType = "file", .type = "bind" },
     };
@@ -672,7 +689,12 @@ TEST_P(ContainerBuilderInvalidMountTest, RejectsUnsafeDestinationWithoutChanging
     runtime::RunContext context(*repo);
     api::types::v1::RunContextConfig config;
     config.version = "1";
+    config.overlayfs = "kernel";
     config.base = baseRef.toString();
+    config.modules.emplace();
+    for (const auto &item : repo->getDefaultView(baseRef)) {
+        (*config.modules)[baseRef.toString()][item.info.packageInfoV2Module] = item.commit;
+    }
     config.mounts = std::vector<api::types::v1::Mount>{
         { .destination = GetParam(), .source = "/host/file", .srcType = "file", .type = "bind" },
     };
@@ -713,7 +735,12 @@ TEST_F(ContainerBuilderCreateTest, CreateBuildContainerReplacesLeafLinksAndResol
     runtime::RunContext context(*repo);
     api::types::v1::RunContextConfig config;
     config.version = "1";
+    config.overlayfs = "kernel";
     config.base = baseRef.toString();
+    config.modules.emplace();
+    for (const auto &item : repo->getDefaultView(baseRef)) {
+        (*config.modules)[baseRef.toString()][item.info.packageInfoV2Module] = item.commit;
+    }
     config.timezone = "Asia/Shanghai";
     config.mounts = std::vector<api::types::v1::Mount>{
         { .destination = "/file-link", .source = "/host/file", .srcType = "file", .type = "bind" },
@@ -774,10 +801,8 @@ TEST_F(ContainerBuilderCreateTest, CreateRunContainerBuildsBundleAndRunsRuntime)
     runtime::RunContext context(*repo);
     resolveBase(context, baseRef);
 
-    runtime::RunContainerOptions options;
+    auto options = runOptionsWithInitCache();
     options.disableXdp = true;
-    options.common.containerCachePath = tempDir->path() / "cache";
-    std::filesystem::create_directories(*options.common.containerCachePath);
 
     auto container = builder->createRunContainer(context, options);
     ASSERT_TRUE(container) << container.error().message();
@@ -799,10 +824,8 @@ TEST_F(ContainerBuilderCreateTest, CreateRunContainerExposesSshAndGnupgUnderHome
     runtime::RunContext context(*repo);
     resolveBase(context, baseRef);
 
-    runtime::RunContainerOptions options;
+    auto options = runOptionsWithInitCache();
     options.disableXdp = true;
-    options.common.containerCachePath = tempDir->path() / "cache";
-    std::filesystem::create_directories(*options.common.containerCachePath);
 
     auto container = builder->createRunContainer(context, options);
     ASSERT_TRUE(container) << container.error().message();
@@ -838,7 +861,8 @@ TEST_F(ContainerBuilderCreateTest, CreateInitContainerBuildsBundle)
     runtime::RunContext context(*repo);
     resolveBase(context, baseRef);
 
-    auto container = builder->createInitContainer(context);
+    auto container =
+      builder->createInitContainer(context, { .containerCachePath = tempDir->path() / "cache" });
     ASSERT_TRUE(container) << container.error().message();
     EXPECT_TRUE(std::filesystem::is_directory((*container)->bundle()));
 }
@@ -850,7 +874,7 @@ TEST_F(ContainerBuilderCreateTest, CreateBuildContainerUsesExplicitBasePath)
     resolveBase(context, baseRef);
 
     const auto basePath = tempDir->path() / "build-base";
-    std::filesystem::create_directories(basePath / "files");
+    std::filesystem::create_directories(basePath / "files/etc");
     runtime::BuilderContainerOptions options;
     options.basePath = basePath / "files";
     options.common.containerCachePath = tempDir->path() / "build-cache";
@@ -867,7 +891,7 @@ TEST_F(ContainerBuilderCreateTest, CreateRunContainerAppliesEnvironmentCapabilit
     runtime::RunContext context(*repo);
     resolveBase(context, baseRef);
 
-    runtime::RunContainerOptions options;
+    auto options = runOptionsWithInitCache();
     options.disableXdp = false;
     options.devicePassthru = true;
     options.enablePipewireSocketMount = true;
@@ -893,7 +917,7 @@ TEST_F(ContainerBuilderCreateTest, CreateRunContainerWithoutHomeReportsError)
     resolveBase(context, baseRef);
 
     ScopedUnsetEnv unsetHome("HOME");
-    runtime::RunContainerOptions options;
+    auto options = runOptionsWithInitCache();
     options.disableXdp = true;
 
     auto container = builder->createRunContainer(context, options);
@@ -907,7 +931,7 @@ TEST_F(ContainerBuilderCreateTest, CreateRunContainerHonorsPrivilegedModeByUid)
     runtime::RunContext context(*repo);
     resolveBase(context, baseRef);
 
-    runtime::RunContainerOptions options;
+    auto options = runOptionsWithInitCache();
     options.disableXdp = true;
     options.privileged = true;
 

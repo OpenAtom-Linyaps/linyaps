@@ -15,6 +15,10 @@ ll\-cli\-upgrade - Upgrade applications or runtimes
 
 The `ll-cli upgrade` command can update Linyaps applications. This command is used to upgrade installed applications or runtimes to the latest version in the remote repository.
 
+Updates stay on each installed component's channel. If you installed `beta:org.example.App`, then `ll-cli upgrade org.example.App` checks only `beta`. To switch back, run `ll-cli install main:org.example.App` and confirm the change.
+
+Each dependency uses its declared channel. An omitted channel matches only `main`.
+
 ## OPTIONS
 
 **-h, --help**

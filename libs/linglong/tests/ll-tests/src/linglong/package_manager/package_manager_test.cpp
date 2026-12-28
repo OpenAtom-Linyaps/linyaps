@@ -9,6 +9,7 @@
 
 #include "../../common/scoped_runtime_paths.h"
 #include "../../common/tempdir.h"
+#include "linglong/adaptors/package_manager/package_manager1.h"
 #include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/api/types/v1/PackageInfoV2.hpp"
 #include "linglong/api/types/v1/Repo.hpp"
@@ -26,18 +27,24 @@
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/finally/finally.h"
 
+#include <QCoreApplication>
+#include <QDBusMetaType>
+#include <QDBusPendingCall>
+#include <QDBusServer>
 #include <QDBusUnixFileDescriptor>
 #include <QString>
 #include <QVariant>
 #include <QVariantMap>
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -72,7 +79,9 @@ api::types::v1::RepoConfigV2 makeConfig()
 
 package::Reference makeRef(const std::string &version = "1.0.0")
 {
-    return package::Reference::parse("main:org.example/" + version + "/x86_64").value();
+    return package::Reference::parse("main:org.example/" + version + "/"
+                                     + package::Architecture::currentCPUArchitecture().toString())
+      .value();
 }
 
 std::string hostArch()
@@ -82,7 +91,7 @@ std::string hostArch()
 
 package::FuzzyReference makeFuzzyRef()
 {
-    return package::FuzzyReference::parse("main:org.example/1.0.0/x86_64").value();
+    return package::FuzzyReference::parse(makeRef().toString()).value();
 }
 
 package::ReferenceWithRepo makeRefWithRepo()
@@ -91,21 +100,10 @@ package::ReferenceWithRepo makeRefWithRepo()
                                        .reference = makeRef() };
 }
 
-package::Reference makeRefWithId(const std::string &id, const std::string &version = "1.0.0")
-{
-    return package::Reference::parse("main:" + id + "/" + version + "/x86_64").value();
-}
-
-package::ReferenceWithRepo makeRefWithRepoFor(const std::string &id)
-{
-    return package::ReferenceWithRepo{ .repo = api::types::v1::Repo{ .name = "stable" },
-                                       .reference = makeRefWithId(id) };
-}
-
 api::types::v1::PackageInfoV2 makeAppInfo(const std::string &version = "1.0.0")
 {
     return api::types::v1::PackageInfoV2{
-        .arch = std::vector<std::string>{ "x86_64" },
+        .arch = std::vector<std::string>{ hostArch() },
         .channel = "main",
         .id = "org.example",
         .kind = "app",
@@ -130,6 +128,7 @@ api::types::v1::RepositoryCacheLayersItem makeLayerItem(const package::Reference
             .version = ref.version.toString(),
           },
         .repo = "stable",
+        .state = repo::LayerState::Ready,
     };
 }
 
@@ -146,55 +145,64 @@ QString replyMessage(const QVariantMap &result)
 
 // A repo collaborator that initializes a real ostree repository inside a temp
 // dir, overrides the value-returning virtuals with injectable functions (same
-// pattern as MockOstreeRepo) and keeps gmock verification for the
-// void-returning virtuals (pull/merge/prune).
+// pattern as MockOstreeRepo) and keeps gmock verification for preparation,
+// activation and pruning.
 class MockRepo : public repo::OSTreeRepo
 {
 public:
     MockRepo(const std::filesystem::path &path, v1::RepoConfigV2 cfg)
-        : repo::OSTreeRepo(path, std::move(cfg))
+        : repo::OSTreeRepo(path)
+        , initialConfig(std::move(cfg))
     {
     }
 
     bool initialize()
     {
-        auto ret = this->init(true);
+        auto ret = this->createNew(initialConfig);
         return ret.has_value();
     }
 
-    std::function<utils::error::Result<package::Reference>(const package::FuzzyReference &, bool)>
-      onClearReferenceLocal;
+    std::function<utils::error::Result<package::Reference>(const package::FuzzyReference &)>
+      onResolveLocal;
     std::function<utils::error::Result<package::ReferenceWithRepo>(const package::FuzzyReference &)>
-      onLatestRemoteReference;
+      onResolveRemoteRequirement;
     std::function<utils::error::Result<repo::RemotePackages>(const package::FuzzyReference &,
                                                              const std::optional<v1::Repo> &)>
       onMatchRemoteByPriority;
     std::function<std::vector<std::string>(const package::Reference &)> onGetModuleList;
-    std::function<utils::error::Result<package::LayerDir>(const package::Reference &, bool)>
-      onGetMergedModuleDir;
+    std::function<repo::LayerView(const package::Reference &)> onGetDefaultView;
     std::function<utils::error::Result<v1::RepositoryCacheLayersItem>(const package::Reference &,
                                                                       std::string)>
       onGetLayerItem;
-    std::function<utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>>(
-      const linglong::repo::repoCacheQuery &)>
-      onListLocalBy;
+    // Only the initial Prune scan may contain synthetic records. Cleanup reads the real cache.
+    mutable std::optional<std::vector<repo::LayerItem>> pruneSnapshot;
 
-    utils::error::Result<package::Reference> clearReferenceLocal(
-      const package::FuzzyReference &fuzzyRef, bool semanticMatching) const noexcept override
+    utils::error::Result<package::Reference>
+    resolveLocal(const package::FuzzyReference &fuzzyRef,
+                 repo::LocalResolvePolicy policy) const noexcept override
     {
-        LINGLONG_TRACE("clearReferenceLocal");
-        if (onClearReferenceLocal) {
-            return onClearReferenceLocal(fuzzyRef, semanticMatching);
+        EXPECT_EQ(policy, repo::LocalResolvePolicy::Requirement);
+        if (onResolveLocal) {
+            auto result = onResolveLocal(fuzzyRef);
+            if (result) {
+                EXPECT_TRUE(repo::matchesRequirement(*result, fuzzyRef)) << fuzzyRef.toString();
+            }
+            return result;
         }
-        return LINGLONG_ERR("not mocked");
+        return repo::OSTreeRepo::resolveLocal(fuzzyRef, policy);
     }
 
-    utils::error::Result<package::ReferenceWithRepo>
-    latestRemoteReference(const package::FuzzyReference &fuzzyRef) const noexcept override
+    utils::error::Result<package::ReferenceWithRepo> resolveRemoteRequirement(
+      const package::FuzzyReference &fuzzyRef, const std::string &) const noexcept override
     {
-        LINGLONG_TRACE("latestRemoteReference");
-        if (onLatestRemoteReference) {
-            return onLatestRemoteReference(fuzzyRef);
+        LINGLONG_TRACE("resolveRemoteRequirement");
+        if (onResolveRemoteRequirement) {
+            auto result = onResolveRemoteRequirement(fuzzyRef);
+            if (result) {
+                EXPECT_TRUE(repo::matchesRequirement(result->reference, fuzzyRef))
+                  << fuzzyRef.toString();
+            }
+            return result;
         }
         return LINGLONG_ERR("not mocked");
     }
@@ -219,14 +227,12 @@ public:
         return {};
     }
 
-    utils::error::Result<package::LayerDir>
-    getMergedModuleDir(const package::Reference &ref, bool fallbackLayerDir) const noexcept override
+    repo::LayerView getDefaultView(const package::Reference &ref) const noexcept override
     {
-        LINGLONG_TRACE("getMergedModuleDir");
-        if (onGetMergedModuleDir) {
-            return onGetMergedModuleDir(ref, fallbackLayerDir);
+        if (onGetDefaultView) {
+            return onGetDefaultView(ref);
         }
-        return LINGLONG_ERR("not mocked");
+        return repo::OSTreeRepo::getDefaultView(ref);
     }
 
     utils::error::Result<v1::RepositoryCacheLayersItem>
@@ -236,29 +242,71 @@ public:
         if (onGetLayerItem) {
             return onGetLayerItem(ref, std::move(module));
         }
-        return LINGLONG_ERR("not mocked");
+        return repo::OSTreeRepo::getLayerItem(ref, std::move(module));
     }
 
-    utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>>
-    listLocalBy(const linglong::repo::repoCacheQuery &query) const noexcept override
+    std::vector<repo::LayerItem> queryLayers(const repo::LayerQuery &query) const noexcept override
     {
-        LINGLONG_TRACE("listLocalBy");
-        if (onListLocalBy) {
-            return onListLocalBy(query);
+        if (pruneSnapshot && query.filter() && !query.filter()->state && !query.filter()->deleted
+            && !query.filter()->id) {
+            auto layers = std::move(*pruneSnapshot);
+            pruneSnapshot.reset();
+            return layers;
         }
-        return LINGLONG_ERR("not mocked");
+        return repo::OSTreeRepo::queryLayers(query);
     }
 
     MOCK_METHOD(utils::error::Result<void>,
-                pull,
+                prepareModules,
                 (service::Task & taskContext,
-                 const package::ReferenceWithRepo &refRepo,
-                 const std::string &module),
+                 const package::Reference &ref,
+                 const std::vector<std::string> &modules,
+                 const repo::ModuleSources &remote,
+                 repo::LayerView *view,
+                 repo::AppVersionPolicy),
                 (override, noexcept));
 
-    MOCK_METHOD(utils::error::Result<void>, mergeModules, (), (override, const, noexcept));
+    MOCK_METHOD(utils::error::Result<void>,
+                publishReference,
+                (const package::Reference &ref),
+                (override, noexcept));
 
     MOCK_METHOD(utils::error::Result<void>, prune, (), (override, noexcept));
+
+private:
+    v1::RepoConfigV2 initialConfig;
+};
+
+class TestPackageManager : public service::PackageManager
+{
+public:
+    TestPackageManager(std::unique_ptr<repo::OSTreeRepo> repository,
+                       std::filesystem::path runningLock)
+        : PackageManager(std::move(repository), nullptr, nullptr)
+        , runningLock(std::move(runningLock))
+    {
+    }
+
+    std::vector<api::types::v1::ContainerProcessStateInfo> containers;
+
+protected:
+    utils::error::Result<LockedRunningContainers> lockRunningContainers() noexcept override
+    {
+        LINGLONG_TRACE("lock test running containers");
+        auto lock =
+          utils::filelock::FileLock::create(runningLock, utils::filelock::LockType::Write);
+        if (!lock) {
+            return LINGLONG_ERR(lock);
+        }
+        auto locked = lock->lock(utils::filelock::LockType::Write);
+        if (!locked) {
+            return LINGLONG_ERR(locked);
+        }
+        return LockedRunningContainers{ std::move(*lock), containers };
+    }
+
+private:
+    std::filesystem::path runningLock;
 };
 
 class PackageManagerTest : public ::testing::Test
@@ -276,16 +324,51 @@ protected:
         ASSERT_TRUE(repoOwner->initialize());
         repo = repoOwner.get();
 
-        pmOwner =
-          std::make_unique<service::PackageManager>(std::move(repoOwner),
-                                                    std::unique_ptr<runtime::ContainerBuilder>(),
-                                                    nullptr);
+        pmOwner = std::make_unique<TestPackageManager>(std::move(repoOwner),
+                                                       tempDir->path() / "running.lock");
         pm = pmOwner.get();
 
         // Value-returning repo collaborators fail closed by default; the
         // void-returning mocks use gmock's built-in default (engaged Result<void>).
     }
 
+    void setConfiguration(const v1::RepoConfigV2 &next)
+    {
+        pm->initDaemonMode(true);
+        new adaptors::package_manger::PackageManager1(pm);
+        QDBusServer server(
+          QString::fromStdString("unix:path=" + (tempDir->path() / "bus").string()));
+        ASSERT_TRUE(server.isConnected());
+        std::vector<QDBusConnection> connections;
+        const QString path = "/org/deepin/linglong/PackageManager1";
+        QObject::connect(&server, &QDBusServer::newConnection, [&](const auto &connection) {
+            connections.push_back(connection);
+            EXPECT_TRUE(
+              connections.back().registerObject(path, pm, QDBusConnection::ExportAdaptors));
+        });
+        auto client = QDBusConnection::connectToPeer(server.address(), "pm-configuration-test");
+        ASSERT_TRUE(client.isConnected());
+        auto disconnect = utils::finally::finally([] {
+            QDBusConnection::disconnectFromPeer("pm-configuration-test");
+        });
+        auto message = QDBusMessage::createMethodCall({},
+                                                      path,
+                                                      "org.deepin.linglong.PackageManager1",
+                                                      "SetConfiguration");
+        message.setArguments({ common::serialize::toQVariantMap(next) });
+        auto call = client.asyncCall(message, 5000);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!call.isFinished() && std::chrono::steady_clock::now() < deadline) {
+            QCoreApplication::processEvents();
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(call.isFinished());
+        ASSERT_NE(call.reply().type(), QDBusMessage::ErrorMessage)
+          << call.reply().errorMessage().toStdString();
+    }
+
+    int argc{ 0 };
+    QCoreApplication application{ argc, nullptr };
     std::unique_ptr<TempDir> tempDir;
     std::filesystem::path repoDir;
     v1::RepoConfigV2 config;
@@ -324,18 +407,18 @@ TEST_F(PackageManagerTest, SetConfiguration_AppliesNewValidConfig)
         .version = 2,
     };
 
-    pm->SetConfiguration(common::serialize::toQVariantMap(newConfig));
+    ASSERT_NO_FATAL_FAILURE(setConfiguration(newConfig));
 
-    EXPECT_EQ(repo->getConfig().defaultRepo, std::string("edge"));
+    EXPECT_EQ(pm->getConfiguration().value("defaultRepo").toString(), QString("edge"));
 }
 
 TEST_F(PackageManagerTest, SetConfiguration_WhenConfigUnchanged_KeepsConfig)
 {
     pm->initDaemonMode(true);
 
-    pm->SetConfiguration(common::serialize::toQVariantMap(config));
+    ASSERT_NO_FATAL_FAILURE(setConfiguration(config));
 
-    EXPECT_EQ(repo->getConfig().defaultRepo, std::string("stable"));
+    EXPECT_EQ(pm->getConfiguration().value("defaultRepo").toString(), QString("stable"));
 }
 
 TEST_F(PackageManagerTest, Install_WhenDaemonNotInitialized_ReturnsError)
@@ -355,37 +438,63 @@ TEST_F(PackageManagerTest, Search_InvalidParameters_ReturnsError)
     EXPECT_NE(replyCode(result), 0);
 }
 
-TEST_F(PackageManagerTest, InstallRefModule_WhenNotMarkedDeleted_PullsModule)
+TEST_F(PackageManagerTest, InstallRef_PreparesAndPublishesSingleModule)
 {
-    LINGLONG_TRACE("InstallRefModule_WhenNotMarkedDeleted_PullsModule");
+    LINGLONG_TRACE("prepare and activate one module");
     service::Task taskPlaceholder;
+    const auto source = makeRefWithRepo();
 
-    EXPECT_CALL(*repo, pull(_, _, "binary")).WillOnce(Return(ok()));
+    testing::InSequence sequence;
+    EXPECT_CALL(*repo,
+                prepareModules(_,
+                               source.reference,
+                               ElementsAre("binary"),
+                               _,
+                               _,
+                               repo::AppVersionPolicy::ReplaceOthers))
+      .WillOnce(testing::DoAll(
+        testing::SetArgPointee<4>(repo::LayerView{ makeLayerItem(source.reference, "app") }),
+        Return(ok())));
+    EXPECT_CALL(*repo, publishReference(source.reference)).WillOnce(Return(ok()));
 
-    auto result = pm->installRefModule(taskPlaceholder, makeRefWithRepo(), "binary");
+    auto result = pm->installRef(taskPlaceholder,
+                                 source.reference,
+                                 { "binary" },
+                                 { { "binary", source.repo } });
 
     EXPECT_TRUE(result.has_value());
 }
 
-TEST_F(PackageManagerTest, InstallRefModule_WhenPullFails_ReturnsError)
+TEST_F(PackageManagerTest, InstallRef_WhenPreparationFails_DoesNotPublish)
 {
-    LINGLONG_TRACE("InstallRefModule_WhenPullFails_ReturnsError");
+    LINGLONG_TRACE("preparation failure stops activation");
     service::Task taskPlaceholder;
+    const auto source = makeRefWithRepo();
 
-    EXPECT_CALL(*repo, pull(_, _, "binary")).WillOnce(Return(LINGLONG_ERR("pull failed")));
+    EXPECT_CALL(*repo, prepareModules(_, source.reference, ElementsAre("binary"), _, _, _))
+      .WillOnce(Return(LINGLONG_ERR("preparation failed")));
+    EXPECT_CALL(*repo, publishReference(_)).Times(0);
 
-    auto result = pm->installRefModule(taskPlaceholder, makeRefWithRepo(), "binary");
+    auto result = pm->installRef(taskPlaceholder,
+                                 source.reference,
+                                 { "binary" },
+                                 { { "binary", source.repo } });
 
     EXPECT_FALSE(result.has_value());
 }
 
-TEST_F(PackageManagerTest, InstallRef_EmptyModules_ReturnsOkWithoutRepoCall)
+TEST_F(PackageManagerTest, InstallRef_EmptyModules_PreparesAndPublishesLocalView)
 {
     service::Task taskPlaceholder;
 
-    EXPECT_CALL(*repo, pull(_, _, _)).Times(0);
+    testing::InSequence sequence;
+    EXPECT_CALL(*repo, prepareModules(_, makeRef(), testing::IsEmpty(), testing::IsEmpty(), _, _))
+      .WillOnce(testing::DoAll(
+        testing::SetArgPointee<4>(repo::LayerView{ makeLayerItem(makeRef(), "app") }),
+        Return(ok())));
+    EXPECT_CALL(*repo, publishReference(makeRef())).WillOnce(Return(ok()));
 
-    auto result = pm->installRef(taskPlaceholder, makeRefWithRepo(), {});
+    auto result = pm->installRef(taskPlaceholder, makeRef(), {}, {});
 
     EXPECT_TRUE(result.has_value());
 }
@@ -394,128 +503,192 @@ TEST_F(PackageManagerTest, InstallRef_InstallsAllModules)
 {
     service::Task taskPlaceholder;
 
-    EXPECT_CALL(*repo, pull(_, _, "binary")).WillOnce(Return(ok()));
-    EXPECT_CALL(*repo, pull(_, _, "develop")).WillOnce(Return(ok()));
-    EXPECT_CALL(*repo, mergeModules()).WillOnce(Return(ok()));
+    const auto source = makeRefWithRepo();
+    repo::LayerView view{ makeLayerItem(source.reference, "app") };
+    auto develop = view.front();
+    develop.commit = "commit-2";
+    develop.info.packageInfoV2Module = "develop";
+    view.push_back(std::move(develop));
 
-    auto result = pm->installRef(taskPlaceholder, makeRefWithRepo(), { "binary", "develop" });
+    testing::InSequence sequence;
+    EXPECT_CALL(*repo,
+                prepareModules(_, source.reference, ElementsAre("binary", "develop"), _, _, _))
+      .WillOnce(testing::DoAll(testing::SetArgPointee<4>(view), Return(ok())));
+    EXPECT_CALL(*repo, publishReference(source.reference)).WillOnce(Return(ok()));
+
+    auto result = pm->installRef(taskPlaceholder,
+                                 source.reference,
+                                 { "binary", "develop" },
+                                 { { "binary", source.repo }, { "develop", source.repo } });
 
     EXPECT_TRUE(result.has_value());
 }
 
-TEST_F(PackageManagerTest, InstallRef_WhenPullFailsStopsAndReturnsError)
+TEST_F(PackageManagerTest, InstallRef_WhenBatchPreparationFailsStopsAndReturnsError)
 {
-    LINGLONG_TRACE("InstallRef_WhenPullFailsStopsAndReturnsError");
+    LINGLONG_TRACE("failed module batch is not activated");
     service::Task taskPlaceholder;
 
-    EXPECT_CALL(*repo, pull(_, _, _))
-      .WillOnce(Return(ok()))
-      .WillOnce(Return(LINGLONG_ERR("pull failed")));
+    EXPECT_CALL(*repo, prepareModules(_, makeRef(), ElementsAre("binary", "develop"), _, _, _))
+      .WillOnce(Return(LINGLONG_ERR("preparation failed")));
+    EXPECT_CALL(*repo, publishReference(_)).Times(0);
 
-    auto result = pm->installRef(taskPlaceholder, makeRefWithRepo(), { "binary", "develop" });
+    auto result = pm->installRef(taskPlaceholder, makeRef(), { "binary", "develop" }, {});
 
     EXPECT_FALSE(result.has_value());
 }
 
-TEST_F(PackageManagerTest, InstallDependsRef_WhenAlreadyInstalled_ReturnsOk)
+TEST_F(PackageManagerTest, NeedToInstall_InstalledDependencyDoesNotQueryRemote)
 {
-    service::Task taskPlaceholder;
     auto installed = makeRef();
     bool remoteQueried = false;
-    repo->onClearReferenceLocal = [installed](const auto &, bool) {
+    repo->onResolveLocal = [installed](const auto &) {
         return utils::error::Result<package::Reference>{ installed };
     };
-    repo->onLatestRemoteReference = [&remoteQueried](const auto &) {
-        LINGLONG_TRACE("unexpected latestRemoteReference");
+    repo->onResolveRemoteRequirement = [&remoteQueried](const auto &) {
+        LINGLONG_TRACE("unexpected resolveRemoteRequirement");
         remoteQueried = true;
         return LINGLONG_ERR("should not be reached");
     };
-    EXPECT_CALL(*repo, pull(_, _, _)).Times(0);
+    EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
 
-    auto result = pm->installDependsRef(taskPlaceholder, "org.example");
+    auto result = pm->needToInstall("org.example", package::Architecture::currentCPUArchitecture());
 
-    EXPECT_TRUE(result.has_value());
+    ASSERT_TRUE(result.has_value());
+    EXPECT_FALSE(*result);
     EXPECT_FALSE(remoteQueried);
 }
 
-TEST_F(PackageManagerTest, InstallDependsRef_WhenNotInstalled_InstallsRemoteRef)
+TEST_F(PackageManagerTest, NeedToInstall_MissingDependencyReturnsRemoteRef)
 {
-    LINGLONG_TRACE("InstallDependsRef_WhenNotInstalled_InstallsRemoteRef");
-    service::Task taskPlaceholder;
-    repo->onClearReferenceLocal = [](const auto &, bool) {
-        LINGLONG_TRACE("clearReferenceLocal");
+    LINGLONG_TRACE("NeedToInstall_MissingDependencyReturnsRemoteRef");
+    repo->onResolveLocal = [](const auto &) {
+        LINGLONG_TRACE("resolveLocal");
         return LINGLONG_ERR("not found");
     };
-    repo->onLatestRemoteReference = [](const auto &) {
+    repo->onResolveRemoteRequirement = [](const auto &) {
         return utils::error::Result<package::ReferenceWithRepo>{ makeRefWithRepo() };
     };
-    EXPECT_CALL(*repo, pull(_, _, "binary")).WillOnce(Return(ok()));
+    EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
 
-    auto result = pm->installDependsRef(taskPlaceholder, "org.example");
+    auto result = pm->needToInstall("org.example", package::Architecture::currentCPUArchitecture());
 
-    EXPECT_TRUE(result.has_value());
+    ASSERT_TRUE(result.has_value());
+    ASSERT_TRUE(*result);
+    EXPECT_EQ((*result)->reference, makeRef());
 }
 
-TEST_F(PackageManagerTest, InstallDependsRef_WhenRemoteLookupFails_ReturnsError)
+TEST_F(PackageManagerTest, NeedToInstall_WhenRemoteLookupFails_ReturnsError)
 {
-    LINGLONG_TRACE("InstallDependsRef_WhenRemoteLookupFails_ReturnsError");
-    service::Task taskPlaceholder;
-    repo->onClearReferenceLocal = [](const auto &, bool) {
-        LINGLONG_TRACE("clearReferenceLocal");
+    LINGLONG_TRACE("NeedToInstall_WhenRemoteLookupFails_ReturnsError");
+    repo->onResolveLocal = [](const auto &) {
+        LINGLONG_TRACE("resolveLocal");
         return LINGLONG_ERR("not found");
     };
-    repo->onLatestRemoteReference = [](const auto &) {
-        LINGLONG_TRACE("latestRemoteReference");
+    repo->onResolveRemoteRequirement = [](const auto &) {
+        LINGLONG_TRACE("resolveRemoteRequirement");
         return LINGLONG_ERR("remote lookup failed for org.example");
     };
-    EXPECT_CALL(*repo, pull(_, _, _)).Times(0);
+    EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
 
-    auto result = pm->installDependsRef(taskPlaceholder, "org.example");
+    auto result = pm->needToInstall("org.example", package::Architecture::currentCPUArchitecture());
 
     ASSERT_FALSE(result.has_value());
     EXPECT_THAT(result.error().message(), HasSubstr("remote lookup failed for org.example"));
 }
 
-TEST_F(PackageManagerTest, InstallDependsRef_InvalidRef_ReturnsError)
+TEST_F(PackageManagerTest, NeedToInstall_InvalidDependencyRef_ReturnsError)
 {
-    service::Task taskPlaceholder;
 
-    auto result =
-      pm->installDependsRef(taskPlaceholder, "org.example/1.0.0/not-a-real-architecture");
+    auto result = pm->needToInstall("org.example/1.0.0/not-a-real-architecture",
+                                    package::Architecture::currentCPUArchitecture());
 
     EXPECT_FALSE(result.has_value());
 }
 
-TEST_F(PackageManagerTest, InstallDependsRef_AppliesProvidedChannelWhenMissing)
+TEST_F(PackageManagerTest, DependencyQueriesUseParentArchitectureUnlessExplicitlyOverridden)
 {
-    LINGLONG_TRACE("InstallDependsRef_AppliesProvidedChannelWhenMissing");
-    service::Task taskPlaceholder;
-    bool channelChecked = false;
-    repo->onClearReferenceLocal = [&channelChecked](const package::FuzzyReference &fuzzyRef, bool) {
-        LINGLONG_TRACE("clearReferenceLocal");
-        channelChecked = true;
-        EXPECT_EQ(fuzzyRef.channel, std::make_optional<std::string>("main"));
+    const auto host = package::Architecture::currentCPUArchitecture();
+    const auto other =
+      package::Architecture::parse(hostArch() == "arm64" ? "x86_64" : "arm64").value();
+    for (const auto &requested :
+         { std::string("org.example"), "org.example/1.0.0/" + hostArch() }) {
+        SCOPED_TRACE(requested);
+        const auto expected = requested == "org.example" ? other : host;
+        int lookups = 0;
+        repo->onResolveLocal = [&](const package::FuzzyReference &query) {
+            LINGLONG_TRACE("missing local dependency");
+            ++lookups;
+            EXPECT_EQ(query.arch, expected);
+            EXPECT_FALSE(query.channel);
+            return LINGLONG_ERR("not found");
+        };
+        repo->onResolveRemoteRequirement = [&](const package::FuzzyReference &query) {
+            LINGLONG_TRACE("missing remote dependency");
+            ++lookups;
+            EXPECT_EQ(query.arch, expected);
+            EXPECT_FALSE(query.channel);
+            return LINGLONG_ERR("remote down");
+        };
+        EXPECT_FALSE(pm->needToInstall(requested, other));
+        EXPECT_EQ(lookups, 2);
+    }
+}
+
+TEST_F(PackageManagerTest, ExplicitDependencyChannelMatchesLocallyAndRemotely)
+{
+    repo->onResolveLocal = [](const auto &query) {
+        LINGLONG_TRACE("missing local dependency");
+        EXPECT_EQ(query.channel, "testing");
         return LINGLONG_ERR("not found");
     };
-    repo->onLatestRemoteReference = [](const auto &) {
-        LINGLONG_TRACE("latestRemoteReference");
+    repo->onResolveRemoteRequirement = [](const auto &query) {
+        EXPECT_EQ(query.channel, "testing");
+        auto remote = makeRefWithRepo();
+        remote.reference.channel = "testing";
+        return utils::error::Result<package::ReferenceWithRepo>{ remote };
+    };
+    auto result =
+      pm->needToInstall("testing:org.example", package::Architecture::currentCPUArchitecture());
+    ASSERT_TRUE(result && *result);
+    EXPECT_EQ((*result)->reference.channel, "testing");
+}
+
+TEST_F(PackageManagerTest, NeedToUpgrade_MatchesChannelLocallyAndRemotely)
+{
+    LINGLONG_TRACE("NeedToUpgrade_MatchesChannelLocallyAndRemotely");
+    std::optional<package::Reference> local;
+    bool localChecked = false;
+    bool remoteChecked = false;
+    repo->onResolveLocal = [&localChecked](const package::FuzzyReference &fuzzyRef) {
+        LINGLONG_TRACE("resolveLocal");
+        localChecked = true;
+        EXPECT_EQ(fuzzyRef.channel, "main");
+        return LINGLONG_ERR("not found");
+    };
+    repo->onMatchRemoteByPriority = [&remoteChecked](const package::FuzzyReference &fuzzyRef,
+                                                     const auto &) {
+        LINGLONG_TRACE("matchRemoteByPriority");
+        remoteChecked = true;
+        EXPECT_EQ(fuzzyRef.channel, std::make_optional<std::string>("main"));
         return LINGLONG_ERR("remote down");
     };
 
-    auto result = pm->installDependsRef(taskPlaceholder, "org.example", "main");
+    auto result = pm->needToUpgrade(makeFuzzyRef(), local, true);
 
     EXPECT_FALSE(result.has_value());
-    EXPECT_TRUE(channelChecked);
+    EXPECT_TRUE(localChecked);
+    EXPECT_TRUE(remoteChecked);
 }
 
 TEST_F(PackageManagerTest, NeedToInstall_WhenAlreadyInstalled_ReturnsNullopt)
 {
     auto installed = makeRef();
-    repo->onClearReferenceLocal = [installed](const auto &, bool) {
+    repo->onResolveLocal = [installed](const auto &) {
         return utils::error::Result<package::Reference>{ installed };
     };
 
-    auto result = pm->needToInstall("org.example", std::nullopt);
+    auto result = pm->needToInstall("org.example", package::Architecture::currentCPUArchitecture());
 
     ASSERT_TRUE(result.has_value());
     EXPECT_FALSE(*result);
@@ -525,15 +698,15 @@ TEST_F(PackageManagerTest, NeedToInstall_WhenNotInstalled_ReturnsRemoteRef)
 {
     LINGLONG_TRACE("NeedToInstall_WhenNotInstalled_ReturnsRemoteRef");
     auto remote = makeRefWithRepo();
-    repo->onClearReferenceLocal = [](const auto &, bool) {
-        LINGLONG_TRACE("clearReferenceLocal");
+    repo->onResolveLocal = [](const auto &) {
+        LINGLONG_TRACE("resolveLocal");
         return LINGLONG_ERR("not found");
     };
-    repo->onLatestRemoteReference = [remote](const auto &) {
+    repo->onResolveRemoteRequirement = [remote](const auto &) {
         return utils::error::Result<package::ReferenceWithRepo>{ remote };
     };
 
-    auto result = pm->needToInstall("org.example", std::nullopt);
+    auto result = pm->needToInstall("org.example", package::Architecture::currentCPUArchitecture());
 
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(*result);
@@ -542,7 +715,8 @@ TEST_F(PackageManagerTest, NeedToInstall_WhenNotInstalled_ReturnsRemoteRef)
 
 TEST_F(PackageManagerTest, NeedToInstall_InvalidRef_ReturnsError)
 {
-    auto result = pm->needToInstall("org.example/1.0.0/not-a-real-architecture", std::nullopt);
+    auto result = pm->needToInstall("org.example/1.0.0/not-a-real-architecture",
+                                    package::Architecture::currentCPUArchitecture());
 
     EXPECT_FALSE(result.has_value());
 }
@@ -550,8 +724,8 @@ TEST_F(PackageManagerTest, NeedToInstall_InvalidRef_ReturnsError)
 TEST_F(PackageManagerTest, NeedToUpgrade_WhenNoLocalAndNoInstallIfMissing_ReturnsNullopt)
 {
     std::optional<package::Reference> local;
-    repo->onClearReferenceLocal = [](const auto &, bool) {
-        LINGLONG_TRACE("clearReferenceLocal");
+    repo->onResolveLocal = [](const auto &) {
+        LINGLONG_TRACE("resolveLocal");
         return LINGLONG_ERR("not found");
     };
 
@@ -566,21 +740,46 @@ TEST_F(PackageManagerTest, NeedToUpgrade_WhenRemoteMatchFails_ReturnsError)
     LINGLONG_TRACE("NeedToUpgrade_WhenRemoteMatchFails_ReturnsError");
     std::optional<package::Reference> local = makeRef();
     bool moduleListQueried = false;
-    repo->onGetModuleList = [&moduleListQueried](const auto &) {
+    repo->onGetDefaultView = [&moduleListQueried](const auto &) {
         moduleListQueried = true;
-        return std::vector<std::string>{};
+        return repo::LayerView{};
     };
     repo->onMatchRemoteByPriority = [](const auto &, const auto &) {
         LINGLONG_TRACE("matchRemoteByPriority");
         return LINGLONG_ERR("remote match failed for org.example");
     };
-    EXPECT_CALL(*repo, pull(_, _, _)).Times(0);
+    EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
 
     auto result = pm->needToUpgrade(makeFuzzyRef(), local, false);
 
     ASSERT_FALSE(result.has_value());
     EXPECT_THAT(result.error().message(), HasSubstr("remote match failed for org.example"));
     EXPECT_FALSE(moduleListQueried);
+}
+
+TEST_F(PackageManagerTest, UpdateStaysOnInstalledChannel)
+{
+    std::optional<package::Reference> local = makeRef();
+    local->channel = "beta";
+    local->arch = package::Architecture::parse(hostArch() == "arm64" ? "x86_64" : "arm64").value();
+    int queries = 0;
+    repo->onMatchRemoteByPriority = [&](const auto &query, const auto &) {
+        ++queries;
+        EXPECT_EQ(query.channel, "beta");
+        EXPECT_EQ(query.arch, local->arch);
+        return utils::error::Result<repo::RemotePackages>{ repo::RemotePackages{} };
+    };
+
+    auto query = package::FuzzyReference::parse(local->id).value();
+    auto update = pm->needToUpgrade(query, local, false);
+    ASSERT_TRUE(update);
+    EXPECT_FALSE(*update);
+    query.arch = package::Architecture::currentCPUArchitecture();
+    EXPECT_FALSE(pm->needToUpgrade(query, local, false));
+    query.arch.reset();
+    query.channel = "main";
+    EXPECT_FALSE(pm->needToUpgrade(query, local, false));
+    EXPECT_EQ(queries, 1);
 }
 
 TEST_F(PackageManagerTest, NeedToUpgrade_WhenLocalIsUpToDate_ReturnsNullopt)
@@ -605,8 +804,8 @@ TEST_F(PackageManagerTest, NeedToUpgrade_WhenMissingAndInstallRequested_ReturnsI
 
     repo::RemotePackages remote;
     remote.addPackages(api::types::v1::Repo{ .name = "stable" }, { makeAppInfo("1.0.0") });
-    repo->onClearReferenceLocal = [](const auto &, bool) {
-        LINGLONG_TRACE("clearReferenceLocal");
+    repo->onResolveLocal = [](const auto &) {
+        LINGLONG_TRACE("resolveLocal");
         return LINGLONG_ERR("not found");
     };
     repo->onMatchRemoteByPriority = [&remote](const auto &, const auto &) {
@@ -617,7 +816,7 @@ TEST_F(PackageManagerTest, NeedToUpgrade_WhenMissingAndInstallRequested_ReturnsI
 
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(*result);
-    EXPECT_THAT((**result).second, ElementsAre("binary"));
+    EXPECT_THAT((**result).modules, ElementsAre("binary"));
 }
 
 TEST_F(PackageManagerTest, NeedToUpgrade_WhenLocalIsOutdated_ReturnsUpgradeModules)
@@ -626,8 +825,11 @@ TEST_F(PackageManagerTest, NeedToUpgrade_WhenLocalIsOutdated_ReturnsUpgradeModul
 
     repo::RemotePackages remote;
     remote.addPackages(api::types::v1::Repo{ .name = "stable" }, { makeAppInfo("1.0.0") });
-    repo->onGetModuleList = [](const auto &) {
-        return std::vector<std::string>{ "binary", "develop" };
+    repo->onGetDefaultView = [](const auto &ref) {
+        auto binary = makeLayerItem(ref, "app");
+        auto develop = binary;
+        develop.info.packageInfoV2Module = "develop";
+        return repo::LayerView{ binary, develop };
     };
     repo->onMatchRemoteByPriority = [&remote](const auto &, const auto &) {
         return utils::error::Result<repo::RemotePackages>{ std::move(remote) };
@@ -637,115 +839,129 @@ TEST_F(PackageManagerTest, NeedToUpgrade_WhenLocalIsOutdated_ReturnsUpgradeModul
 
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(*result);
-    EXPECT_THAT((**result).second, ElementsAre("binary"));
+    EXPECT_THAT((**result).modules, ElementsAre("binary"));
 }
 
-TEST_F(PackageManagerTest, InstallAppDepends_BaseOnly_InstallsBase)
+TEST_F(PackageManagerTest, UpgradeVersionComesFromPrimaryRatherThanNewerExtraModules)
 {
-    service::Task taskPlaceholder;
-    v1::PackageInfoV2 app = makeAppInfo();
-    app.base = "org.base";
-
-    repo->onClearReferenceLocal = [](const auto &, bool) {
-        LINGLONG_TRACE("clearReferenceLocal");
-        return LINGLONG_ERR("base is not installed");
+    std::optional<package::Reference> local = makeRef("1.0.0");
+    auto binary = makeAppInfo("2.0.0");
+    auto extra = makeAppInfo("3.0.0");
+    extra.packageInfoV2Module = "develop";
+    repo->onGetDefaultView = [](const auto &ref) {
+        return repo::LayerView{ makeLayerItem(ref, "app") };
     };
-    repo->onLatestRemoteReference = [](const package::FuzzyReference &fuzzyRef) {
-        EXPECT_EQ(fuzzyRef.id, "org.base");
-        return utils::error::Result<package::ReferenceWithRepo>{ makeRefWithRepoFor("org.base") };
+    repo->onMatchRemoteByPriority = [binary, extra](const auto &, const auto &) {
+        repo::RemotePackages candidates;
+        candidates.addPackages(api::types::v1::Repo{ .name = "extra", .priority = 10 }, { extra });
+        candidates.addPackages(api::types::v1::Repo{ .name = "main", .priority = 10 }, { binary });
+        return utils::error::Result<repo::RemotePackages>{ std::move(candidates) };
     };
-
-    std::vector<std::string> pulled;
-    EXPECT_CALL(*repo, pull(_, _, "binary"))
-      .Times(1)
-      .WillOnce(Invoke(
-        [&pulled](service::Task &, const package::ReferenceWithRepo &refRepo, const std::string &) {
-            pulled.push_back(refRepo.reference.id);
-            return ok();
-        }));
-
-    auto result = pm->installAppDepends(taskPlaceholder, app);
-
-    ASSERT_TRUE(result.has_value()) << result.error().message();
-    EXPECT_THAT(pulled, ElementsAre("org.base"));
+    auto result =
+      pm->needToUpgrade(package::FuzzyReference::parse("main:org.example").value(), local, false);
+    ASSERT_TRUE(result) << result.error().message();
+    ASSERT_TRUE(result->has_value());
+    EXPECT_EQ(result->value().reference, makeRef("2.0.0"));
+    EXPECT_THAT(result->value().modules, ElementsAre("binary"));
+    EXPECT_EQ(result->value().sources.at("binary").name, "main");
 }
 
-TEST_F(PackageManagerTest, InstallAppDepends_WithRuntime_InstallsBaseAndRuntime)
+TEST_F(PackageManagerTest, UpgradeSelectsBinaryWhenTheNewReferenceAlsoHasRuntime)
 {
-    service::Task taskPlaceholder;
-    v1::PackageInfoV2 app = makeAppInfo();
-    app.base = "org.base";
-    app.runtime = "org.runtime";
-
-    repo->onClearReferenceLocal = [](const auto &, bool) {
-        LINGLONG_TRACE("clearReferenceLocal");
-        return LINGLONG_ERR("dependency is not installed");
+    std::optional<package::Reference> local = makeRef("1.0.0");
+    auto binary = makeAppInfo("2.0.0");
+    auto runtime = binary;
+    runtime.packageInfoV2Module = "runtime";
+    repo->onGetDefaultView = [](const auto &ref) {
+        auto item = makeLayerItem(ref, "app");
+        item.info.packageInfoV2Module = "runtime";
+        return repo::LayerView{ item };
     };
-    repo->onLatestRemoteReference = [](const package::FuzzyReference &fuzzyRef)
-      -> utils::error::Result<package::ReferenceWithRepo> {
-        if (fuzzyRef.id == "org.base") {
-            return makeRefWithRepoFor("org.base");
-        }
-        EXPECT_EQ(fuzzyRef.id, "org.runtime");
-        return makeRefWithRepoFor("org.runtime");
+    repo->onMatchRemoteByPriority = [binary, runtime](const auto &, const auto &) {
+        repo::RemotePackages candidates;
+        candidates.addPackages(api::types::v1::Repo{ .name = "legacy", .priority = 10 },
+                               { runtime });
+        candidates.addPackages(api::types::v1::Repo{ .name = "main", .priority = 10 }, { binary });
+        return utils::error::Result<repo::RemotePackages>{ std::move(candidates) };
     };
-
-    std::vector<std::string> pulled;
-    EXPECT_CALL(*repo, pull(_, _, "binary"))
-      .Times(2)
-      .WillRepeatedly(Invoke(
-        [&pulled](service::Task &, const package::ReferenceWithRepo &refRepo, const std::string &) {
-            pulled.push_back(refRepo.reference.id);
-            return ok();
-        }));
-
-    auto result = pm->installAppDepends(taskPlaceholder, app);
-
-    ASSERT_TRUE(result.has_value()) << result.error().message();
-    EXPECT_THAT(pulled, ElementsAre("org.base", "org.runtime"));
+    auto result =
+      pm->needToUpgrade(package::FuzzyReference::parse("main:org.example").value(), local, false);
+    ASSERT_TRUE(result) << result.error().message();
+    ASSERT_TRUE(result->has_value());
+    EXPECT_THAT(result->value().modules, ElementsAre("binary"));
+    EXPECT_EQ(result->value().sources.at("binary").name, "main");
 }
 
-TEST_F(PackageManagerTest, InstallAppDepends_WhenRuntimeInstallFails_PropagatesError)
+TEST_F(PackageManagerTest, UpgradeSelectsSeparateModuleSourcesFromTheChosenCandidates)
 {
-    service::Task taskPlaceholder;
-    v1::PackageInfoV2 app = makeAppInfo();
-    app.base = "org.base";
-    app.runtime = "org.runtime";
-
-    repo->onClearReferenceLocal = [](const auto &, bool) {
-        LINGLONG_TRACE("clearReferenceLocal");
-        return LINGLONG_ERR("dependency is not installed");
+    std::optional<package::Reference> local = makeRef("0.9.0");
+    auto binary = makeAppInfo("1.0.0");
+    auto develop = binary;
+    develop.packageInfoV2Module = "develop";
+    repo->onGetDefaultView = [](const auto &ref) {
+        auto main = makeLayerItem(ref, "app");
+        auto extra = main;
+        extra.info.packageInfoV2Module = "develop";
+        return repo::LayerView{ main, extra };
     };
-    repo->onLatestRemoteReference = [](const package::FuzzyReference &fuzzyRef)
-      -> utils::error::Result<package::ReferenceWithRepo> {
-        if (fuzzyRef.id == "org.base") {
-            return makeRefWithRepoFor("org.base");
-        }
-        EXPECT_EQ(fuzzyRef.id, "org.runtime");
-        return makeRefWithRepoFor("org.runtime");
+    repo->onMatchRemoteByPriority = [binary, develop](const auto &, const auto &) {
+        repo::RemotePackages candidates;
+        candidates.addPackages(api::types::v1::Repo{ .name = "first", .priority = 10 }, { binary });
+        candidates.addPackages(api::types::v1::Repo{ .name = "second", .priority = 10 },
+                               { develop });
+        return utils::error::Result<repo::RemotePackages>{ std::move(candidates) };
     };
+    auto result = pm->needToUpgrade(makeFuzzyRef(), local, false);
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(result->has_value());
+    EXPECT_EQ(result->value().reference, makeRef());
+    EXPECT_THAT(result->value().modules, ElementsAre("binary", "develop"));
+    EXPECT_EQ(result->value().sources.at("binary").name, "first");
+    EXPECT_EQ(result->value().sources.at("develop").name, "second");
+}
 
-    std::vector<std::string> pulled;
-    EXPECT_CALL(*repo, pull(_, _, "binary"))
-      .Times(2)
-      .WillOnce(Invoke(
-        [&pulled](service::Task &, const package::ReferenceWithRepo &refRepo, const std::string &) {
-            pulled.push_back(refRepo.reference.id);
-            return ok();
-        }))
-      .WillOnce(Invoke([&pulled](service::Task &,
-                                 const package::ReferenceWithRepo &refRepo,
-                                 const std::string &) -> utils::error::Result<void> {
-          LINGLONG_TRACE("pull runtime");
-          pulled.push_back(refRepo.reference.id);
-          return LINGLONG_ERR("runtime pull failed for org.runtime");
-      }));
+TEST_F(PackageManagerTest, NeedToUpgrade_KeepsLocalModulesRegardlessOfPreparationState)
+{
+    LINGLONG_TRACE("select locally available upgrade modules");
 
-    auto result = pm->installAppDepends(taskPlaceholder, app);
+    for (const auto state : { repo::LayerState::CheckingOut, repo::LayerState::Ready }) {
+        SCOPED_TRACE(static_cast<int>(state));
+        std::optional<package::Reference> local = makeRef("0.9.0");
+        const auto target = makeRef();
+        repo->onGetDefaultView = [](const auto &ref) {
+            auto binary = makeLayerItem(ref, "app");
+            auto locale = binary;
+            locale.info.packageInfoV2Module = "locale";
+            auto develop = binary;
+            develop.info.packageInfoV2Module = "develop";
+            return repo::LayerView{ binary, locale, develop };
+        };
+        repo->onGetLayerItem =
+          [target, state](const auto &ref,
+                          std::string module) -> utils::error::Result<repo::LayerItem> {
+            LINGLONG_TRACE("find local target module");
+            EXPECT_EQ(ref, target);
+            if (module == "develop") {
+                return LINGLONG_ERR("module is missing locally and remotely");
+            }
 
-    ASSERT_FALSE(result.has_value());
-    EXPECT_THAT(result.error().message(), HasSubstr("runtime pull failed for org.runtime"));
-    EXPECT_THAT(pulled, ElementsAre("org.base", "org.runtime"));
+            auto item = makeLayerItem(ref, "app");
+            item.info.packageInfoV2Module = module;
+            item.state = state;
+            return item;
+        };
+        repo->onMatchRemoteByPriority = [](const auto &, const auto &) {
+            repo::RemotePackages remote;
+            remote.addPackages(api::types::v1::Repo{ .name = "stable" }, { makeAppInfo() });
+            return utils::error::Result<repo::RemotePackages>{ std::move(remote) };
+        };
+
+        auto result = pm->needToUpgrade(makeFuzzyRef(), local, false);
+        ASSERT_TRUE(result) << result.error().message();
+        ASSERT_TRUE(result->has_value());
+        EXPECT_EQ(result->value().reference, target);
+        EXPECT_THAT(result->value().modules, ElementsAre("binary", "locale"));
+    }
 }
 
 TEST_F(PackageManagerTest, Uninstall_WhenGetLayerItemFails_ReturnsError)
@@ -755,7 +971,6 @@ TEST_F(PackageManagerTest, Uninstall_WhenGetLayerItemFails_ReturnsError)
         LINGLONG_TRACE("getLayerItem");
         return LINGLONG_ERR("layer lookup failed for org.example");
     };
-    EXPECT_CALL(*repo, mergeModules()).Times(0);
     EXPECT_CALL(*repo, prune()).Times(0);
 
     auto result = pm->Uninstall(taskPlaceholder, makeRef(), "binary", false);
@@ -768,28 +983,26 @@ TEST_F(PackageManagerTest, Uninstall_WhenUninstallingNonAppModule_Completes)
 {
     service::PackageTask taskPlaceholder([](service::Task &) { }, nullptr);
 
-    auto ref = makeRef();
-    auto installed = makeLayerItem(ref, "base");
-    int getLayerItemCalls = 0;
-    repo->onGetLayerItem = [&getLayerItemCalls, installed](
-                             const package::Reference &,
-                             std::string) -> utils::error::Result<v1::RepositoryCacheLayersItem> {
-        LINGLONG_TRACE("getLayerItem");
-        if (getLayerItemCalls++ == 0) {
-            return utils::error::Result<v1::RepositoryCacheLayersItem>{ installed };
-        }
-        return LINGLONG_ERR("layer already removed");
-    };
-    repo->onGetModuleList = [](const auto &) {
-        return std::vector<std::string>{ "binary", "develop" };
-    };
-    EXPECT_CALL(*repo, mergeModules()).WillOnce(Return(ok()));
+    const auto ref = makeRef();
+    std::vector<repo::OSTreeRepo::LayerImport> sources;
+    for (const std::string module : { "binary", "develop" }) {
+        const auto source = tempDir->path() / module;
+        std::filesystem::create_directories(source / "files");
+        auto info = makeLayerItem(ref, "base").info;
+        info.packageInfoV2Module = module;
+        std::ofstream(source / "info.json") << nlohmann::json(info).dump();
+        std::ofstream(source / "files" / module) << module;
+        sources.push_back({ package::LayerDir(source), {} });
+    }
+    ASSERT_TRUE(repo->importLayerDirs(sources));
+    ASSERT_EQ(repo->queryLayers(repo::LayerQuery::all().reference(ref)).size(), 2);
     EXPECT_CALL(*repo, prune()).WillOnce(Return(ok()));
 
     auto result = pm->Uninstall(taskPlaceholder, ref, "binary", false);
 
     EXPECT_TRUE(result.has_value());
     EXPECT_EQ(taskPlaceholder.state(), linglong::api::types::v1::State::Succeed);
+    EXPECT_TRUE(repo->queryLayers(repo::LayerQuery::all().reference(ref)).empty());
 }
 
 TEST_F(PackageManagerTest, InstallFromFile_WhenDaemonNotInitialized_ReturnsError)
@@ -821,34 +1034,62 @@ std::optional<ImportedLayer> importLayer(repo::OSTreeRepo &targetRepo,
                                          const std::string &kind,
                                          const std::string &module,
                                          const std::optional<std::string> &base = std::nullopt,
-                                         const std::optional<std::string> &runtime = std::nullopt);
+                                         const std::optional<std::string> &runtime = std::nullopt,
+                                         const std::string &channel = "stable",
+                                         const std::string &arch = hostArch(),
+                                         const std::vector<v1::ExtensionDefine> &extensions = {});
 
-TEST_F(PackageManagerTest, Prune_WhenListingLayersFails_ReturnsError)
+TEST_F(PackageManagerTest, Prune_WhenCacheReloadFails_ReturnsError)
 {
-    repo->onListLocalBy = [](const linglong::repo::repoCacheQuery &)
-      -> utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>> {
-        LINGLONG_TRACE("listLocalBy");
-        return LINGLONG_ERR("cannot list layers");
-    };
+    std::ofstream(repoDir / "states.json") << "{}";
 
     auto result = pm->pruneUnused();
 
     ASSERT_FALSE(result);
-    EXPECT_THAT(result.error().message(), HasSubstr("cannot list layers"));
+    EXPECT_THAT(result.error().message(), HasSubstr("unsupported cache version"));
 }
 
-TEST_F(PackageManagerTest, Prune_WhenNoLayersExist_OnlyPrunesRepository)
+TEST_F(PackageManagerTest, Prune_WhenNoLayersExist_ReturnsSuccess)
 {
-    repo->onListLocalBy = [](const linglong::repo::repoCacheQuery &)
-      -> utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>> {
-        return std::vector<v1::RepositoryCacheLayersItem>{};
-    };
-    EXPECT_CALL(*repo, mergeModules()).Times(0);
-    EXPECT_CALL(*repo, prune()).WillOnce(Return(ok()));
-
     auto result = pm->pruneUnused();
 
     ASSERT_TRUE(result) << result.error().message();
+}
+
+TEST_F(PackageManagerTest, InstalledDependencyOnlySatisfiesItsOwnChannel)
+{
+    auto installed = importLayer(*repo,
+                                 tempDir->path() / "layer-sources",
+                                 "org.deepin.runtime",
+                                 "23.0.0",
+                                 "runtime",
+                                 "binary");
+    ASSERT_TRUE(installed);
+    ASSERT_EQ(installed->reference.channel, "stable");
+    int lookups = 0;
+    repo->onResolveRemoteRequirement =
+      [&](
+        const package::FuzzyReference &query) -> utils::error::Result<package::ReferenceWithRepo> {
+        LINGLONG_TRACE("missing dependency in requested channel");
+        ++lookups;
+        EXPECT_FALSE(query.channel);
+        EXPECT_EQ(query.arch, installed->reference.arch);
+        EXPECT_EQ(query.id, installed->reference.id);
+        EXPECT_EQ(query.version, "23.0.0");
+        return LINGLONG_ERR("not available on main");
+    };
+
+    auto explicitChannel = pm->needToInstall("stable:org.deepin.runtime/23.0.0",
+                                             package::Architecture::currentCPUArchitecture());
+    ASSERT_TRUE(explicitChannel) << explicitChannel.error().message();
+    EXPECT_FALSE(*explicitChannel);
+    EXPECT_EQ(lookups, 0);
+
+    auto unqualified = pm->needToInstall("org.deepin.runtime/23.0.0",
+                                         package::Architecture::currentCPUArchitecture());
+    ASSERT_FALSE(unqualified);
+    EXPECT_THAT(unqualified.error().message(), HasSubstr("not available on main"));
+    EXPECT_EQ(lookups, 1);
 }
 
 TEST_F(PackageManagerTest, Prune_ReservesAppBaseAndRuntimeDependencies)
@@ -861,65 +1102,149 @@ TEST_F(PackageManagerTest, Prune_ReservesAppBaseAndRuntimeDependencies)
                                 "app",
                                 "binary",
                                 "org.deepin.base/23.0.0",
-                                "org.deepin.runtime/23.0.0");
-    auto baseLayer = importLayer(*repo, workspace, "org.deepin.base", "23.0.0", "base", "binary");
+                                "stable:org.deepin.runtime/23.0.0");
+    auto baseLayer = importLayer(*repo,
+                                 workspace,
+                                 "org.deepin.base",
+                                 "23.0.0",
+                                 "base",
+                                 "binary",
+                                 std::nullopt,
+                                 std::nullopt,
+                                 "main");
     auto runtimeLayer =
       importLayer(*repo, workspace, "org.deepin.runtime", "23.0.0", "runtime", "runtime");
     ASSERT_TRUE(appLayer);
     ASSERT_TRUE(baseLayer);
     ASSERT_TRUE(runtimeLayer);
 
-    repo->onListLocalBy = [appItem = appLayer->item](const linglong::repo::repoCacheQuery &)
-      -> utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>> {
-        return std::vector<v1::RepositoryCacheLayersItem>{ appItem };
-    };
-    repo->onClearReferenceLocal =
-      [baseRef = baseLayer->reference,
-       runtimeRef = runtimeLayer->reference](const package::FuzzyReference &fuzzy,
-                                             bool) -> utils::error::Result<package::Reference> {
-        if (fuzzy.id == "org.deepin.base") {
-            return baseRef;
-        }
-        if (fuzzy.id == "org.deepin.runtime") {
-            return runtimeRef;
-        }
-        LINGLONG_TRACE("clearReferenceLocal");
-        return LINGLONG_ERR("unexpected reference");
-    };
-    repo->onGetModuleList = [](const package::Reference &ref) {
-        if (ref.id == "org.deepin.runtime") {
-            return std::vector<std::string>{ "runtime" };
-        }
-        return std::vector<std::string>{ "binary" };
-    };
-    repo->onGetLayerItem =
-      [appItem = appLayer->item, baseItem = baseLayer->item, runtimeItem = runtimeLayer->item](
-        const package::Reference &ref,
-        std::string) -> utils::error::Result<v1::RepositoryCacheLayersItem> {
-        if (ref.id == "org.example.app") {
-            return appItem;
-        }
-        if (ref.id == "org.deepin.base") {
-            return baseItem;
-        }
-        if (ref.id == "org.deepin.runtime") {
-            return runtimeItem;
-        }
-        LINGLONG_TRACE("getLayerItem");
-        return LINGLONG_ERR("unexpected reference");
-    };
-    EXPECT_CALL(*repo, mergeModules()).WillOnce(Return(ok()));
-    EXPECT_CALL(*repo, prune()).WillOnce(Return(ok()));
+    auto otherBase = importLayer(*repo, workspace, "org.deepin.base", "23.0.0", "base", "binary");
+    ASSERT_TRUE(otherBase);
 
     auto result = pm->pruneUnused();
 
     ASSERT_TRUE(result) << result.error().message();
+    EXPECT_TRUE(repo->getDefaultView(otherBase->reference).empty());
     EXPECT_TRUE(repo->getLayerDir(appLayer->reference, "binary").has_value())
       << "app layer must survive pruning as a reserved layer";
     EXPECT_TRUE(repo->getLayerDir(baseLayer->reference, "binary").has_value())
       << "base dependency must survive pruning as a reserved layer";
     EXPECT_TRUE(repo->getLayerDir(runtimeLayer->reference, "runtime").has_value())
       << "runtime dependency must survive pruning as a reserved layer";
+}
+
+TEST_F(PackageManagerTest, PruneKeepsDependenciesAndExtensionsOfTheOwningArchitecture)
+{
+    const auto workspace = tempDir->path() / "layer-sources";
+    const std::string other = hostArch() == "arm64" ? "x86_64" : "arm64";
+    auto app = importLayer(*repo,
+                           workspace,
+                           "org.example.app",
+                           "1.0.0",
+                           "app",
+                           "binary",
+                           "org.example.base",
+                           "org.example.runtime",
+                           "stable",
+                           other);
+    ASSERT_TRUE(app);
+    std::vector<package::Reference> needed;
+    std::vector<package::Reference> unused;
+    for (const std::string kind : { "base", "runtime", "extension" }) {
+        const auto id = "org.example." + kind;
+        std::vector<v1::ExtensionDefine> extensions;
+        if (kind == "runtime") {
+            extensions.push_back(
+              { .directory = "/opt/extension", .name = "org.example.extension" });
+        }
+        auto dep = importLayer(*repo,
+                               workspace,
+                               id,
+                               "1.0.0",
+                               kind,
+                               "binary",
+                               std::nullopt,
+                               std::nullopt,
+                               "main",
+                               other,
+                               extensions);
+        auto newer = importLayer(*repo,
+                                 workspace,
+                                 id,
+                                 "2.0.0",
+                                 kind,
+                                 "binary",
+                                 std::nullopt,
+                                 std::nullopt,
+                                 "main");
+        ASSERT_TRUE(dep);
+        ASSERT_TRUE(newer);
+        needed.push_back(dep->reference);
+        unused.push_back(newer->reference);
+    }
+
+    auto result = pm->pruneUnused();
+    ASSERT_TRUE(result) << result.error().message();
+    for (const auto &ref : needed) {
+        EXPECT_FALSE(repo->getDefaultView(ref).empty()) << ref.toString();
+    }
+    for (const auto &ref : unused) {
+        EXPECT_TRUE(repo->getDefaultView(ref).empty()) << ref.toString();
+    }
+}
+
+TEST_F(PackageManagerTest, PruneKeepsBaseAndAppExtensionWhenRuntimeChannelIsMissing)
+{
+    const auto workspace = tempDir->path() / "layer-sources";
+    const auto app = importLayer(
+      *repo,
+      workspace,
+      "org.example.app",
+      "1.0.0",
+      "app",
+      "binary",
+      "stable:org.example.base",
+      "main:org.example.runtime",
+      "stable",
+      hostArch(),
+      { { .channel = "stable", .directory = "/opt/extension", .name = "org.example.extension" } });
+    const auto base = importLayer(*repo, workspace, "org.example.base", "1.0.0", "base", "binary");
+    const auto otherRuntime =
+      importLayer(*repo, workspace, "org.example.runtime", "1.0.0", "runtime", "binary");
+    const auto extension =
+      importLayer(*repo, workspace, "org.example.extension", "1.0.0", "extension", "binary");
+    ASSERT_TRUE(app && base && otherRuntime && extension);
+
+    auto result = pm->pruneUnused();
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_FALSE(repo->getDefaultView(app->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(base->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(extension->reference).empty());
+    EXPECT_TRUE(repo->getDefaultView(otherRuntime->reference).empty());
+}
+
+TEST_F(PackageManagerTest, PruneKeepsAppExtensionWhenBaseIsMissing)
+{
+    const auto workspace = tempDir->path() / "layer-sources";
+    const auto app = importLayer(
+      *repo,
+      workspace,
+      "org.example.app",
+      "1.0.0",
+      "app",
+      "binary",
+      "org.example.missing",
+      std::nullopt,
+      "stable",
+      hostArch(),
+      { { .channel = "stable", .directory = "/opt/extension", .name = "org.example.extension" } });
+    const auto extension =
+      importLayer(*repo, workspace, "org.example.extension", "1.0.0", "extension", "binary");
+    ASSERT_TRUE(app && extension);
+
+    auto result = pm->pruneUnused();
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_FALSE(repo->getDefaultView(extension->reference).empty());
 }
 
 TEST_F(PackageManagerTest, Prune_RemovesUnreferencedLayer)
@@ -930,21 +1255,6 @@ TEST_F(PackageManagerTest, Prune_RemovesUnreferencedLayer)
     const auto deployedLayer = repoDir / "layers" / baseLayer->item.commit;
     ASSERT_TRUE(std::filesystem::exists(deployedLayer))
       << "layer fixture must be deployed before pruning";
-
-    repo->onListLocalBy = [item = baseLayer->item](const linglong::repo::repoCacheQuery &)
-      -> utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>> {
-        return std::vector<v1::RepositoryCacheLayersItem>{ item };
-    };
-    repo->onGetModuleList = [](const package::Reference &) {
-        return std::vector<std::string>{ "binary" };
-    };
-    repo->onGetLayerItem =
-      [item = baseLayer->item](const package::Reference &,
-                               std::string) -> utils::error::Result<v1::RepositoryCacheLayersItem> {
-        return item;
-    };
-    EXPECT_CALL(*repo, mergeModules()).WillOnce(Return(ok()));
-    EXPECT_CALL(*repo, prune()).WillOnce(Return(ok()));
 
     auto result = pm->pruneUnused();
 
@@ -962,12 +1272,7 @@ TEST_F(PackageManagerTest, Prune_SkipsNonMainAndInvalidLayers)
     auto invalidItem = makeLayerItem(ref, "app");
     invalidItem.info.arch.clear();
 
-    repo->onListLocalBy = [developItem, invalidItem](const linglong::repo::repoCacheQuery &)
-      -> utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>> {
-        return std::vector<v1::RepositoryCacheLayersItem>{ developItem, invalidItem };
-    };
-    EXPECT_CALL(*repo, mergeModules()).Times(0);
-    EXPECT_CALL(*repo, prune()).WillOnce(Return(ok()));
+    repo->pruneSnapshot = std::vector<repo::LayerItem>{ developItem, invalidItem };
 
     auto result = pm->pruneUnused();
 
@@ -981,20 +1286,7 @@ TEST_F(PackageManagerTest, Prune_IgnoresInvalidDependencyReferences)
     appItem.info.base = "not a reference";
     appItem.info.runtime = "also not a reference";
 
-    repo->onListLocalBy = [appItem](const linglong::repo::repoCacheQuery &)
-      -> utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>> {
-        return std::vector<v1::RepositoryCacheLayersItem>{ appItem };
-    };
-    repo->onGetModuleList = [](const package::Reference &) {
-        return std::vector<std::string>{ "binary" };
-    };
-    repo->onGetLayerItem =
-      [appItem](const package::Reference &,
-                std::string) -> utils::error::Result<v1::RepositoryCacheLayersItem> {
-        return appItem;
-    };
-    EXPECT_CALL(*repo, mergeModules()).WillOnce(Return(ok()));
-    EXPECT_CALL(*repo, prune()).WillOnce(Return(ok()));
+    repo->pruneSnapshot = std::vector<repo::LayerItem>{ appItem };
 
     auto result = pm->pruneUnused();
 
@@ -1016,7 +1308,10 @@ std::optional<ImportedLayer> importLayer(repo::OSTreeRepo &targetRepo,
                                          const std::string &kind,
                                          const std::string &module,
                                          const std::optional<std::string> &base,
-                                         const std::optional<std::string> &runtime)
+                                         const std::optional<std::string> &runtime,
+                                         const std::string &channel,
+                                         const std::string &arch,
+                                         const std::vector<v1::ExtensionDefine> &extensions)
 {
     const auto layerDir = workspace / (id + "-" + module);
     std::error_code ec;
@@ -1029,9 +1324,12 @@ std::optional<ImportedLayer> importLayer(repo::OSTreeRepo &targetRepo,
     }
 
     api::types::v1::PackageInfoV2 info;
-    info.arch = std::vector<std::string>{ hostArch() };
+    info.arch = { arch };
+    if (!extensions.empty()) {
+        info.extensions = extensions;
+    }
     info.base = base.value_or(std::string{});
-    info.channel = "stable";
+    info.channel = channel;
     info.command = std::vector<std::string>{ "echo", id };
     info.id = id;
     info.kind = kind;
@@ -1047,46 +1345,71 @@ std::optional<ImportedLayer> importLayer(repo::OSTreeRepo &targetRepo,
         return std::nullopt;
     }
 
-    auto ref = package::Reference::parse("stable:" + id + "/" + version + "/" + hostArch());
+    auto ref = package::Reference::fromPackageInfo(info);
     if (!ref) {
         ADD_FAILURE() << ref.error().message();
         return std::nullopt;
     }
 
-    return ImportedLayer{ .reference = *ref, .item = std::move(*imported) };
+    for (const auto &item : targetRepo.queryLayers(repo::LayerQuery::all().reference(*ref))) {
+        if (item.info.packageInfoV2Module == module) {
+            return ImportedLayer{ .reference = *ref, .item = item };
+        }
+    }
+    ADD_FAILURE() << "imported module was not registered";
+    return std::nullopt;
 }
 
-TEST_F(PackageManagerTest, ApplyUnapplyAndSwitchAppUpdateExports)
+TEST_F(PackageManagerTest, InstallRefRetiresOldVersionBeforePhysicalRemoval)
 {
     const auto workspace = tempDir->path() / "layer-sources";
-    auto oldLayer = importLayer(*repo, workspace, "org.example.old", "1.0.0", "app", "binary");
-    auto newLayer = importLayer(*repo, workspace, "org.example.new", "2.0.0", "app", "binary");
+    auto oldLayer = importLayer(*repo, workspace, "org.example.app", "1.0.0", "app", "binary");
     ASSERT_TRUE(oldLayer);
-    ASSERT_TRUE(newLayer);
 
     const auto entries = repoDir / "entries" / "bin" / "apps";
-    const auto oldWrapper = entries / "org.example.old" / "bin" / "org.example.old";
-    const auto newWrapper = entries / "org.example.new" / "bin" / "org.example.new";
+    const auto wrapper = entries / "org.example.app" / "bin" / "org.example.app";
 
-    ASSERT_TRUE(pm->applyApp(oldLayer->reference))
-      << "applyApp should export the old reference entries";
-    EXPECT_TRUE(std::filesystem::is_regular_file(oldWrapper));
+    ON_CALL(*repo, prepareModules(_, _, _, _, _, _))
+      .WillByDefault([this](service::Task &task,
+                            const package::Reference &ref,
+                            const std::vector<std::string> &modules,
+                            const repo::ModuleSources &remote,
+                            repo::LayerView *view,
+                            repo::AppVersionPolicy policy) {
+          return repo->OSTreeRepo::prepareModules(task, ref, modules, remote, view, policy);
+      });
+    ON_CALL(*repo, publishReference(_)).WillByDefault([this](const package::Reference &ref) {
+        return repo->OSTreeRepo::publishReference(ref);
+    });
 
-    ASSERT_TRUE(pm->unapplyApp(oldLayer->reference))
-      << "unapplyApp should unexport the old reference entries";
-    EXPECT_FALSE(std::filesystem::exists(oldWrapper));
+    service::Task task;
+    ASSERT_TRUE(pm->installRef(task, oldLayer->reference, { "binary" }, {}));
+    EXPECT_TRUE(std::filesystem::is_regular_file(wrapper));
+    EXPECT_FALSE(repo->getDefaultView(oldLayer->reference).empty());
 
-    ASSERT_TRUE(pm->applyApp(newLayer->reference));
-    EXPECT_TRUE(std::filesystem::is_regular_file(newWrapper));
-
-    EXPECT_CALL(*repo, mergeModules()).WillOnce(Return(ok()));
-    ASSERT_TRUE(pm->switchAppVersion(oldLayer->reference, newLayer->reference, false));
-    EXPECT_TRUE(std::filesystem::is_regular_file(newWrapper));
-    EXPECT_FALSE(std::filesystem::exists(entries / "org.example.old"));
+    auto newLayer = importLayer(*repo, workspace, "org.example.app", "2.0.0", "app", "binary");
+    ASSERT_TRUE(newLayer);
+    ASSERT_TRUE(pm->installRef(task, newLayer->reference, { "binary" }, {}));
+    EXPECT_TRUE(std::filesystem::is_regular_file(wrapper));
+    EXPECT_TRUE(repo->getDefaultView(oldLayer->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(newLayer->reference).empty());
+    const auto retired = repo->queryLayers(repo::LayerQuery::all().reference(oldLayer->reference));
+    ASSERT_EQ(retired.size(), 1);
+    EXPECT_TRUE(retired.front().deleted.value_or(false));
+    ASSERT_TRUE(pm->uninstallRef(oldLayer->reference));
+    EXPECT_TRUE(std::filesystem::is_regular_file(wrapper));
+    EXPECT_TRUE(repo->queryLayers(repo::LayerQuery::all().reference(oldLayer->reference)).empty());
 }
 
-TEST_F(PackageManagerTest, UninstallRef_ContinuesWhenModuleRemovalFails)
+TEST_F(PackageManagerTest, UninstallRef_RemovesWholeViewWithoutPerModuleLookup)
 {
+    auto main = importLayer(*repo,
+                            tempDir->path() / "layer-sources",
+                            "org.example",
+                            "1.0.0",
+                            "app",
+                            "binary");
+    ASSERT_TRUE(main);
     auto layer = importLayer(*repo,
                              tempDir->path() / "layer-sources",
                              "org.example",
@@ -1100,8 +1423,12 @@ TEST_F(PackageManagerTest, UninstallRef_ContinuesWhenModuleRemovalFails)
     repo->onGetModuleList = [](const package::Reference &) {
         return std::vector<std::string>{ "binary", "develop" };
     };
-    repo->onGetLayerItem = [item = layer->item](const package::Reference &, std::string module)
-      -> utils::error::Result<v1::RepositoryCacheLayersItem> {
+    bool lookedUpModule = false;
+    repo->onGetLayerItem =
+      [&lookedUpModule, item = layer->item](
+        const package::Reference &,
+        std::string module) -> utils::error::Result<v1::RepositoryCacheLayersItem> {
+        lookedUpModule = true;
         if (module == "develop") {
             return item;
         }
@@ -1112,8 +1439,9 @@ TEST_F(PackageManagerTest, UninstallRef_ContinuesWhenModuleRemovalFails)
     auto result = pm->uninstallRef(layer->reference);
 
     ASSERT_TRUE(result) << result.error().message();
-    EXPECT_FALSE(std::filesystem::exists(layerPath))
-      << "develop module must still be removed after the missing binary module fails";
+    EXPECT_FALSE(lookedUpModule);
+    EXPECT_FALSE(std::filesystem::exists(layerPath));
+    EXPECT_TRUE(repo->queryLayers(repo::LayerQuery::all().reference(layer->reference)).empty());
 }
 
 namespace {
@@ -1244,11 +1572,6 @@ private:
 
 TEST_F(PackageManagerTest, CopyToStagingCopiesRegularFilesAndCleansStaging)
 {
-    test::ScopedStagingDir staging;
-    if (!staging.ok()) {
-        GTEST_SKIP() << staging.error();
-    }
-
     const auto source = tempDir->path() / "package.layer";
     std::ofstream{ source } << "layer payload";
     int fd = ::open(source.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1268,17 +1591,12 @@ TEST_F(PackageManagerTest, CopyToStagingCopiesRegularFilesAndCleansStaging)
     auto cleaned = pm->cleanStaging();
     ASSERT_TRUE(cleaned) << cleaned.error().message();
     EXPECT_FALSE(std::filesystem::exists(*staged)) << "staged file must be deleted";
-    EXPECT_FALSE(std::filesystem::exists(staging.stagingPath()))
+    EXPECT_FALSE(std::filesystem::exists(repoDir / "staging"))
       << "staging directory must be deleted";
 }
 
 TEST_F(PackageManagerTest, CopyToStagingRejectsInvalidAndNonRegularDescriptors)
 {
-    test::ScopedStagingDir staging;
-    if (!staging.ok()) {
-        GTEST_SKIP() << staging.error();
-    }
-
     auto invalid = pm->copyToStaging(-1);
     EXPECT_FALSE(invalid.has_value());
     EXPECT_THAT(invalid.error().message(), HasSubstr("failed to stat source file"));
@@ -1295,32 +1613,20 @@ TEST_F(PackageManagerTest, CopyToStagingRejectsInvalidAndNonRegularDescriptors)
     EXPECT_THAT(nonRegular.error().message(), HasSubstr("not a regular file"));
 }
 
-TEST_F(PackageManagerTest, ExecutePostInstallHooksReportsMissingMergedModuleDir)
-{
-    repo->onGetMergedModuleDir = [](const package::Reference &, bool) {
-        LINGLONG_TRACE("getMergedModuleDir");
-        return LINGLONG_ERR("merged module dir not found");
-    };
-
-    auto result = pm->executePostInstallHooks(makeRef());
-
-    ASSERT_FALSE(result);
-    EXPECT_THAT(result.error().message(), HasSubstr("merged module dir not found"));
-}
-
 TEST_F(PackageManagerTest, ExecutePostInstallHooksIgnoresMissingHookDirectory)
 {
     if (std::filesystem::exists("/etc/linglong/config.d")) {
         GTEST_SKIP() << "hook directory exists in this environment";
     }
 
-    const auto merged = tempDir->path() / "merged";
-    std::filesystem::create_directories(merged);
-    repo->onGetMergedModuleDir = [merged](const package::Reference &, bool) {
-        return package::LayerDir{ merged };
-    };
-
-    auto result = pm->executePostInstallHooks(makeRef());
+    auto layer = importLayer(*repo,
+                             tempDir->path() / "sources",
+                             "org.example.hooks",
+                             "1.0.0",
+                             "app",
+                             "binary");
+    ASSERT_TRUE(layer);
+    auto result = pm->executePostInstallHooks(layer->reference, "binary");
 
     EXPECT_TRUE(result) << result.error().message();
 }
@@ -1347,42 +1653,55 @@ TEST_F(PackageManagerTest, ExecutePostUninstallHooksIgnoresMissingHookDirectory)
     EXPECT_TRUE(result) << result.error().message();
 }
 
-TEST_F(PackageManagerTest, SwitchAppVersionAppliesAndUnexportsReferences)
+TEST_F(PackageManagerTest, PublishRefOnlyExportsApplications)
 {
-    auto oldRef = makeRef("1.0.0");
-    auto newRef = makeRef("2.0.0");
-    repo->onGetModuleList = [](const package::Reference &) {
-        return std::vector<std::string>{ "binary" };
-    };
-    EXPECT_CALL(*repo, mergeModules()).WillOnce(Return(ok()));
-
-    auto result = pm->switchAppVersion(oldRef, newRef, false);
-
-    ASSERT_TRUE(result) << result.error().message();
-}
-
-TEST_F(PackageManagerTest, TryUninstallRefWhenIdleRemovesInstalledModules)
-{
-    test::ScopedRepoLockFile lockFile;
-    if (!lockFile.ok()) {
-        GTEST_SKIP() << lockFile.error();
+    const auto target = makeRef();
+    EXPECT_CALL(*repo, publishReference(target)).Times(1).WillOnce(Return(ok()));
+    EXPECT_TRUE(pm->publishRef(target, { makeLayerItem(target, "app") }));
+    for (const auto &kind : { "base", "runtime", "extension" }) {
+        EXPECT_TRUE(pm->publishRef(target, { makeLayerItem(target, kind) }));
     }
-
-    repo->onGetModuleList = [](const package::Reference &) {
-        return std::vector<std::string>{ "binary", "develop" };
-    };
-
-    auto result = pm->tryUninstallRef(makeRef());
-
-    ASSERT_TRUE(result) << result.error().message();
-    EXPECT_TRUE(*result) << "an idle reference reports that its layers were removed";
 }
 
-TEST_F(PackageManagerTest, UninstallRefWithExplicitModulesContinuesAfterRemovalFailure)
+TEST_F(PackageManagerTest, PublishRefRequiresThePrimaryModuleFirst)
 {
-    auto result = pm->uninstallRef(makeRef(), std::vector<std::string>{ "binary", "develop" });
+    EXPECT_CALL(*repo, publishReference(_)).Times(0);
+    EXPECT_FALSE(pm->publishRef(makeRef(), {}));
 
-    EXPECT_TRUE(result) << "individual removal failures are logged and skipped";
+    auto extra = makeLayerItem(makeRef(), "app");
+    extra.info.packageInfoV2Module = "develop";
+    EXPECT_FALSE(pm->publishRef(makeRef(), { extra }));
+    EXPECT_FALSE(pm->publishRef(makeRef(), { extra, makeLayerItem(makeRef(), "app") }));
+}
+
+TEST_F(PackageManagerTest, UninstallRefWhenIdleRemovesInstalledModules)
+{
+    const auto workspace = tempDir->path() / "sources";
+    auto main = importLayer(*repo, workspace, "org.example.idle", "1.0.0", "app", "binary");
+    ASSERT_TRUE(main);
+    ASSERT_TRUE(importLayer(*repo, workspace, main->reference.id, "1.0.0", "app", "develop"));
+
+    auto result = pm->uninstallRef(main->reference);
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_TRUE(*result);
+    EXPECT_TRUE(repo->queryLayers(repo::LayerQuery::all().reference(main->reference)).empty());
+}
+
+TEST_F(PackageManagerTest, UninstallRefPropagatesRemovalFailure)
+{
+    auto main = importLayer(*repo,
+                            tempDir->path() / "sources",
+                            "org.example.failure",
+                            "1.0.0",
+                            "app",
+                            "binary");
+    ASSERT_TRUE(main);
+    std::filesystem::rename(repoDir / "states.json", repoDir / "states-saved.json");
+    ASSERT_TRUE(std::filesystem::create_directory(repoDir / "states.json"));
+
+    auto result = pm->uninstallRef(main->reference);
+    EXPECT_FALSE(result);
+    EXPECT_TRUE(std::filesystem::exists(repoDir / "layers" / main->item.commit));
 }
 
 TEST_F(PackageManagerTest, InitRunContextRejectsMalformedJson)
@@ -1406,44 +1725,29 @@ TEST_F(PackageManagerTest, InitRunContextRejectsUnresolvableConfig)
 
 } // namespace
 
-TEST_F(PackageManagerTest, TryUninstallRefMarksDeletedWhenApplicationIsRunning)
+TEST_F(PackageManagerTest, UninstallRefMarksDeletedWhenApplicationIsRunning)
 {
-    ScopedContainerStates states;
-    if (!states.ok()) {
-        GTEST_SKIP() << states.error();
-    }
-    test::ScopedRepoLockFile lockFile;
-    if (!lockFile.ok()) {
-        GTEST_SKIP() << lockFile.error();
-    }
-    const auto ref = makeRef();
-    ASSERT_TRUE(states.write(::getpid(), ref.toString()));
-    repo->onGetModuleList = [](const package::Reference &) {
-        return std::vector<std::string>{ "binary", "develop" };
-    };
+    auto main =
+      importLayer(*repo, tempDir->path() / "sources", "org.example.busy", "1.0.0", "app", "binary");
+    ASSERT_TRUE(main);
+    static_cast<TestPackageManager *>(pm)->containers = { { .app = main->reference.toString() } };
 
-    auto result = pm->tryUninstallRef(ref);
-
-    ASSERT_TRUE(result.has_value()) << result.error().message();
+    auto result = pm->uninstallRef(main->reference);
+    ASSERT_TRUE(result) << result.error().message();
     EXPECT_FALSE(*result);
+    auto retained = repo->queryLayers(repo::LayerQuery::all().reference(main->reference));
+    ASSERT_EQ(retained.size(), 1);
+    EXPECT_TRUE(retained.front().deleted.value_or(false));
+    EXPECT_TRUE(std::filesystem::exists(repoDir / "layers" / main->item.commit));
 }
 
-TEST_F(PackageManagerTest, TryUninstallRefRemovesWhenApplicationIsIdle)
+TEST_F(PackageManagerTest, UninstallRefRemovesWhenApplicationIsIdle)
 {
-    ScopedContainerStates states;
-    if (!states.ok()) {
-        GTEST_SKIP() << states.error();
-    }
-    test::ScopedRepoLockFile lockFile;
-    if (!lockFile.ok()) {
-        GTEST_SKIP() << lockFile.error();
-    }
-    repo->onGetModuleList = [](const package::Reference &) {
-        return std::vector<std::string>{ "binary" };
-    };
-
-    auto result = pm->tryUninstallRef(makeRef());
-
-    ASSERT_TRUE(result.has_value()) << result.error().message();
+    auto main =
+      importLayer(*repo, tempDir->path() / "sources", "org.example.idle", "1.0.0", "app", "binary");
+    ASSERT_TRUE(main);
+    auto result = pm->uninstallRef(main->reference);
+    ASSERT_TRUE(result) << result.error().message();
     EXPECT_TRUE(*result);
+    EXPECT_TRUE(repo->queryLayers(repo::LayerQuery::all().reference(main->reference)).empty());
 }

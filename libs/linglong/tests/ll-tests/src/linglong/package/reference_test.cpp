@@ -75,6 +75,20 @@ TEST(Package, Reference)
     }
 }
 
+TEST(Package, FuzzyReferenceFallbackArchPreservesOriginalAndExplicitFields)
+{
+    const Architecture arm(Architecture::ARM64);
+    const Architecture x86(Architecture::X86_64);
+    const auto query = FuzzyReference::parse("stable:org.example.App/1.0").value();
+    const auto resolved = query.withFallbackArch(arm);
+    EXPECT_FALSE(query.arch);
+    EXPECT_EQ(resolved.toString(), "stable:org.example.App/1.0/arm64");
+    EXPECT_EQ(resolved.withFallbackArch(x86).toString(), resolved.toString());
+
+    const auto unspecified = FuzzyReference::parse("org.example.App").value();
+    EXPECT_FALSE(unspecified.withFallbackArch(arm).channel);
+}
+
 TEST(Package, ReferenceSemanticMatch)
 {
     auto reference = Reference::parse("main:org.deepin.base/23.0.0.1/x86_64");

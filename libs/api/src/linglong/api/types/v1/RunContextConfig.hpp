@@ -34,6 +34,10 @@ std::optional<std::vector<CdiDeviceEntry>> cdiDevices;
 std::optional<std::map<std::string, std::vector<std::string>>> extensions;
 std::optional<std::vector<Mount>> hostDynamic;
 std::optional<std::string> instance;
+/**
+* Exact module commits selected for each full reference
+*/
+std::optional<std::map<std::string, std::map<std::string, std::string>>> modules;
 std::optional<std::vector<Mount>> mounts;
 std::optional<std::string> overlayfs;
 std::optional<std::string> resolvConf;

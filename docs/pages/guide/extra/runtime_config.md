@@ -74,6 +74,7 @@ linglong/
     "EXAMPLE_MODE": "desktop",
     "HTTP_PROXY": "http://127.0.0.1:7890"
   },
+  "overlayfs": "auto",
   "disable_xdp": false,
   "enable_pipewire": true,
   "device_mode": [
@@ -148,6 +149,16 @@ linglong/
   }
 }
 ```
+
+### `overlayfs`
+
+该字符串指定应用容器使用的 OverlayFS 后端。
+
+- `auto`（默认值）优先选择内核 OverlayFS，检测不到内核支持时选择 `fuse-overlayfs`。
+- `kernel` 指定使用内核 OverlayFS。
+- `fuse` 指定使用 `fuse-overlayfs`。
+
+后加载的配置可以覆盖先前的选择。省略该字段会保留已有值。显式指定的后端不可用时，应用启动会报错。初始化和运行使用同一个后端，切换后端后会使用独立的初始化缓存。
 
 ### `disable_xdp`
 

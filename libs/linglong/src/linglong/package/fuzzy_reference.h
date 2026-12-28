@@ -29,6 +29,9 @@ public:
     std::optional<std::string> version;
     std::optional<Architecture> arch;
 
+    // Inherit the caller's architecture only when the declaration omits it.
+    [[nodiscard]] FuzzyReference withFallbackArch(const Architecture &fallback) const noexcept;
+
     [[nodiscard]] std::string toString() const noexcept;
 
 private:

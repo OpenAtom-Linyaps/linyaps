@@ -113,12 +113,6 @@ public:
       -> utils::error::Result<std::unique_ptr<Container>>;
 
 private:
-    enum class ContainerMode : uint8_t {
-        Init,
-        Build,
-        Run,
-    };
-
     struct PreparedContainer
     {
         generator::ContainerCfgBuilder cfgBuilder;
@@ -131,11 +125,10 @@ private:
                 std::unique_ptr<ContainerContext> context) noexcept
       -> utils::error::Result<std::unique_ptr<Container>>;
     auto prepareContainer(runtime::RunContext &context,
-                          ContainerMode mode,
+                          const LayerMountOptions &mounts,
                           const CommonContainerOptions &options = {}) noexcept
       -> utils::error::Result<PreparedContainer>;
     static auto bundleSuffixFor(ContainerMode mode) -> std::string;
-    static auto overlayReadOnlyFor(ContainerMode mode) -> bool;
     static auto appCacheReadOnlyFor(ContainerMode mode) -> bool;
     auto configureInitContainer(PreparedContainer &prepared) noexcept -> utils::error::Result<void>;
     auto finalizeContainer(PreparedContainer &prepared) noexcept

@@ -20,6 +20,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <list>
 
 namespace linglong::cli {
 struct RunOptions;
@@ -35,6 +36,7 @@ struct ResolveOptions
 {
     bool depsExcludeDev{ false };
     bool resolveRuntimeEnvironment{ true };
+    utils::OverlayMode overlayMode{ utils::OverlayMode::Auto };
     std::optional<std::vector<std::string>> appModules;
     std::optional<std::string> baseRef;
     std::optional<std::vector<api::types::v1::CdiDeviceEntry>> cdiDevices;
@@ -44,6 +46,8 @@ struct ResolveOptions
     std::optional<std::map<std::string, std::vector<api::types::v1::ExtensionDefine>>>
       externalExtensionDefs;
     std::optional<std::vector<api::types::v1::Mount>> mounts;
+    // Base and runtime dependencies without an architecture normally inherit the runnable's.
+    std::optional<package::Architecture> defaultDependencyArch;
 
     auto applyRuntimeConfig(const api::types::v1::RuntimeConfigure &runtimeConfig)
       -> utils::error::Result<void>;
@@ -85,79 +89,91 @@ public:
 
     [[nodiscard]] const std::string &getTargetID() const noexcept { return targetId; }
 
-    [[nodiscard]] const std::optional<RuntimeLayer> &getBaseLayer() const noexcept
+    [[nodiscard]] const std::optional<ResolvedLayer> &getBaseLayer() const noexcept
     {
-        return baseLayer;
+        return layers.base;
     }
 
-    [[nodiscard]] const std::optional<RuntimeLayer> &getRuntimeLayer() const noexcept
+    [[nodiscard]] const std::optional<ResolvedLayer> &getRuntimeLayer() const noexcept
     {
-        return runtimeLayer;
+        return layers.runtime;
     }
 
-    [[nodiscard]] const std::optional<RuntimeLayer> &getAppLayer() const noexcept
+    [[nodiscard]] const std::optional<ResolvedLayer> &getAppLayer() const noexcept
     {
-        return appLayer;
+        return layers.app;
     }
 
-    [[nodiscard]] const std::list<RuntimeLayer> &getExtensionLayers() const noexcept
+    [[nodiscard]] const std::list<ResolvedLayer> &getExtensionLayers() const noexcept
     {
-        return extensionLayers;
+        return layers.extensions;
     }
 
-    [[nodiscard]] utils::error::Result<std::filesystem::path> getBaseLayerPath() const;
-    [[nodiscard]] utils::error::Result<std::filesystem::path> getRuntimeLayerPath() const;
+    [[nodiscard]] const std::optional<std::filesystem::path> &getAppOutput() const noexcept
+    {
+        return layers.appOutput;
+    }
 
-    [[nodiscard]] utils::error::Result<std::reference_wrapper<RuntimeLayer>> getTargetLayer();
+    [[nodiscard]] const std::optional<std::filesystem::path> &getRuntimeOutput() const noexcept
+    {
+        return layers.runtimeOutput;
+    }
+
+    [[nodiscard]] const std::optional<std::filesystem::path> &getExtensionOutput() const noexcept
+    {
+        return layers.extensionOutput;
+    }
+
+    [[nodiscard]] utils::error::Result<std::vector<std::filesystem::path>>
+    getBaseLayerPaths() const;
+    [[nodiscard]] utils::error::Result<std::vector<std::filesystem::path>>
+    getRuntimeLayerPaths() const;
+
+    [[nodiscard]] utils::error::Result<std::reference_wrapper<ResolvedLayer>> getTargetLayer();
 
     [[nodiscard]] utils::error::Result<api::types::v1::RepositoryCacheLayersItem>
-    getCachedTargetItem();
+    getTargetPrimaryItem();
 
-    [[nodiscard]] bool hasRuntime() const noexcept { return !!runtimeLayer; }
+    [[nodiscard]] bool hasRuntime() const noexcept { return !!layers.runtime; }
 
 protected:
     virtual auto selectOverlayMode(utils::OverlayMode requestedMode) const
       -> utils::error::Result<utils::OverlayMode>;
 
 private:
+    struct Layers
+    {
+        std::optional<ResolvedLayer> base;
+        std::optional<ResolvedLayer> runtime;
+        std::optional<ResolvedLayer> app;
+        std::list<ResolvedLayer> extensions;
+        std::optional<std::filesystem::path> appOutput;
+        std::optional<std::filesystem::path> runtimeOutput;
+        std::optional<std::filesystem::path> extensionOutput;
+    };
+
+    utils::error::Result<void> finishResolve(Layers resolved);
     utils::error::Result<void>
-    resolveLayer(bool depsExcludeDev,
-                 const std::vector<std::string> &appModules,
-                 const std::optional<std::vector<std::string>> &baseModules = std::nullopt,
-                 const std::optional<std::vector<std::string>> &runtimeModules = std::nullopt);
-    utils::error::Result<void> resolveLayerExtensions(
-      RuntimeLayer &layer,
-      const std::vector<api::types::v1::ExtensionDefine> &externalExtensionDefs);
-    utils::error::Result<void>
-    resolveExtension(RuntimeLayer &targetLayer,
-                     const std::vector<api::types::v1::ExtensionDefine> &extDefs,
-                     std::optional<std::string> channel = std::nullopt,
-                     bool skipOnNotFound = false);
+    resolveExtensions(const ResolvedLayer &targetLayer,
+                      const std::vector<api::types::v1::ExtensionDefine> &extDefs,
+                      std::list<ResolvedLayer> &extensions,
+                      bool skipOnNotFound,
+                      const std::optional<package::Architecture> &arch = std::nullopt);
     utils::error::Result<void> fillExtraAppMounts(generator::ContainerCfgBuilder &builder,
                                                   const std::filesystem::path &bundlePath);
     void detectDisplaySystem(generator::ContainerCfgBuilder &builder) noexcept;
-    utils::error::Result<std::vector<api::types::v1::ExtensionDefine>>
-    makeManualExtensionDefine(const std::vector<std::string> &refs);
     std::vector<api::types::v1::ExtensionDefine> matchedExtensionDefines(
       const package::Reference &ref,
       const std::optional<std::map<std::string, std::vector<api::types::v1::ExtensionDefine>>>
         &externalExtensionDefs);
-    utils::error::Result<void>
-    resolveOverlayMode(std::optional<std::string> requestedMode = std::nullopt);
     utils::error::Result<void> resolveNetworkConf();
     utils::error::Result<void> resolveTimeZone();
     void resolveHostDynamic();
 
     repo::OSTreeRepo &repo;
-    std::optional<RuntimeLayer> baseLayer;
-    std::optional<RuntimeLayer> runtimeLayer;
-    std::optional<RuntimeLayer> appLayer;
-    std::list<RuntimeLayer> extensionLayers;
+    Layers layers;
 
     std::string targetId;
-    std::optional<std::filesystem::path> appOutput;
-    std::optional<std::filesystem::path> runtimeOutput;
-    std::optional<std::filesystem::path> extensionOutput;
 
     std::string containerID;
     std::map<std::string, std::string> environment;

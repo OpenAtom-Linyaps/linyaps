@@ -74,6 +74,7 @@ Configuration files must be JSON. Every top-level field is optional. This exampl
     "EXAMPLE_MODE": "desktop",
     "HTTP_PROXY": "http://127.0.0.1:7890"
   },
+  "overlayfs": "auto",
   "disable_xdp": false,
   "enable_pipewire": true,
   "device_mode": [
@@ -148,6 +149,16 @@ An empty object, `{}`, does not remove previously defined variables. To remove a
   }
 }
 ```
+
+### `overlayfs`
+
+This string selects the OverlayFS backend for the application container.
+
+- `auto` (default) selects kernel OverlayFS when kernel support is detected and falls back to `fuse-overlayfs` otherwise.
+- `kernel` selects kernel OverlayFS.
+- `fuse` selects `fuse-overlayfs`.
+
+An explicit value in a later configuration overrides an earlier choice. Omitting this field preserves the existing value. The application fails to start if the selected backend is unavailable. Initialization and execution use the same backend. Each backend has its own initialization cache.
 
 ### `disable_xdp`
 

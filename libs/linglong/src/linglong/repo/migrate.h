@@ -1,18 +1,19 @@
-// SPDX-FileCopyrightText: 2024-2026 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2024 - 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #pragma once
 
 #include "linglong/api/types/v1/RepoConfigV2.hpp"
+#include "linglong/utils/error/error.h"
+
+#include <ostree.h>
 
 #include <filesystem>
 #include <optional>
 #include <string_view>
 
 namespace linglong::repo {
-enum class MigrateResult { Success, Failed, NoChange };
-
 namespace detail {
 /// A dotted repo version. Only the three numeric components the .version file
 /// carries are modelled, which is all the migration dispatch needs.
@@ -45,8 +46,10 @@ struct Version
 
 /// Parse "MAJOR.MINOR.PATCH"; anything else yields nullopt.
 std::optional<Version> parseVersion(std::string_view version);
+// The caller holds the repository write lock. This step only handles repository layout.
+// Returns true if the marker needs updating after state initialization succeeds.
+utils::error::Result<bool> migrateLegacyLayout(::OstreeRepo *repo,
+                                               const std::filesystem::path &root,
+                                               const api::types::v1::RepoConfigV2 &config);
 } // namespace detail
-
-MigrateResult tryMigrate(const std::filesystem::path &root,
-                         const linglong::api::types::v1::RepoConfigV2 &cfg) noexcept;
 } // namespace linglong::repo

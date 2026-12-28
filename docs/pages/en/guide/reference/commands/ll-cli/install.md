@@ -15,6 +15,12 @@ ll\-cli\-install - Install applications or runtimes
 
 The `ll-cli install` command is used to install Linyaps applications. This command supports installing applications or runtimes through application names, .layer files, or .uab files.
 
+An install by name searches only `main` when you omit the channel. For example, `ll-cli install org.example.App` is equivalent to `ll-cli install main:org.example.App`. A local file supplies its own channel.
+
+Installing the same application from another channel asks you to confirm the switch, regardless of version. The new installation replaces the current one and receives future updates from the new channel. The `-y` flag confirms the switch automatically.
+
+Adding a module also defaults to `main`. For an application installed from `beta`, use `ll-cli install beta:org.example.App --module=develop`. Adding a module never switches channels.
+
 ## OPTIONS
 
 **-h, --help**

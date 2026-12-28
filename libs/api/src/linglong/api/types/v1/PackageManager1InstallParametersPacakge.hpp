@@ -27,7 +27,14 @@ using nlohmann::json;
 struct PackageManager1InstallParametersPacakge {
 std::optional<std::string> channel;
 std::string id;
+/**
+* modules that must be available
+*/
 std::optional<std::vector<std::string>> modules;
+/**
+* modules installed when available, otherwise ignored
+*/
+std::optional<std::vector<std::string>> optionalModules;
 std::optional<std::string> version;
 };
 }

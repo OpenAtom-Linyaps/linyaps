@@ -19,29 +19,29 @@
 #include "linglong/common/serialize/json.h"
 #include "linglong/common/strings.h"
 #include "linglong/extension/extension.h"
-#include "linglong/package/layer_file.h"
-#include "linglong/package/layer_packager.h"
+#include "linglong/package/architecture.h"
 #include "linglong/package/reference.h"
+#include "linglong/package_manager/layer_installation.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/package_manager/package_update.h"
 #include "linglong/package_manager/polkit_authority.h"
 #include "linglong/package_manager/ref_installation.h"
 #include "linglong/package_manager/uab_installation.h"
 #include "linglong/repo/config.h"
+#include "linglong/repo/layer_utils.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/container_builder.h"
 #include "linglong/runtime/run_context.h"
 #include "linglong/utils/cmd.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/file.h"
+#include "linglong/utils/filelock.h"
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/gettext.h"
 #include "linglong/utils/hooks.h"
 #include "linglong/utils/log/log.h"
 #include "linglong/utils/namespace.h"
 #include "linglong/utils/serialize/json.h"
-#include "linglong/utils/serialize/packageinfo_handler.h"
-#include "linglong/utils/transaction.h"
 #include "ocppi/runtime/RunOption.hpp"
 
 #include <sys/sendfile.h>
@@ -57,6 +57,7 @@
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <fcntl.h>
@@ -113,6 +114,43 @@ void checkPolkitAuthorizationAsync(const std::string &actionId,
       });
 }
 
+using LayerItem = api::types::v1::RepositoryCacheLayersItem;
+
+std::vector<std::string>
+runningReferences(const std::vector<api::types::v1::ContainerProcessStateInfo> &containers)
+{
+    std::vector<std::string> refs;
+    for (const auto &container : containers) {
+        refs.push_back(container.app);
+        refs.push_back(container.base);
+        if (container.runtime) {
+            refs.push_back(*container.runtime);
+        }
+        if (container.extensions) {
+            refs.insert(refs.end(), container.extensions->begin(), container.extensions->end());
+        }
+    }
+    return refs;
+}
+
+void reserveLayer(const LayerItem &item, std::vector<LayerItem> &reserved)
+{
+    if (std::none_of(reserved.begin(), reserved.end(), [&](const auto &reservedItem) {
+            return repo::sameLayer(reservedItem, item);
+        })) {
+        reserved.emplace_back(item);
+    }
+}
+
+void reserveRefLayers(repo::OSTreeRepo &repository,
+                      const package::Reference &ref,
+                      std::vector<LayerItem> &reserved)
+{
+    for (const auto &item : repository.queryLayers(repo::LayerQuery::all().reference(ref))) {
+        reserveLayer(item, reserved);
+    }
+}
+
 } // namespace
 
 PackageManager::PackageManager(
@@ -121,6 +159,7 @@ PackageManager::PackageManager(
   QObject *parent)
     : QObject(parent)
     , repo(std::move(repo))
+    , configuration(this->repo->getConfig())
     , containerBuilder(std::move(containerBuilder))
     , tasks(this)
     , m_search_queue(this)
@@ -132,7 +171,7 @@ utils::error::Result<std::filesystem::path> PackageManager::copyToStaging(int so
 {
     LINGLONG_TRACE("copy package file to staging");
 
-    const auto stagingDir = common::dir::getStagingDir();
+    const auto stagingDir = repo->getRepoDir() / "staging";
     auto ret = utils::ensureDirectory(stagingDir);
     if (!ret) {
         return LINGLONG_ERR("failed to create staging directory", ret);
@@ -186,7 +225,7 @@ utils::error::Result<void> PackageManager::cleanStaging() noexcept
 {
     LINGLONG_TRACE("clean staging directory");
 
-    const auto stagingDir = common::dir::getStagingDir();
+    const auto stagingDir = repo->getRepoDir() / "staging";
     std::error_code ec;
     std::filesystem::remove_all(stagingDir, ec);
     if (ec) {
@@ -223,46 +262,22 @@ void PackageManager::initDaemonMode(bool peerMode) noexcept
     auto *timer = new QTimer(this);
     timer->setInterval(deferredTimeOut);
     connect(timer, &QTimer::timeout, [this, timer] {
-        this->deferredUninstall();
+        this->scheduleDeferredUninstall();
         timer->start();
     });
 
     timer->start();
 }
 
-PackageManager::~PackageManager()
-{
-    auto ret = unlockRepo();
-    if (!ret) {
-        LogE("failed to unlock repo: {}", ret.error());
-    }
-}
-
-utils::error::Result<bool> PackageManager::isRefBusy(const package::Reference &ref) noexcept
+bool PackageManager::isRefBusy(
+  const package::Reference &ref,
+  const std::vector<api::types::v1::ContainerProcessStateInfo> &running) noexcept
 {
     LINGLONG_TRACE(fmt::format("check if ref[{}] is used by some apps", ref.toString()));
 
-    auto ret = lockRepo();
-    if (!ret) {
-        return LINGLONG_ERR("failed to lock repo, underlying data will not be removed", ret);
-    }
-
-    auto unlock = utils::finally::finally([this] {
-        auto ret = unlockRepo();
-        if (!ret) {
-            LogE("failed to unlock repo: {}", ret.error());
-        }
-    });
-
-    auto running = getAllRunningContainers();
-    if (!running) {
-        return LINGLONG_ERR("failed to get running containers", running);
-    }
-    auto &runningRef = *running;
-
     std::string refStr = ref.toString();
-    return std::find_if(runningRef.cbegin(),
-                        runningRef.cend(),
+    return std::find_if(running.cbegin(),
+                        running.cend(),
                         [&refStr](const api::types::v1::ContainerProcessStateInfo &info) {
                             if (info.app == refStr || info.base == refStr) {
                                 return true;
@@ -282,7 +297,7 @@ utils::error::Result<bool> PackageManager::isRefBusy(const package::Reference &r
 
                             return false;
                         })
-      != runningRef.cend();
+      != running.cend();
 }
 
 utils::error::Result<std::vector<api::types::v1::ContainerProcessStateInfo>>
@@ -291,9 +306,11 @@ PackageManager::getAllRunningContainers() noexcept
     LINGLONG_TRACE("get all running containers");
 
     std::error_code ec;
-    auto user_iterator = std::filesystem::directory_iterator{ "/run/linglong", ec };
+    auto user_iterator =
+      std::filesystem::directory_iterator{ common::dir::containerInfoRootPath, ec };
     if (ec) {
-        return LINGLONG_ERR("failed to list /run/linglong", ec);
+        return LINGLONG_ERR(fmt::format("failed to list {}", common::dir::containerInfoRootPath),
+                            ec);
     }
 
     std::vector<api::types::v1::ContainerProcessStateInfo> result;
@@ -339,140 +356,140 @@ PackageManager::getAllRunningContainers() noexcept
     return result;
 }
 
-[[nodiscard]] utils::error::Result<void> PackageManager::lockRepo() noexcept
+utils::error::Result<PackageManager::LockedRunningContainers>
+PackageManager::lockRunningContainers() noexcept
 {
-    LINGLONG_TRACE("lock whole repo")
-    lockFd = ::open(common::dir::repoLockPath, O_WRONLY);
-    if (lockFd == -1) {
-        return LINGLONG_ERR(fmt::format("failed to create lock file {}: {}",
-                                        common::dir::repoLockPath,
-                                        common::error::errorString(errno)));
+    LINGLONG_TRACE("lock running containers");
+    auto lock = utils::filelock::FileLock::create(common::dir::repoLockPath,
+                                                  utils::filelock::LockType::Write,
+                                                  false);
+    if (!lock) {
+        return LINGLONG_ERR(lock);
+    }
+    auto locked = lock->lock(utils::filelock::LockType::Write);
+    if (!locked) {
+        return LINGLONG_ERR(locked);
+    }
+    auto running = getAllRunningContainers();
+    if (!running) {
+        return LINGLONG_ERR(running);
+    }
+    return LockedRunningContainers{
+        .lock = std::move(*lock),
+        .containers = std::move(*running),
+    };
+}
+
+utils::error::Result<void>
+PackageManager::importLayers(const package::Reference &ref,
+                             const std::vector<repo::OSTreeRepo::LayerImport> &sources,
+                             repo::LayerView *view) noexcept
+{
+    LINGLONG_TRACE("import package modules");
+
+    for (const auto &source : sources) {
+        auto info = source.directory.info();
+        if (!info) {
+            return LINGLONG_ERR(info);
+        }
+
+        auto sourceRef = package::Reference::fromPackageInfo(*info);
+        if (!sourceRef || *sourceRef != ref) {
+            return LINGLONG_ERR("imported modules must belong to the target reference");
+        }
     }
 
-    struct flock locker{ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
-
-    if (::fcntl(lockFd, F_SETLK, &locker) == -1) {
-        return LINGLONG_ERR(fmt::format("failed to lock {}: {}",
-                                        common::dir::repoLockPath,
-                                        common::error::errorString(errno)));
+    auto prepared = repo->importLayerDirs(sources, view, repo::AppVersionPolicy::ReplaceOthers);
+    if (!prepared) {
+        return LINGLONG_ERR(prepared);
     }
-
     return LINGLONG_OK;
 }
 
-[[nodiscard]] utils::error::Result<void> PackageManager::unlockRepo() noexcept
+utils::error::Result<void> PackageManager::installRef(Task &task,
+                                                      const package::Reference &ref,
+                                                      const std::vector<std::string> &modules,
+                                                      const repo::ModuleSources &sources) noexcept
 {
-    LINGLONG_TRACE("unlock whole repo")
+    LINGLONG_TRACE("install and publish reference");
 
-    if (lockFd == -1) {
+    repo::LayerView view;
+    auto prepared = repo->prepareModules(task,
+                                         ref,
+                                         modules,
+                                         sources,
+                                         &view,
+                                         repo::AppVersionPolicy::ReplaceOthers);
+    if (!prepared) {
+        return LINGLONG_ERR(prepared);
+    }
+
+    if (task.isTaskDone()) {
+        return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
+    }
+
+    return publishRef(ref, view);
+}
+
+utils::error::Result<std::optional<package::Reference>> PackageManager::findCurrentAppRef(
+  const std::string &id, const std::optional<std::string> &architecture) const noexcept
+{
+    LINGLONG_TRACE("find current application reference");
+
+    const auto arch =
+      architecture ? *architecture : package::Architecture::currentCPUArchitecture().toString();
+    const auto items = repo->queryLayers(
+      repo::LayerQuery::available().kind("app").primary().id(id).architecture(arch));
+    // RepoCache returns newest first across channels for this ID and architecture.
+    for (const auto &item : items) {
+        auto ref = package::Reference::fromPackageInfo(item.info);
+        if (!ref) {
+            LogW("skipping invalid application reference: {}", ref.error());
+            continue;
+        }
+        return std::optional{ std::move(*ref) };
+    }
+    return std::nullopt;
+}
+
+utils::error::Result<void> PackageManager::publishRef(const package::Reference &ref,
+                                                      const repo::LayerView &view) noexcept
+{
+    LINGLONG_TRACE("publish application modules");
+
+    if (view.empty() || !repo::isPrimaryModule(repo::moduleName(view.front()))) {
+        return LINGLONG_ERR("installed view must start with the primary module");
+    }
+    if (view.front().info.kind != "app") {
         return LINGLONG_OK;
     }
 
-    struct flock unlocker{ .l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
-
-    if (::fcntl(lockFd, F_SETLK, &unlocker)) {
-        return LINGLONG_ERR(fmt::format("failed to unlock {}: {}",
-                                        common::dir::repoLockPath,
-                                        common::error::errorString(errno)));
-    }
-
-    ::close(lockFd);
-    lockFd = -1;
-
-    return LINGLONG_OK;
-}
-
-utils::error::Result<void> PackageManager::applyApp(
-  const package::Reference &reference, const std::optional<std::string> &module) noexcept
-{
-    auto refStr = reference.toString();
-    LINGLONG_TRACE(fmt::format("apply app {}", refStr));
-
-    LogI("export new reference", refStr);
-    this->repo->exportAppReference(reference, module);
-
-    auto res = tryGenerateCache(reference);
-    if (!res) {
-        return LINGLONG_ERR(res);
-    }
-
-    return LINGLONG_OK;
-}
-
-utils::error::Result<void> PackageManager::unapplyApp(
-  const package::Reference &reference, const std::optional<std::string> &module) noexcept
-{
-    auto refStr = reference.toString();
-    LINGLONG_TRACE(fmt::format("unapply app {}", refStr));
-
-    if (!module) {
-        auto removed = this->removeCache(reference);
-        if (!removed) {
-            LogW("Failed to remove old reference {} cache: {}", refStr, removed.error());
-        }
-    }
-
-    LogI("unexport old reference {}", refStr);
-    this->repo->unexportAppReference(reference, module);
-
-    return LINGLONG_OK;
-}
-
-utils::error::Result<void> PackageManager::switchAppVersion(const package::Reference &oldRef,
-                                                            const package::Reference &newRef,
-                                                            bool removeOldRef) noexcept
-{
-    LINGLONG_TRACE("remove old reference after install")
-    LogI("switch app version from {} to {}", oldRef.toString(), newRef.toString());
-
-    auto res = applyApp(newRef);
-    if (!res) {
-        return LINGLONG_ERR(res);
-    }
-
-    res = unapplyApp(oldRef);
-    if (!res) {
-        return LINGLONG_ERR(res);
-    }
-
-    if (removeOldRef) {
-        auto res = tryUninstallRef(oldRef);
-        if (!res) {
-            return LINGLONG_ERR(res);
-        }
-    }
-
-    auto mergeRet = this->repo->mergeModules();
-    if (!mergeRet.has_value()) {
-        LogE("merge modules failed: {}", mergeRet.error());
-    }
-
-    return LINGLONG_OK;
+    return repo->publishReference(ref);
 }
 
 void PackageManager::deferredUninstall() noexcept
 {
-    if (auto ret = lockRepo(); !ret) {
-        LogE("failed to lock repo: {}", ret.error());
+    auto running = lockRunningContainers();
+    if (!running) {
+        LogE("failed to lock running containers: {}", running.error());
         return;
     }
-    auto unlock = utils::finally::finally([this] {
-        auto ret = unlockRepo();
-        if (!ret) {
-            LogE("failed to unlock repo: {}", ret.error());
-        }
-    });
 
-    // query layers which have been mark 'deleted'
-    auto uninstalled = this->repo->listLocalBy(linglong::repo::repoCacheQuery{ .deleted = true });
-    if (!uninstalled) {
-        LogE("failed to list deleted layers: {}", uninstalled.error());
-        return;
+    const auto busy = runningReferences(running->containers);
+    // Old clients may still be using an on-disk view after upgrading.
+    if (busy.empty() && !repo->getRepoDir().empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(repo->getRepoDir() / "merged", ec);
+        if (ec) {
+            LogW("Cannot remove legacy module directories: {}", ec.message());
+        }
     }
+
+    const auto uninstalled = repo->queryLayers(repo::LayerQuery::all().deleted(true));
 
     std::unordered_map<std::string, std::vector<api::types::v1::RepositoryCacheLayersItem>>
       uninstalledLayers;
-    for (const auto &item : *uninstalled) {
+    for (const auto &item : uninstalled) {
         auto ref = package::Reference::fromPackageInfo(item.info);
         if (!ref) {
             LogE("underlying storage was broken: {}\n{}",
@@ -487,63 +504,46 @@ void PackageManager::deferredUninstall() noexcept
         node->second.push_back(item);
     }
 
-    if (uninstalledLayers.empty()) {
-        return;
+    for (const auto &ref : busy) {
+        uninstalledLayers.erase(ref);
     }
 
-    // retrieve running info
-    auto running = getAllRunningContainers();
-    if (!running) {
-        LogE("failed to get all running containers: {}", running.error());
-        return;
-    }
-
-    for (const auto &container : *running) {
-        if (auto it = uninstalledLayers.find(container.app); it != uninstalledLayers.end()) {
-            uninstalledLayers.erase(it);
+    for (const auto &layers : uninstalledLayers) {
+        auto ret = removeRef(layers.second);
+        if (!ret) {
+            LogE("failed to remove lazy deleted reference {}: {}", layers.first, ret.error());
         }
     }
+}
 
-    if (uninstalledLayers.empty()) {
+void PackageManager::scheduleDeferredUninstall() noexcept
+{
+    if (deferredUninstallScheduled.exchange(true)) {
         return;
     }
-
-    bool refsRemoved = false;
-    for (const auto &[ref, items] : uninstalledLayers) {
-        for (const auto &item : items) {
-            // The app was already unapplied before being marked for lazy deletion.
-
-            // Because there may be multiple items with the same reference, and one
-            // of them could be marked as deleted. This scenario occurs when a layer
-            // is marked as deleted, and then the same version of the UAB is installed
-            // again. In this case, `UABInstallationAction` will overwrite the previous layer.
-            auto ret = this->repo->remove(item);
-            if (!ret) {
-                LogE("failed to remove lazy deleted layer {}", ret.error());
-                continue;
-            }
-            refsRemoved = true;
+    auto task = tasks.addTask([this](Task &task) {
+        auto loaded = repo->reloadCache();
+        if (!loaded) {
+            deferredUninstallScheduled = false;
+            task.reportError(std::move(loaded).error());
+            return;
         }
-    }
-
-    auto mergeRet = this->repo->mergeModules();
-    if (!mergeRet) {
-        LogE("failed to merge modules: {}", mergeRet.error());
-    }
-
-    if (!refsRemoved) {
+        deferredUninstall();
+        // Orphans have no owner to check against running containers. Release the container
+        // lock before walking the repository, even when no deferred removals were pending.
+        auto cleaned = repo->cleanOrphans();
+        if (!cleaned) {
+            LogW("failed to clean untracked repository content: {}", cleaned.error());
+        }
+        deferredUninstallScheduled = false;
+        task.updateState(api::types::v1::State::Succeed, "deferred uninstall");
+    });
+    if (!task) {
+        deferredUninstallScheduled = false;
+        LogE("failed to schedule deferred uninstall: {}", task.error());
         return;
     }
-
-    // Deferred removal only releases the deleted layers and unreachable OSTree objects.
-    // Dependency-aware pruning is intentionally left to an explicit prune or a later package
-    // operation, because the originating auto-prune option is not retained for deferred work.
-    auto pruneRet = this->repo->prune();
-    if (pruneRet) {
-        return;
-    }
-
-    LogE("failed to prune after lazy uninstall: {}", pruneRet.error());
+    task->get().updateState(api::types::v1::State::Queued, "deferred uninstall");
 }
 
 auto PackageManager::getConfiguration() const noexcept -> QVariantMap
@@ -551,50 +551,85 @@ auto PackageManager::getConfiguration() const noexcept -> QVariantMap
     if (!daemonModeInitialized) {
         return toDBusReply(utils::error::ErrorCode::Failed, "daemon mode not initialized");
     }
-    return common::serialize::toQVariantMap(this->repo->getConfig());
+    return common::serialize::toQVariantMap(configuration);
 }
 
 void PackageManager::SetConfiguration(const QVariantMap &parameters) noexcept
 {
     LogI("set configuration for package manager");
-
     if (!daemonModeInitialized) {
         sendErrorReply(QDBusError::Failed, "daemon mode not initialized");
         return;
     }
 
+    const CallerContext ctx{ connection(), message() };
+    setDelayedReply(true);
     if (!m_peerMode) {
-        auto msg = message();
-        auto conn = connection();
-        setDelayedReply(true);
-
         checkPolkitAuthorizationAsync(
           "org.deepin.linglong.PackageManager1.set-configuration",
-          msg.service().toStdString(),
-          [this, parameters, msg, conn](utils::error::Result<void> authResult) {
-              if (!authResult) {
-                  conn.send(
-                    msg.createErrorReply(QDBusError::AccessDenied,
-                                         QString::fromStdString(authResult.error().message())));
+          ctx.callerBusName().toStdString(),
+          [this, parameters, ctx](utils::error::Result<void> authorized) {
+              if (!authorized) {
+                  ctx.connection.send(ctx.message.createErrorReply(
+                    QDBusError::AccessDenied,
+                    QString::fromStdString(authorized.error().message())));
                   return;
               }
-
-              auto result = setConfigurationImpl(parameters);
-              if (!result) {
-                  conn.send(msg.createErrorReply(QDBusError::Failed,
-                                                 QString::fromStdString(result.error().message())));
-                  return;
-              }
-
-              conn.send(msg.createReply());
+              queueConfigurationUpdate(parameters, ctx);
           });
         return;
     }
+    queueConfigurationUpdate(parameters, ctx);
+}
 
-    auto result = setConfigurationImpl(parameters);
-    if (!result) {
-        sendErrorReply(QDBusError::Failed, QString::fromStdString(result.error().message()));
+void PackageManager::queueConfigurationUpdate(const QVariantMap &parameters,
+                                              const CallerContext &ctx) noexcept
+{
+    auto queued = tasks.addTask([this, parameters, ctx](Task &task) {
+        auto updated = repo->reloadCache();
+        if (updated) {
+            updated = setConfigurationImpl(parameters);
+        }
+        const auto error = updated ? QString{} : QString::fromStdString(updated.error().message());
+        const auto config = repo->getConfig();
+        QMetaObject::invokeMethod(
+          this,
+          [this, ctx, config, error] {
+              if (!error.isEmpty()) {
+                  ctx.connection.send(ctx.message.createErrorReply(QDBusError::Failed, error));
+                  return;
+              }
+              configuration = config;
+              ctx.connection.send(ctx.message.createReply());
+          },
+          Qt::QueuedConnection);
+        if (!updated) {
+            task.reportError(std::move(updated).error());
+            return;
+        }
+        task.updateState(api::types::v1::State::Succeed, "configuration updated");
+    });
+    if (!queued) {
+        ctx.connection.send(
+          ctx.message.createErrorReply(QDBusError::Failed,
+                                       QString::fromStdString(queued.error().message())));
+        return;
     }
+    queued->get().updateState(api::types::v1::State::Queued, "waiting to update configuration");
+}
+
+utils::error::Result<api::types::v1::Repo>
+PackageManager::getConfiguredRepo(const std::string &alias) const noexcept
+{
+    LINGLONG_TRACE("get repository from the main-thread configuration copy");
+    const auto &repositories = configuration.repos;
+    auto found = std::find_if(repositories.begin(), repositories.end(), [&](const auto &item) {
+        return item.alias.value_or(item.name) == alias;
+    });
+    if (found == repositories.end()) {
+        return LINGLONG_ERR("no repo found: " + alias);
+    }
+    return *found;
 }
 
 utils::error::Result<void>
@@ -628,238 +663,6 @@ PackageManager::setConfigurationImpl(const QVariantMap &parameters) noexcept
     }
 
     return LINGLONG_OK;
-}
-
-QVariantMap PackageManager::installFromLayer(const QDBusUnixFileDescriptor &fd,
-                                             const api::types::v1::CommonOptions &options,
-                                             const CallerContext &ctx) noexcept
-{
-    auto layerFileRet = package::LayerFile::New(fd.fileDescriptor());
-    if (!layerFileRet) {
-        return toDBusReply(layerFileRet);
-    }
-    Q_ASSERT(*layerFileRet != nullptr);
-
-    const auto &layerFile = *layerFileRet;
-    auto metaInfoRet = layerFile->metaInfo();
-    if (!metaInfoRet) {
-        return toDBusReply(metaInfoRet);
-    }
-
-    const auto &metaInfo = *metaInfoRet;
-    auto packageInfoRet = utils::serialize::parsePackageInfo(metaInfo.info);
-    if (!packageInfoRet) {
-        return toDBusReply(packageInfoRet);
-    }
-
-    const auto &packageInfo = *packageInfoRet;
-
-    auto architectureRet = package::Architecture::parse(packageInfo.arch[0]);
-    if (!architectureRet) {
-        return toDBusReply(architectureRet);
-    }
-
-    if (*architectureRet != package::Architecture::currentCPUArchitecture()) {
-        return toDBusReply(utils::error::ErrorCode::Failed,
-                           "app arch:" + architectureRet->toString()
-                             + " not match host architecture");
-    }
-
-    auto versionRet = package::Version::parse(packageInfo.version);
-    if (!versionRet) {
-        return toDBusReply(versionRet);
-    }
-
-    auto packageRefRet = package::Reference::fromPackageInfo(packageInfo);
-    if (!packageRefRet) {
-        return toDBusReply(packageRefRet);
-    }
-    const auto &packageRef = *packageRefRet;
-    api::types::v1::PackageManager1RequestInteractionAdditionalMessage additionalMessage;
-    api::types::v1::InteractionMessageType msgType =
-      api::types::v1::InteractionMessageType::Install;
-
-    additionalMessage.remoteRef = packageRef.toString();
-    // TODO: when install extra module, we should check the same version of main(binary/runtime)
-    // module has been installed or not
-
-    // Note: same as InstallRef, we should fuzzy the id instead of version
-    auto fuzzyRef = package::FuzzyReference::parse(packageRef.id);
-    if (!fuzzyRef) {
-        return toDBusReply(fuzzyRef);
-    }
-
-    auto localRef = this->repo->clearReferenceLocal(*fuzzyRef);
-    if (localRef) {
-        auto layerDir = this->repo->getLayerDir(*localRef, packageInfo.packageInfoV2Module);
-        if (layerDir && layerDir->valid()) {
-            additionalMessage.localRef = localRef->toString();
-        }
-    }
-
-    if (!additionalMessage.localRef.empty()) {
-        if (packageRef.version == localRef->version) {
-            return toDBusReply(utils::error::ErrorCode::Failed,
-                               localRef->toString() + " is already installed");
-        }
-
-        if (packageRef.version > localRef->version) {
-            msgType = api::types::v1::InteractionMessageType::Upgrade;
-        } else if (!options.force) {
-            auto layerName = fmt::format("{}_{}_{}_{}.layer",
-                                         packageRef.id,
-                                         packageRef.version.toString(),
-                                         architectureRet->toString(),
-                                         packageInfo.packageInfoV2Module.c_str());
-            auto err = fmt::format("The latest version has been installed. If you want to "
-                                   "replace it, try using 'll-cli install {} --force'",
-                                   layerName);
-            return toDBusReply(utils::error::ErrorCode::Failed, err);
-        }
-    }
-
-    auto installer =
-      [this,
-       fdDup = fd, // keep file descriptor don't close by the destructor of QDBusUnixFileDescriptor
-       packageRef,
-       layerFile = *layerFileRet,
-       module = packageInfo.packageInfoV2Module,
-       options,
-       msgType,
-       additionalMessage,
-       localRef = localRef ? std::make_optional(*localRef) : std::nullopt](Task &task) {
-          PackageTask &taskRef = dynamic_cast<PackageTask &>(task);
-          if (msgType == api::types::v1::InteractionMessageType::Upgrade
-              && !options.skipInteraction) {
-              if (!taskRef.requestInteraction(msgType, additionalMessage)) {
-                  taskRef.Cancel();
-                  return;
-              }
-          }
-          if (taskRef.isTaskDone()) {
-              return;
-          }
-
-          taskRef.updateState(linglong::api::types::v1::State::Processing, "installing layer");
-
-          taskRef.updateProgress(10);
-          package::LayerPackager layerPackager;
-          auto layerDir = layerPackager.unpack(*layerFile);
-          if (!layerDir) {
-              taskRef.reportError(std::move(layerDir).error());
-              return;
-          }
-
-          auto info = (*layerDir).info();
-          if (!info) {
-              taskRef.reportError(std::move(info).error());
-              return;
-          }
-
-          taskRef.updateProgress(30);
-          if (info->kind == "app" && (module == "binary" || module == "runtime")) {
-              auto res = installAppDepends(taskRef, *info);
-              if (!res) {
-                  taskRef.reportError(std::move(res).error());
-                  return;
-              }
-          }
-
-          taskRef.updateProgress(60);
-          auto result = this->repo->importLayerDir(*layerDir);
-          if (!result) {
-              taskRef.reportError(std::move(result).error());
-              return;
-          }
-          this->repo->exportLayerSignData(*result);
-
-          auto merged = this->repo->mergeModules();
-          if (!merged) {
-              LogE("failed to merge modules for {}: {}", packageRef.toString(), merged.error());
-          }
-
-          bool appReplaced = false;
-          if (info->kind == "app") {
-              auto newRef = package::Reference::fromPackageInfo(*info);
-              if (!newRef) {
-                  taskRef.reportError(std::move(newRef).error());
-                  return;
-              }
-
-              const auto mainModule = module == "binary" || module == "runtime";
-              if (!mainModule) {
-                  auto res = applyApp(*newRef, module);
-                  if (!res) {
-                      taskRef.reportError(std::move(res).error());
-                      return;
-                  }
-              } else if (!localRef) {
-                  auto res = applyApp(*newRef);
-                  if (!res) {
-                      taskRef.reportError(std::move(res).error());
-                      return;
-                  }
-              } else {
-                  auto modules = this->repo->getModuleList(*localRef);
-                  if (std::find(modules.cbegin(), modules.cend(), module) != modules.cend()) {
-                      auto ret = switchAppVersion(*localRef, *newRef, true);
-                      if (!ret) {
-                          LogE("failed to remove old reference {} after install {}: {}",
-                               localRef->toString(),
-                               packageRef.toString(),
-                               ret.error().message());
-                      } else {
-                          appReplaced = true;
-                      }
-                  }
-              }
-          }
-
-          auto hooks = executePostInstallHooks(packageRef);
-          if (!hooks) {
-              LogW("failed to execute post-install hooks for {}: {}",
-                   packageRef.toString(),
-                   hooks.error());
-          }
-
-          if (appReplaced) {
-              auto pruneRet =
-                options.noAutoPrune.value_or(false) ? this->repo->prune() : pruneUnused();
-              if (!pruneRet) {
-                  LogE("failed to prune after installing {}: {}",
-                       packageRef.toString(),
-                       pruneRet.error());
-              }
-          }
-
-          taskRef.updateState(linglong::api::types::v1::State::Succeed,
-                              "install layer successfully");
-      };
-
-    auto taskRet = tasks.addPackageTask(std::move(installer), ctx);
-    if (!taskRet) {
-        return toDBusReply(taskRet);
-    }
-
-    auto &taskRef = taskRet->get();
-    taskRef.updateState(linglong::api::types::v1::State::Pending, "waiting to install from layer");
-    return common::serialize::toQVariantMap(api::types::v1::PackageManager1PackageTaskResult{
-      .taskObjectPath = taskRef.taskObjectPath(),
-      .code = 0,
-      .message = "layer file is now installing" });
-}
-
-QVariantMap PackageManager::installFromUAB(const QDBusUnixFileDescriptor &fd,
-                                           const api::types::v1::CommonOptions &options,
-                                           const CallerContext &ctx) noexcept
-{
-    auto action = UabInstallationAction::create(fd.fileDescriptor(), *this, *repo, options);
-    if (!action) {
-        return toDBusReply(utils::error::ErrorCode::Failed,
-                           "failed to create uab installation action");
-    }
-
-    return runActionOnTaskQueue(action, ctx);
 }
 
 auto PackageManager::InstallFromFile(const QDBusUnixFileDescriptor &fd,
@@ -912,11 +715,14 @@ QVariantMap PackageManager::installFromFileImpl(const QDBusUnixFileDescriptor &f
     }
 
     if (fileType == "layer") {
-        return installFromLayer(fd, *opts, ctx);
+        auto action =
+          std::make_shared<LayerInstallationAction>(fd.fileDescriptor(), *this, *repo, *opts);
+        return runActionOnTaskQueue(action, ctx);
     }
 
     if (fileType == "uab") {
-        return installFromUAB(fd, *opts, ctx);
+        auto action = UabInstallationAction::create(fd.fileDescriptor(), *this, *repo, *opts);
+        return runActionOnTaskQueue(action, ctx);
     }
 
     auto msg = fmt::format("{} is unsupported fileType", fileType.toStdString());
@@ -975,27 +781,21 @@ QVariantMap PackageManager::installImpl(const QVariantMap &parameters,
 
     // install binary module by default
     auto modules = package.modules.value_or(std::vector<std::string>{ "binary" });
+    auto optionalModules = package.optionalModules.value_or(std::vector<std::string>{});
 
-    std::optional<repo::Repo> usedRepo;
-    if (paras->repo) {
-        auto repo = this->repo->getRepoByAlias(*paras->repo);
-        if (!repo) {
-            return toDBusReply(utils::error::ErrorCode::AppInstallFailed, repo.error().message());
-        }
-        usedRepo = std::move(repo).value();
-    }
-
-    LogI("install {} {} from {}",
+    LogI("install {} {} (optional: {}) from {}",
          fuzzyRef->toString(),
          common::strings::join(modules),
-         usedRepo ? usedRepo->name : "(all)");
+         common::strings::join(optionalModules),
+         paras->repo.value_or("(all)"));
 
     auto action = RefInstallationAction::create(*fuzzyRef,
                                                 modules,
                                                 *this,
                                                 *repo,
                                                 paras->options,
-                                                std::move(usedRepo));
+                                                paras->repo,
+                                                std::move(optionalModules));
     if (!action) {
         return toDBusReply(utils::error::ErrorCode::AppInstallFailed, "");
     }
@@ -1046,96 +846,17 @@ QVariantMap PackageManager::uninstallImpl(const QVariantMap &parameters,
         return toDBusReply(utils::error::ErrorCode::AppUninstallFailed, paras.error().message());
     }
 
-    auto query = linglong::repo::repoCacheQuery{ .id = paras->package.id,
-                                                 .channel = paras->package.channel,
-                                                 .version = paras->package.version,
-                                                 .deleted = false };
-    auto candidate = this->repo->listLocalBy(query);
-    if (!candidate) {
-        return toDBusReply(utils::error::ErrorCode::AppUninstallFailed,
-                           candidate.error().message());
-    }
-
-    int count = 0;
-    std::optional<package::Reference> mainRef{ std::nullopt };
-    std::string mainKind;
-    for (const auto &item : *candidate) {
-        // binary and runtime are both valid main modules
-        if (item.info.packageInfoV2Module == "binary"
-            || item.info.packageInfoV2Module == "runtime") {
-            if (!mainRef) {
-                auto ref = package::Reference::fromPackageInfo(item.info);
-                if (ref) {
-                    mainRef = *ref;
-                    mainKind = item.info.kind;
-                } else {
-                    LogW("invalid package info: {}", ref.error());
-                }
-            }
-            count++;
-        }
-    }
-
-    if ((mainKind == "base" || mainKind == "runtime") && !paras->options.force) {
-        return toDBusReply(utils::error::ErrorCode::AppUninstallBaseOrRuntime,
-                           "base or runtime package cannot be uninstalled");
-    }
-
-    if (!mainRef) {
-        return toDBusReply(utils::error::ErrorCode::AppUninstallNotFoundFromLocal,
-                           "the package is not installed");
-    }
-
-    if (count > 1) {
-        std::vector<std::string> items;
-        for (const auto &item : *candidate) {
-            if (item.info.packageInfoV2Module == "binary"
-                || item.info.packageInfoV2Module == "runtime") {
-                auto ref = package::Reference::fromPackageInfo(item.info);
-                if (ref) {
-                    items.emplace_back(ref->toString());
-                } else {
-                    items.emplace_back("invalid ref");
-                }
-            }
-        }
-        return toDBusReply(utils::error::ErrorCode::AppUninstallMultipleVersions,
-                           common::strings::join(items, '\n'));
-    }
-
-    auto runningRef = isRefBusy(*mainRef);
-    if (!runningRef) {
-        return toDBusReply(utils::error::ErrorCode::AppUninstallFailed,
-                           fmt::format("failed to get the state of ref {}: {}",
-                                       mainRef->toString(),
-                                       runningRef.error()));
-    }
-
-    if (*runningRef) {
-        return toDBusReply(utils::error::ErrorCode::AppUninstallAppIsRunning, "ref is busy");
-    }
-
-    auto curModule = paras->package.packageManager1PackageModule.value_or("binary");
-    auto refSpec = fmt::format("{}/{}/{}/{}",
-                               mainRef->channel,
-                               mainRef->id,
-                               mainRef->arch.toString(),
-                               curModule);
-
+    const auto request = paras->package.id;
     auto taskRet = tasks.addPackageTask(
-      [this,
-       mainRef = *mainRef,
-       curModule,
-       noAutoPrune = paras->options.noAutoPrune.value_or(false)](Task &taskRef) {
-          if (taskRef.isTaskDone()) {
+      [this, params = std::move(*paras)](Task &taskRef) {
+          auto loaded = repo->reloadCache();
+          if (!loaded) {
+              taskRef.reportError(std::move(loaded).error());
               return;
           }
-
-          auto res =
-            this->Uninstall(dynamic_cast<PackageTask &>(taskRef), mainRef, curModule, noAutoPrune);
-          if (!res) {
-              LogE("uninstall failed: {}", res.error());
-              taskRef.reportError(std::move(res.error()));
+          auto removed = uninstallRequested(dynamic_cast<PackageTask &>(taskRef), params);
+          if (!removed) {
+              taskRef.reportError(std::move(removed).error());
           }
       },
       ctx);
@@ -1148,8 +869,48 @@ QVariantMap PackageManager::uninstallImpl(const QVariantMap &parameters,
     return common::serialize::toQVariantMap(api::types::v1::PackageManager1PackageTaskResult{
       .taskObjectPath = taskRef.taskObjectPath(),
       .code = 0,
-      .message = refSpec + " is now uninstalling",
+      .message = request + " is queued for uninstall",
     });
+}
+
+utils::error::Result<void> PackageManager::uninstallRequested(
+  PackageTask &task, const api::types::v1::PackageManager1UninstallParameters &params) noexcept
+{
+    LINGLONG_TRACE("resolve uninstall request on the repository task queue");
+    const auto candidate = repo->queryLayers(repo::LayerQuery::all()
+                                               .deleted(false)
+                                               .primary()
+                                               .id(params.package.id)
+                                               .channel(params.package.channel)
+                                               .version(params.package.version)
+                                               .architecture(params.package.arch));
+
+    // Uninstall also needs to reach unfinished checkouts after an interrupted install.
+    std::vector<package::Reference> refs;
+    std::string mainKind;
+    for (const auto &item : candidate) {
+        auto ref = package::Reference::fromPackageInfo(item.info);
+        if (!ref) {
+            return LINGLONG_ERR(ref);
+        }
+        refs.push_back(std::move(*ref));
+        mainKind = item.info.kind;
+    }
+    if (refs.empty()) {
+        return LINGLONG_ERR("the package is not installed",
+                            utils::error::ErrorCode::AppUninstallNotFoundFromLocal);
+    }
+    auto mainRef = repo::uniqueReference(refs);
+    if (!mainRef) {
+        return LINGLONG_ERR(mainRef);
+    }
+    if ((mainKind == "base" || mainKind == "runtime") && !params.options.force) {
+        return LINGLONG_ERR("base or runtime package cannot be uninstalled",
+                            utils::error::ErrorCode::AppUninstallBaseOrRuntime);
+    }
+
+    const auto module = params.package.packageManager1PackageModule.value_or("binary");
+    return Uninstall(task, *mainRef, module, params.options.noAutoPrune.value_or(false));
 }
 
 utils::error::Result<void> PackageManager::Uninstall(PackageTask &taskContext,
@@ -1166,34 +927,39 @@ utils::error::Result<void> PackageManager::Uninstall(PackageTask &taskContext,
     bool mayHaveUnusedDependencies = false;
     const auto mainModule = module == "binary" || module == "runtime";
 
-    auto item = repo->getLayerItem(ref, module);
-    if (!item) {
-        return LINGLONG_ERR(item);
-    }
+    {
+        auto running = lockRunningContainers();
+        if (!running) {
+            return LINGLONG_ERR(running);
+        }
+        if (isRefBusy(ref, running->containers)) {
+            return LINGLONG_ERR("ref is busy", utils::error::ErrorCode::AppUninstallAppIsRunning);
+        }
 
-    if (mainModule) {
-        // remove main module means remove all modules
-        removedModules = this->repo->getModuleList(ref);
-    }
+        auto item = repo->getLayerItem(ref, module);
+        if (!item) {
+            return LINGLONG_ERR(item);
+        }
 
-    if (item->info.kind == "app") {
-        auto res = mainModule ? unapplyApp(ref) : unapplyApp(ref, module);
+        if (mainModule) {
+            // remove main module means remove all modules
+            removedModules.clear();
+            for (const auto &layer : repo->queryLayers(repo::LayerQuery::all().reference(ref))) {
+                removedModules.push_back(layer.info.packageInfoV2Module);
+            }
+        }
+
+        if (item->info.kind == "app" && mainModule) {
+            mayHaveUnusedDependencies = true;
+        }
+
+        auto res = uninstallRefLocked(ref, removedModules, *running);
         if (!res) {
             return LINGLONG_ERR(res);
         }
-        if (mainModule) {
-            mayHaveUnusedDependencies = true;
+        if (!*res) {
+            return LINGLONG_ERR("reference is busy; removal deferred");
         }
-    }
-
-    auto res = uninstallRef(ref, removedModules);
-    if (!res) {
-        return LINGLONG_ERR(res);
-    }
-
-    auto mergeRet = this->repo->mergeModules();
-    if (!mergeRet.has_value()) {
-        LogE("merge modules failed: {}", mergeRet.error());
     }
 
     auto pruneRet = mayHaveUnusedDependencies && !noAutoPrune ? pruneUnused() : this->repo->prune();
@@ -1263,166 +1029,130 @@ QVariantMap PackageManager::updateImpl(const QVariantMap &parameters,
     return runActionOnTaskQueue(action, ctx);
 }
 
-utils::error::Result<void> PackageManager::installRefModule(Task &task,
-                                                            const package::ReferenceWithRepo &ref,
-                                                            const std::string &module) noexcept
+utils::error::Result<bool> PackageManager::uninstallRef(const package::Reference &ref) noexcept
 {
-    LINGLONG_TRACE(fmt::format("install ref module {}/{}", ref.reference.toString(), module));
-
-    if (repo->isMarkedDeleted(ref.reference, module)) {
-        auto res = repo->markDeleted(ref.reference, false, module);
-        if (res) {
-            return LINGLONG_OK;
-        }
-
-        LogW(fmt::format("failed to unmark deleted {} {}, try to pull",
-                         ref.reference.toString(),
-                         module));
+    LINGLONG_TRACE(fmt::format("uninstall ref {}", ref.toString()));
+    auto running = lockRunningContainers();
+    if (!running) {
+        return LINGLONG_ERR(running);
     }
-
-    auto res = repo->pull(task, ref, module);
-    if (!res) {
-        return LINGLONG_ERR(res);
-    }
-
-    repo->exportLayerSignData(ref.reference, module);
-
-    return LINGLONG_OK;
+    return uninstallRefLocked(ref, std::nullopt, *running);
 }
 
-utils::error::Result<void> PackageManager::installRef(Task &task,
-                                                      const package::ReferenceWithRepo &ref,
-                                                      std::vector<std::string> modules) noexcept
+utils::error::Result<bool>
+PackageManager::cleanupOtherAppVersions(const package::Reference &targetRef) noexcept
 {
-    LINGLONG_TRACE(fmt::format("install ref {}", ref.reference.toString()));
+    LINGLONG_TRACE("clean up other application versions of " + targetRef.toString());
 
-    if (modules.empty()) {
-        return LINGLONG_OK;
-    }
+    // The install commit already selected the active version. Only collect retired layers.
+    const auto layers = repo->queryLayers(repo::LayerQuery::all()
+                                            .deleted(true)
+                                            .kind("app")
+                                            .primary()
+                                            .id(targetRef.id)
+                                            .architecture(targetRef.arch.toString()));
 
-    TaskContainer taskContainer(task, modules.size());
-
-    utils::Transaction transaction;
-    for (const auto &module : modules) {
-        auto &taskPart = taskContainer.next();
-        if (repo->isMarkedDeleted(ref.reference, module)) {
-            auto res = repo->markDeleted(ref.reference, false, module);
-            if (res) {
-                transaction.addRollBack([this, &ref, module]() noexcept {
-                    auto res = repo->markDeleted(ref.reference, true, module);
-                    if (!res) {
-                        LogW("failed to roll back unmark deleted {} {}",
-                             ref.reference.toString(),
-                             module);
-                    }
-                });
-                continue;
-            }
-
-            LogW(fmt::format("failed to unmark deleted {} {}, try to pull",
-                             ref.reference.toString(),
-                             module));
+    std::vector<package::Reference> references;
+    for (const auto &layer : layers) {
+        auto ref = package::Reference::fromPackageInfo(layer.info);
+        if (!ref) {
+            LogW("cannot identify an old application version: {}", ref.error());
+            continue;
         }
-
-        auto res = repo->pull(taskPart, ref, module);
-        if (!res) {
-            return LINGLONG_ERR(res);
+        if (*ref == targetRef
+            || std::find(references.begin(), references.end(), *ref) != references.end()) {
+            continue;
         }
-
-        repo->exportLayerSignData(ref.reference, module);
+        references.push_back(std::move(*ref));
     }
 
-    auto merged = repo->mergeModules();
-    if (!merged) {
-        LogE("failed to merge modules for {}: {}", ref.reference.toString(), merged.error());
+    for (const auto &ref : references) {
+        auto removed = uninstallRef(ref);
+        if (!removed) {
+            LogW("failed to remove old version {} after installing {}: {}",
+                 ref.toString(),
+                 targetRef.toString(),
+                 removed.error());
+        }
     }
-
-    auto res = executePostInstallHooks(ref.reference);
-    if (!res) {
-        LogW("failed to execute post-install hooks for {}: {}",
-             ref.reference.toString(),
-             res.error());
-    }
-
-    transaction.commit();
-    return LINGLONG_OK;
+    return !references.empty();
 }
 
-utils::error::Result<bool> PackageManager::tryUninstallRef(const package::Reference &ref) noexcept
-{
-    LINGLONG_TRACE(fmt::format("try uninstall ref {}", ref.toString()));
-
-    utils::Transaction transaction;
-    auto busy = this->isRefBusy(ref);
-    if (!busy) {
-        return LINGLONG_ERR(busy.error());
-    }
-
-    if (*busy) {
-        auto modules = repo->getModuleList(ref);
-        for (const auto &module : modules) {
-            auto res = repo->markDeleted(ref, true, module);
-            if (res) {
-                transaction.addRollBack([this, &ref, module]() noexcept {
-                    auto res = repo->markDeleted(ref, false, module);
-                    if (!res) {
-                        LogW(fmt::format("failed to roll back mark deleted {} {}",
-                                         ref.toString(),
-                                         module));
-                    }
-                });
-            }
-        }
-    } else {
-        auto res = uninstallRef(ref);
-        if (!res) {
-            return LINGLONG_ERR(res.error());
-        }
-    }
-    transaction.commit();
-    return !*busy;
-}
-
-utils::error::Result<void> PackageManager::uninstallRef(
-  const package::Reference &ref, std::optional<std::vector<std::string>> modules) noexcept
+utils::error::Result<bool>
+PackageManager::uninstallRefLocked(const package::Reference &ref,
+                                   std::optional<std::vector<std::string>> modules,
+                                   const LockedRunningContainers &running) noexcept
 {
     LINGLONG_TRACE(fmt::format("uninstall ref {}", ref.toString()));
 
     if (!modules) {
-        modules = this->repo->getModuleList(ref);
+        modules = std::vector<std::string>{};
+        for (const auto &item : this->repo->queryLayers(repo::LayerQuery::all().reference(ref))) {
+            modules->push_back(item.info.packageInfoV2Module);
+        }
     }
 
+    if (modules->empty()) {
+        return true;
+    }
     LogD("uninstall ref {} modules: {}",
          ref.toString(),
          common::strings::join(modules.value(), ','));
 
-    for (const auto &module : modules.value()) {
-        auto res = uninstallRefModule(ref, module);
-        if (!res) {
-            LogW(fmt::format("failed to uninstall {}/{}: {}", ref.toString(), module, res.error()));
-            continue;
-        }
-    }
-
-    return LINGLONG_OK;
-}
-
-utils::error::Result<void> PackageManager::uninstallRefModule(const package::Reference &ref,
-                                                              const std::string &module) noexcept
-{
-    LINGLONG_TRACE(fmt::format("uninstall ref module {}/{}", ref.toString(), module));
-
-    auto res = this->repo->remove(ref, module);
+    auto busy = isRefBusy(ref, running.containers);
+    auto mode = busy ? repo::RemoveMode::Deferred : repo::RemoveMode::Immediate;
+    auto res = removeRef(ref, *modules, mode);
     if (!res) {
         return LINGLONG_ERR(res);
     }
-
-    res = executePostUninstallHooks(ref);
-    if (!res) {
-        LogW(fmt::format("failed to execute postUninstall hooks {}", ref.toString()));
+    if (busy) {
+        return false;
+    }
+    // Keep invoking the post-uninstall hook once for each removed module.
+    for (std::size_t index = 0; index < modules->size(); ++index) {
+        auto res = executePostUninstallHooks(ref);
+        if (!res) {
+            LogW(fmt::format("failed to execute postUninstall hooks {}", ref.toString()));
+        }
     }
 
+    return true;
+}
+
+utils::error::Result<void> PackageManager::removeRef(const package::Reference &ref,
+                                                     const std::vector<std::string> &modules,
+                                                     repo::RemoveMode mode) noexcept
+{
+    LINGLONG_TRACE(fmt::format("remove ref {}", ref.toString()));
+
+    auto removed = repo->remove(ref, modules, mode);
+    if (!removed) {
+        return LINGLONG_ERR(removed);
+    }
+    removeCaches(*removed);
     return LINGLONG_OK;
+}
+
+utils::error::Result<void> PackageManager::removeRef(const std::vector<LayerItem> &items) noexcept
+{
+    LINGLONG_TRACE("remove retained layers");
+
+    auto removed = repo->remove(items);
+    if (!removed) {
+        return LINGLONG_ERR(removed);
+    }
+    removeCaches(*removed);
+    return LINGLONG_OK;
+}
+
+void PackageManager::removeCaches(const std::vector<LayerItem> &items) noexcept
+{
+    for (const auto &item : items) {
+        auto removed = removeCache(item);
+        if (!removed) {
+            LogW("failed to remove layer {} cache: {}", item.commit, removed.error());
+        }
+    }
 }
 
 auto PackageManager::Search(const QVariantMap &parameters) noexcept -> QVariantMap
@@ -1438,23 +1168,34 @@ auto PackageManager::Search(const QVariantMap &parameters) noexcept -> QVariantM
         return toDBusReply(paras);
     }
 
+    std::vector<api::types::v1::Repo> repositories;
+    std::vector<std::string> missingRepositories;
+    for (const auto &alias : paras->repos) {
+        auto configured = getConfiguredRepo(alias);
+        if (configured) {
+            repositories.push_back(std::move(*configured));
+        } else {
+            missingRepositories.push_back(alias);
+        }
+    }
+
     const auto searchID = paras->id;
     auto task = m_search_queue.addPackageTask(
-      [this, params = std::move(*paras)](Task &task) {
+      [this,
+       params = std::move(*paras),
+       repositories = std::move(repositories),
+       missingRepositories = std::move(missingRepositories)](Task &task) {
           auto &packageTask = dynamic_cast<PackageTask &>(task);
           task.updateState(api::types::v1::State::Processing,
                            fmt::format("searching {}", params.id));
           std::map<std::string, std::vector<api::types::v1::PackageInfoV2>> pkgs;
-          for (const auto &repoAlias : params.repos) {
+          for (const auto &alias : missingRepositories) {
+              task.sendMessage(fmt::format(_("repo {} not found"), alias));
+          }
+          for (const auto &remote : repositories) {
+              const auto repoAlias = remote.alias.value_or(remote.name);
               task.updateStateMessage(fmt::format("searching {} from {}", params.id, repoAlias));
-              auto repoRet = this->repo->getRepoByAlias(repoAlias);
-              if (!repoRet) {
-                  LogW("repo {} not found", repoAlias);
-                  task.sendMessage(fmt::format(_("repo {} not found"), repoAlias));
-                  continue;
-              }
-
-              auto pkgInfosRet = this->repo->searchRemote(params.id, *repoRet);
+              auto pkgInfosRet = this->repo->searchRemote(params.id, remote);
               if (!pkgInfosRet) {
                   LogW("failed to search remote: {}", pkgInfosRet.error());
                   task.sendMessage(fmt::format(_("failed to search {} from {}: {}"),
@@ -1468,7 +1209,7 @@ auto PackageManager::Search(const QVariantMap &parameters) noexcept -> QVariantM
                   continue;
               }
 
-              pkgs.emplace(repoRet->alias.value_or(repoRet->name), std::move(*pkgInfosRet));
+              pkgs.emplace(repoAlias, std::move(*pkgInfosRet));
           }
 
           packageTask.setResult(
@@ -1495,51 +1236,24 @@ auto PackageManager::Search(const QVariantMap &parameters) noexcept -> QVariantM
     });
 }
 
-utils::error::Result<void>
-PackageManager::installAppDepends(Task &task, const api::types::v1::PackageInfoV2 &app)
-{
-    LINGLONG_TRACE(fmt::format("install app depends for {}", app.id));
-
-    TaskContainer taskContainer(task, app.runtime ? 2 : 1);
-
-    auto res = installDependsRef(taskContainer.next(), app.base, app.channel);
-    if (!res) {
-        return LINGLONG_ERR(res);
-    }
-
-    if (app.runtime) {
-        res = installDependsRef(taskContainer.next(), *app.runtime, app.channel);
-        if (!res) {
-            return LINGLONG_ERR(res);
-        }
-    }
-
-    return LINGLONG_OK;
-}
-
 utils::error::Result<std::optional<package::ReferenceWithRepo>>
-PackageManager::needToInstall(const std::string &refStr, std::optional<std::string> channel)
+PackageManager::needToInstall(const std::string &refStr, const package::Architecture &parentArch)
 {
-    LINGLONG_TRACE(
-      fmt::format("need to install ref {} channel {}", refStr, channel ? *channel : "any"));
+    LINGLONG_TRACE("need to install ref " + refStr);
 
     auto fuzzyRef = package::FuzzyReference::parse(refStr);
     if (!fuzzyRef) {
         return LINGLONG_ERR(fuzzyRef);
     }
 
-    // use provided channel if not set in fuzzyRef
-    if (channel && !fuzzyRef->channel) {
-        fuzzyRef->channel = *channel;
-    }
-
-    auto local = this->repo->clearReferenceLocal(*fuzzyRef, true);
-    // if the ref is already installed, do nothing
+    const auto query = fuzzyRef->withFallbackArch(parentArch);
+    auto local = this->repo->resolveLocal(query, repo::LocalResolvePolicy::Requirement);
+    // if the component version is already installed, do nothing
     if (local) {
         return std::nullopt;
     }
 
-    auto remote = this->repo->latestRemoteReference(*fuzzyRef);
+    auto remote = this->repo->resolveRemoteRequirement(query);
     if (!remote) {
         return LINGLONG_ERR(remote);
     }
@@ -1547,7 +1261,52 @@ PackageManager::needToInstall(const std::string &refStr, std::optional<std::stri
     return remote;
 }
 
-utils::error::Result<std::optional<std::pair<package::ReferenceWithRepo, std::vector<std::string>>>>
+utils::error::Result<std::vector<std::string>>
+PackageManager::selectInstallModules(const package::Reference &targetRef,
+                                     const std::vector<std::string> &requestedModules,
+                                     const repo::RemotePackages &candidates,
+                                     const std::vector<std::string> &requiredModules)
+{
+    LINGLONG_TRACE("select modules to install");
+
+    auto remoteModules = candidates.getReferenceModules(targetRef);
+    auto installModules = std::vector<std::string>{};
+    auto appendInstallModule = [&installModules](const std::string &module) {
+        if (std::find(installModules.begin(), installModules.end(), module)
+            == installModules.end()) {
+            installModules.emplace_back(module);
+        }
+    };
+
+    for (const auto &module : requestedModules) {
+        auto local = repo->getLayerItem(targetRef, module);
+        if (local) {
+            appendInstallModule(local->info.packageInfoV2Module);
+            continue;
+        }
+
+        const bool isMainModule = module == "binary" || module == "runtime";
+        const auto selected = isMainModule
+          ? (std::find(remoteModules.begin(), remoteModules.end(), "binary") != remoteModules.end()
+               ? "binary"
+               : "runtime")
+          : module;
+        if (std::find(remoteModules.begin(), remoteModules.end(), selected)
+            != remoteModules.end()) {
+            appendInstallModule(selected);
+            continue;
+        }
+
+        if (std::find(requiredModules.begin(), requiredModules.end(), module)
+            != requiredModules.end()) {
+            return LINGLONG_ERR("requested module not found: " + module);
+        }
+    }
+
+    return installModules;
+}
+
+utils::error::Result<std::optional<PackageManager::UpgradePlan>>
 PackageManager::needToUpgrade(const package::FuzzyReference &fuzzyRef,
                               std::optional<package::Reference> &local,
                               bool installIfMissing)
@@ -1555,7 +1314,7 @@ PackageManager::needToUpgrade(const package::FuzzyReference &fuzzyRef,
     LINGLONG_TRACE(fmt::format("need to upgrade ref {}", fuzzyRef.toString()));
 
     if (!local) {
-        auto res = this->repo->clearReferenceLocal(fuzzyRef, true);
+        auto res = this->repo->resolveLocal(fuzzyRef, repo::LocalResolvePolicy::Requirement);
         if (res) {
             local = std::move(res).value();
         }
@@ -1565,9 +1324,23 @@ PackageManager::needToUpgrade(const package::FuzzyReference &fuzzyRef,
         return std::nullopt;
     }
 
-    auto candidates = repo->matchRemoteByPriority(fuzzyRef);
+    auto query = fuzzyRef;
+    if (local) {
+        if (query.channel && *query.channel != local->channel) {
+            return LINGLONG_ERR("cannot switch channels during an update");
+        }
+        if (query.arch && *query.arch != local->arch) {
+            return LINGLONG_ERR("cannot switch architectures during an update");
+        }
+        query.channel = local->channel;
+        query.arch = local->arch;
+    }
+    auto candidates = repo->matchRemoteByPriority(query);
     if (!candidates) {
         return LINGLONG_ERR(candidates);
+    }
+    if (local && candidates->empty()) {
+        return std::nullopt;
     }
 
     auto target = candidates->getLatestPackage();
@@ -1580,87 +1353,36 @@ PackageManager::needToUpgrade(const package::FuzzyReference &fuzzyRef,
         return LINGLONG_ERR(remoteRef);
     }
 
-    auto installModules = std::vector<std::string>{};
     std::vector<std::string> modules;
     if (!local) {
         modules = { "binary" };
     } else {
-        modules = repo->getModuleList(*local);
-    }
-
-    if (!local || remoteRef->version > local->version) {
-        auto remoteModules = candidates->getReferenceModules(*remoteRef);
-        if (remoteModules.empty()) {
-            return LINGLONG_ERR(fmt::format("no modules found for {}", remoteRef->toString()),
-                                utils::error::ErrorCode::AppUpgradeFailed);
+        if (remoteRef->version <= local->version) {
+            return std::nullopt;
         }
 
-        for (const auto &module : modules) {
-            if (std::find(remoteModules.begin(), remoteModules.end(), module)
-                != remoteModules.end()) {
-                installModules.emplace_back(module);
-                continue;
-            }
-
-            // update to binary module if runtime module is not found
-            if (module == "runtime"
-                && std::find(remoteModules.begin(), remoteModules.end(), "binary")
-                  != remoteModules.end()) {
-                installModules.emplace_back("binary");
-                continue;
-            }
+        for (const auto &item : repo->getDefaultView(*local)) {
+            modules.push_back(item.info.packageInfoV2Module);
         }
-        if (installModules.empty()) {
-            return LINGLONG_ERR(fmt::format("no modules found to upgrade {}", local->toString()),
-                                utils::error::ErrorCode::AppUpgradeFailed);
-        }
-
-        return std::make_pair(
-          package::ReferenceWithRepo{ .repo = target->first,
-                                      .reference = std::move(remoteRef).value() },
-          installModules);
     }
 
-    return std::nullopt;
-}
-
-utils::error::Result<void> PackageManager::installDependsRef(Task &task,
-                                                             const std::string &refStr,
-                                                             std::optional<std::string> channel,
-                                                             std::optional<std::string> version)
-{
-    LINGLONG_TRACE(fmt::format("install depends ref {}", refStr));
-
-    auto fuzzyRef = package::FuzzyReference::parse(refStr);
-    if (!fuzzyRef) {
-        return LINGLONG_ERR(fuzzyRef.error());
+    auto remoteModules = candidates->getReferenceModules(*remoteRef);
+    if (remoteModules.empty()) {
+        return LINGLONG_ERR(fmt::format("no modules found for {}", remoteRef->toString()),
+                            utils::error::ErrorCode::AppUpgradeFailed);
     }
 
-    // use provided channel/version if not set in fuzzyRef
-    if (channel && !fuzzyRef->channel) {
-        fuzzyRef->channel = *channel;
+    auto installModules = selectInstallModules(*remoteRef, modules, *candidates, {});
+    if (!installModules) {
+        return LINGLONG_ERR(installModules);
     }
-    if (version && !fuzzyRef->version) {
-        fuzzyRef->version = version;
-    }
-
-    auto local = this->repo->clearReferenceLocal(*fuzzyRef, true);
-    // if the ref is already installed, do nothing
-    if (local) {
-        return LINGLONG_OK;
+    if (installModules->empty()) {
+        return LINGLONG_ERR("no modules found to upgrade",
+                            utils::error::ErrorCode::AppUpgradeFailed);
     }
 
-    auto remote = this->repo->latestRemoteReference(*fuzzyRef);
-    if (!remote) {
-        return LINGLONG_ERR(remote);
-    }
-
-    auto res = installRef(task, *remote, { "binary" });
-    if (!res) {
-        return LINGLONG_ERR(res);
-    }
-
-    return LINGLONG_OK;
+    auto sources = candidates->getReferenceSources(*remoteRef, *installModules);
+    return UpgradePlan{ std::move(*remoteRef), std::move(*installModules), std::move(sources) };
 }
 
 auto PackageManager::Prune() noexcept -> QVariantMap
@@ -1697,6 +1419,11 @@ QVariantMap PackageManager::pruneImpl(const CallerContext &ctx) noexcept
 {
     auto task = tasks.addPackageTask(
       [this](Task &task) {
+          auto loaded = repo->reloadCache();
+          if (!loaded) {
+              task.reportError(std::move(loaded).error());
+              return;
+          }
           task.updateState(linglong::api::types::v1::State::Processing, "pruning");
 
           std::vector<api::types::v1::PackageInfoV2> pkgs;
@@ -1734,35 +1461,30 @@ utils::error::Result<void>
 PackageManager::Prune(std::vector<api::types::v1::PackageInfoV2> &removed) noexcept
 {
     LINGLONG_TRACE("prune");
-    auto layerItems = this->repo->listLocalBy({});
-    if (!layerItems) {
-        return LINGLONG_ERR(layerItems);
+    auto running = lockRunningContainers();
+    if (!running) {
+        return LINGLONG_ERR(running);
     }
+    const auto layerItems = repo->queryLayers(repo::LayerQuery::all());
+
+    const auto keepApps = repo::selectDefaultApps(layerItems);
 
     struct PruneTarget
     {
         int references{ 0 };
-        std::optional<api::types::v1::RepositoryCacheLayersItem> layerItem;
+        std::vector<LayerItem> layers;
     };
 
     std::unordered_map<package::Reference, PruneTarget> target;
+    std::vector<LayerItem> reserved;
 
-    auto touchTarget = [&target](const package::Reference &ref,
-                                 bool increaseReferences = false,
-                                 std::optional<api::types::v1::RepositoryCacheLayersItem> item =
-                                   std::nullopt) {
-        auto [it, inserted] = target.try_emplace(ref);
-        if (item) {
-            it->second.layerItem = std::move(item);
-        }
-        if (increaseReferences) {
-            it->second.references += 1;
-        }
-
-        return it;
+    auto touchTarget = [&target](const package::Reference &ref) {
+        auto it = target.try_emplace(ref).first;
+        it->second.references += 1;
     };
 
-    auto scanExtensionsByInfo = [&touchTarget, this](const api::types::v1::PackageInfoV2 &info) {
+    auto scanExtensionsByInfo = [&touchTarget, this](const api::types::v1::PackageInfoV2 &info,
+                                                     const package::Architecture &arch) {
         if (info.extensions) {
             for (const auto &extension : *info.extensions) {
                 std::string name = extension.name;
@@ -1771,117 +1493,113 @@ PackageManager::Prune(std::vector<api::types::v1::PackageInfoV2> &removed) noexc
                     continue;
                 }
 
-                auto fuzzyRef = package::FuzzyReference::create(info.channel,
-                                                                name,
-                                                                extension.version,
-                                                                std::nullopt);
-                auto ref = repo->clearReferenceLocal(*fuzzyRef, true);
+                auto fuzzyRef =
+                  package::FuzzyReference::create(extension.channel, name, extension.version, arch);
+                if (!fuzzyRef) {
+                    LogW("{}", fuzzyRef.error());
+                    continue;
+                }
+                auto ref = repo->resolveLocal(*fuzzyRef, repo::LocalResolvePolicy::Requirement);
                 if (ref) {
-                    touchTarget(*ref, true);
+                    touchTarget(*ref);
                 }
             }
         }
     };
-    auto scanExtensionsByRef = [scanExtensionsByInfo, this](package::Reference &ref) {
-        auto item = this->repo->getLayerItem(ref);
-        if (!item) {
-            LogW("{}", item.error());
+
+    std::unordered_set<package::Reference> extensionOwners;
+    auto scanDependency = [this, &touchTarget, &extensionOwners](
+                            const std::string &dependency,
+                            const package::Architecture &arch) {
+        auto fuzzy = package::FuzzyReference::parse(dependency);
+        if (!fuzzy) {
+            LogW("{}", fuzzy.error());
             return;
         }
-        scanExtensionsByInfo(item->info);
+        auto ref =
+          repo->resolveLocal(fuzzy->withFallbackArch(arch), repo::LocalResolvePolicy::Requirement);
+        if (!ref) {
+            LogW("{}", ref.error());
+            return;
+        }
+        touchTarget(*ref);
+        extensionOwners.insert(*ref);
     };
 
-    for (const auto &layerItem : *layerItems) {
-        const auto &info = layerItem.info;
-        if (info.packageInfoV2Module != "binary" && info.packageInfoV2Module != "runtime") {
+    for (const auto &layerItem : layerItems) {
+        // Deferred removals can still be in use regardless of their layer state.
+        const bool deleted = layerItem.deleted.value_or(false);
+        if (!deleted && layerItem.state != repo::LayerState::Ready) {
             continue;
         }
 
+        const auto &info = layerItem.info;
         auto ref = package::Reference::fromPackageInfo(info);
         if (!ref) {
             LogW("{}", ref.error());
+            reserveLayer(layerItem, reserved);
             continue;
         }
 
-        // app always needs to be reserved
-        if (info.kind == "app") {
-            touchTarget(*ref, true, layerItem);
-        } else {
-            touchTarget(*ref, false, layerItem);
+        if (deleted) {
+            if (isRefBusy(*ref, running->containers)) {
+                reserveLayer(layerItem, reserved);
+            }
             continue;
         }
+
+        auto it = target.try_emplace(*ref).first;
+        it->second.layers.emplace_back(layerItem);
+
+        if (info.kind != "app" || !repo::isPrimaryModule(info.packageInfoV2Module)) {
+            continue;
+        }
+
+        if (keepApps.count(*ref) == 0) {
+            continue;
+        }
+        it->second.references += 1;
 
         if (info.runtime) {
-            auto runtimeFuzzyRef = package::FuzzyReference::parse(info.runtime.value());
-            if (!runtimeFuzzyRef) {
-                LogW("{}", runtimeFuzzyRef.error());
-                continue;
-            }
-
-            auto runtimeRef = this->repo->clearReferenceLocal(*runtimeFuzzyRef, true);
-            if (!runtimeRef) {
-                LogW("{}", runtimeRef.error());
-                continue;
-            }
-            touchTarget(*runtimeRef, true);
-            scanExtensionsByRef(*runtimeRef);
+            scanDependency(*info.runtime, ref->arch);
         }
-
-        auto baseFuzzyRef = package::FuzzyReference::parse(info.base);
-        if (!baseFuzzyRef) {
-            LogW("{}", baseFuzzyRef.error());
-            continue;
-        }
-
-        auto baseRef = this->repo->clearReferenceLocal(*baseFuzzyRef, true);
-        if (!baseRef) {
-            LogW("{}", baseRef.error());
-            continue;
-        }
-        touchTarget(*baseRef, true);
-        scanExtensionsByRef(*baseRef);
-        scanExtensionsByInfo(info);
+        scanDependency(info.base, ref->arch);
+        scanExtensionsByInfo(info, ref->arch);
     }
 
-    std::vector<api::types::v1::RepositoryCacheLayersItem> reserved;
+    // A shared base or runtime needs one extension scan from the same snapshot.
+    for (const auto &ref : extensionOwners) {
+        const auto &layers = target.at(ref).layers;
+        const auto primary = repo::findPrimaryModule(layers.begin(), layers.end());
+        if (primary != layers.end()) {
+            scanExtensionsByInfo(primary->info, ref.arch);
+        }
+    }
+
     for (const auto &[ref, pruneTarget] : target) {
-        std::optional<api::types::v1::RepositoryCacheLayersItem> item;
-        if (pruneTarget.layerItem) {
-            item = pruneTarget.layerItem;
-        } else {
-            auto layerItem = this->repo->getLayerItem(ref);
-            if (!layerItem) {
-                LogW("{}", layerItem.error());
-                continue;
-            }
-            item = std::move(layerItem).value();
+        const auto mainLayer =
+          repo::findPrimaryModule(pruneTarget.layers.begin(), pruneTarget.layers.end());
+        if (mainLayer == pruneTarget.layers.end()) {
+            continue;
         }
-
-        if (pruneTarget.references == 0) {
-            auto res = uninstallRef(ref);
-            if (!res) {
-                LogW("{}", res.error());
-                continue;
-            }
-            removed.emplace_back(item->info);
-        } else {
+        if (pruneTarget.references != 0) {
             // all modules should be handled
-            for (const auto &module : this->repo->getModuleList(ref)) {
-                auto layerItem = this->repo->getLayerItem(ref, module);
-                if (!layerItem) {
-                    LogW("{}", layerItem.error());
-                    continue;
-                }
-                reserved.emplace_back(std::move(*layerItem));
+            for (const auto &layer : pruneTarget.layers) {
+                reserveLayer(layer, reserved);
             }
+            continue;
         }
-    }
 
-    if (!target.empty()) {
-        auto mergeRet = this->repo->mergeModules();
-        if (!mergeRet.has_value()) {
-            LogE("merge modules failed: {}", mergeRet.error());
+        auto res = uninstallRefLocked(ref, std::nullopt, *running);
+        if (!res) {
+            LogW("{}", res.error());
+            reserveRefLayers(*this->repo, ref, reserved);
+            continue;
         }
+        if (!*res) {
+            reserveRefLayers(*this->repo, ref, reserved);
+        }
+        removed.emplace_back(mainLayer->info);
     }
 
     auto pruneRet = this->repo->clean(reserved);
@@ -1970,24 +1688,15 @@ auto PackageManager::InitRunContext(const QString &runContextCfg,
     });
 }
 
-// no-op for now
-utils::error::Result<void> PackageManager::tryGenerateCache(const package::Reference &ref) noexcept
+utils::error::Result<void> PackageManager::removeCache(const LayerItem &item) noexcept
 {
-    LINGLONG_TRACE("try to generate cache for " + ref.toString());
+    LINGLONG_TRACE("remove the cache of " + item.commit);
 
-    return LINGLONG_OK;
-}
-
-utils::error::Result<void> PackageManager::removeCache(const package::Reference &ref) noexcept
-{
-    LINGLONG_TRACE("remove the cache of " + ref.toString());
-
-    auto layerItem = this->repo->getLayerItem(ref);
-    if (!layerItem) {
-        return LINGLONG_ERR(layerItem);
+    if (item.info.packageInfoV2Module != "binary" && item.info.packageInfoV2Module != "runtime") {
+        return LINGLONG_OK;
     }
 
-    const auto appCache = std::filesystem::path(LINGLONG_ROOT) / "cache" / layerItem->commit;
+    const auto appCache = std::filesystem::path(LINGLONG_ROOT) / "cache" / item.commit;
     std::error_code ec;
     std::filesystem::remove_all(appCache, ec);
     if (ec) {
@@ -2032,7 +1741,7 @@ utils::error::Result<void> PackageManager::initRunContext(const std::string &run
         return LINGLONG_ERR("container id mismatch");
     }
 
-    auto targetItem = ctx.getCachedTargetItem();
+    auto targetItem = ctx.getTargetPrimaryItem();
     if (!targetItem) {
         return LINGLONG_ERR("failed to get cached target item", targetItem);
     }
@@ -2090,15 +1799,10 @@ PackageManager::executeInstallHooks(const std::filesystem::path &packageFile) no
     return LINGLONG_OK;
 }
 
-utils::error::Result<void>
-PackageManager::executePostInstallHooks(const package::Reference &ref) noexcept
+utils::error::Result<void> PackageManager::executePostInstallHooks(
+  const package::Reference &ref, const std::string &module) noexcept
 {
-    LINGLONG_TRACE("execute post install hooks for: " + ref.toString());
-
-    auto layerDir = this->repo->getMergedModuleDir(ref, true);
-    if (!layerDir) {
-        return LINGLONG_ERR(layerDir);
-    }
+    LINGLONG_TRACE("execute post install hooks for: " + ref.toString() + "/" + module);
 
     utils::InstallHookManager installHookManager;
     auto ret = installHookManager.parseInstallHooks();
@@ -2106,12 +1810,11 @@ PackageManager::executePostInstallHooks(const package::Reference &ref) noexcept
         return LINGLONG_ERR(ret);
     }
 
-    ret = installHookManager.executePostInstallHooks(ref.id, layerDir->path());
-    if (!ret) {
-        return LINGLONG_ERR(ret);
+    auto dir = repo->getLayerDir(ref, module);
+    if (!dir) {
+        return LINGLONG_ERR(dir);
     }
-
-    return LINGLONG_OK;
+    return installHookManager.executePostInstallHooks(ref.id, dir->path());
 }
 
 utils::error::Result<void>
@@ -2137,18 +1840,20 @@ PackageManager::executePostUninstallHooks(const package::Reference &ref) noexcep
 QVariantMap PackageManager::runActionOnTaskQueue(std::shared_ptr<Action> action,
                                                  const CallerContext &ctx)
 {
-    // prepare is run within the DBus calling context or the async polkit callback context.
-    // doAction is run within the PM's packages task queue context.
-    // state consistency cannot be assumed between prepare and doAction.
-    // For now, DBus calling context runs on the application's main event loop,
-    // and PM's packages task runs on a temporary work thread.
+    // prepare runs on the main thread and must not access local repository data.
+    // Repository checks and changes belong to doAction on the serial task queue.
     auto prepared = action->prepare();
     if (!prepared) {
         return toDBusReply(prepared);
     }
 
     auto taskRet = tasks.addPackageTask(
-      [action](Task &task) {
+      [this, action](Task &task) {
+          auto loaded = repo->reloadCache();
+          if (!loaded) {
+              task.reportError(std::move(loaded).error());
+              return;
+          }
           auto res = action->doAction(dynamic_cast<PackageTask &>(task));
           if (!res) {
               LogE("action {} failed: {}", action->getTaskName(), res.error());

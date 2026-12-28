@@ -6,7 +6,9 @@
 
 #include "linglong/common/error.h"
 #include "linglong/utils/error/error.h"
+#include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
+#include "linglong/utils/unique_fd.h"
 
 #include <cerrno>
 #include <cstddef>
@@ -71,17 +73,9 @@ linglong::utils::error::Result<std::string> readFile(const std::filesystem::path
     return buffer.str();
 }
 
-linglong::utils::error::Result<void> writeFile(const std::filesystem::path &filepath,
-                                               const std::string &content)
+linglong::utils::error::Result<void> writeAll(int fd, std::string_view content) noexcept
 {
-    LINGLONG_TRACE(fmt::format("write file {}", filepath));
-
-    int fd = ::open(filepath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-    if (fd == -1) {
-        const auto err = errno;
-        return LINGLONG_ERR(
-          fmt::format("failed to open file {}: {}", filepath, common::error::errorString(err)));
-    }
+    LINGLONG_TRACE("write all bytes");
 
     std::size_t offset = 0;
     while (offset < content.size()) {
@@ -90,23 +84,111 @@ linglong::utils::error::Result<void> writeFile(const std::filesystem::path &file
             if (errno == EINTR) {
                 continue;
             }
-
-            const auto err = errno;
-            ::close(fd);
-            return LINGLONG_ERR(fmt::format("failed to write file {}: {}",
-                                            filepath,
-                                            common::error::errorString(err)));
+            return LINGLONG_ERR(common::error::errorString(errno));
         }
-
         if (written == 0) {
-            ::close(fd);
-            return LINGLONG_ERR(fmt::format("failed to write file {}: short write", filepath));
+            return LINGLONG_ERR("short write");
         }
-
         offset += static_cast<std::size_t>(written);
     }
 
-    if (::close(fd) == -1) {
+    return LINGLONG_OK;
+}
+
+linglong::utils::error::Result<void> fsyncRetry(int fd) noexcept
+{
+    LINGLONG_TRACE("sync file descriptor");
+
+    while (::fsync(fd) == -1) {
+        if (errno == EINTR) {
+            continue;
+        }
+        return LINGLONG_ERR("failed to sync file descriptor",
+                            std::error_code(errno, std::generic_category()));
+    }
+    return LINGLONG_OK;
+}
+
+linglong::utils::error::Result<void> syncDirectory(const std::filesystem::path &directory) noexcept
+{
+    LINGLONG_TRACE(fmt::format("sync directory {}", directory));
+
+    utils::fd::UniqueFd fd{ ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+    if (!fd) {
+        return LINGLONG_ERR("failed to open directory for syncing",
+                            std::error_code(errno, std::generic_category()));
+    }
+    return fsyncRetry(fd.get());
+}
+
+linglong::utils::error::Result<void>
+writeFileAtomically(const std::filesystem::path &filepath,
+                    std::string_view content,
+                    std::optional<std::filesystem::perms> permissions) noexcept
+{
+    LINGLONG_TRACE(fmt::format("write file atomically {}", filepath));
+
+    std::error_code ec;
+    auto temporaryTemplate =
+      (filepath.parent_path() / ("." + filepath.filename().string() + ".tmp.XXXXXX")).string();
+    utils::fd::UniqueFd temporaryFD{ ::mkostemp(temporaryTemplate.data(), O_CLOEXEC) };
+    if (!temporaryFD) {
+        return LINGLONG_ERR("failed to create temporary file",
+                            std::error_code(errno, std::generic_category()));
+    }
+
+    const auto temporary = std::filesystem::path(temporaryTemplate);
+    auto cleanup = finally::finally([&temporary]() {
+        std::error_code cleanupError;
+        std::filesystem::remove(temporary, cleanupError);
+    });
+
+    auto written = writeAll(temporaryFD.get(), content);
+    if (!written) {
+        return LINGLONG_ERR(written);
+    }
+    if (permissions && ::fchmod(temporaryFD.get(), static_cast<mode_t>(*permissions)) == -1) {
+        return LINGLONG_ERR("failed to set temporary file permissions",
+                            std::error_code(errno, std::generic_category()));
+    }
+    auto synced = fsyncRetry(temporaryFD.get());
+    if (!synced) {
+        return LINGLONG_ERR(synced);
+    }
+    if (::close(temporaryFD.release()) == -1) {
+        return LINGLONG_ERR("failed to close temporary file",
+                            std::error_code(errno, std::generic_category()));
+    }
+
+    std::filesystem::rename(temporary, filepath, ec);
+    if (ec) {
+        return LINGLONG_ERR(fmt::format("failed to replace {}", filepath), ec);
+    }
+
+    return syncDirectory(filepath.has_parent_path() ? filepath.parent_path() : ".");
+}
+
+linglong::utils::error::Result<void> writeFile(const std::filesystem::path &filepath,
+                                               const std::string &content)
+{
+    LINGLONG_TRACE(fmt::format("write file {}", filepath));
+
+    utils::fd::UniqueFd fd{
+        ::open(filepath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666)
+    };
+    if (!fd) {
+        const auto err = errno;
+        return LINGLONG_ERR(
+          fmt::format("failed to open file {}: {}", filepath, common::error::errorString(err)));
+    }
+
+    auto written = writeAll(fd.get(), content);
+    if (!written) {
+        return LINGLONG_ERR(
+          fmt::format("failed to write file {}: {}", filepath, written.error().message()));
+    }
+
+    if (::close(fd.release()) == -1) {
         const auto err = errno;
         return LINGLONG_ERR(
           fmt::format("failed to close file {}: {}", filepath, common::error::errorString(err)));

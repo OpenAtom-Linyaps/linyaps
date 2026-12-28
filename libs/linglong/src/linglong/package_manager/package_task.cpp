@@ -275,6 +275,17 @@ bool PackageTask::requestInteraction(
         m_interactionResult.reset();
     }
 
+    // Task1 sends integers on D-Bus and codegen sorts enum names, so pin the current numeric
+    // mapping here. Any future enum change that breaks this assertion must be evaluated for
+    // compatibility with peers that decode these integers.
+    using Interaction = api::types::v1::InteractionMessageType;
+    static_assert(
+      static_cast<int>(Interaction::Downgrade) == 0 && static_cast<int>(Interaction::Install) == 1
+      && static_cast<int>(Interaction::Overwrite) == 2
+      && static_cast<int>(Interaction::Uninstall) == 3
+      && static_cast<int>(Interaction::Unknown) == 4 && static_cast<int>(Interaction::Upgrade) == 5
+      && static_cast<int>(Interaction::UseNewChannel) == 6);
+
     Q_EMIT RequestInteraction(interactionId,
                               static_cast<int>(msgType),
                               common::serialize::toQVariantMap(additionalMessage));

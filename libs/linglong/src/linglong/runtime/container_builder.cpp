@@ -314,20 +314,6 @@ auto ContainerBuilder::bundleSuffixFor(ContainerMode mode) -> std::string
     return "";
 }
 
-auto ContainerBuilder::overlayReadOnlyFor(ContainerMode mode) -> bool
-{
-    switch (mode) {
-    case ContainerMode::Init:
-        return false;
-    case ContainerMode::Build:
-        return false;
-    case ContainerMode::Run:
-        return true;
-    }
-
-    return true;
-}
-
 auto ContainerBuilder::appCacheReadOnlyFor(ContainerMode mode) -> bool
 {
     switch (mode) {
@@ -348,7 +334,11 @@ auto ContainerBuilder::createBuildContainer(runtime::RunContext &context,
 {
     LINGLONG_TRACE("create build container");
 
-    auto prepared = this->prepareContainer(context, ContainerMode::Build, options.common);
+    auto prepared = this->prepareContainer(context,
+                                           { .mode = ContainerMode::Build,
+                                             .basePath = options.basePath,
+                                             .runtimePath = options.runtimePath },
+                                           options.common);
     if (!prepared) {
         return LINGLONG_ERR(prepared);
     }
@@ -376,11 +366,12 @@ auto ContainerBuilder::create(const linglong::generator::ContainerCfgBuilder &cf
 }
 
 auto ContainerBuilder::prepareContainer(runtime::RunContext &context,
-                                        ContainerMode mode,
+                                        const LayerMountOptions &mounts,
                                         const CommonContainerOptions &options) noexcept
   -> utils::error::Result<PreparedContainer>
 {
     LINGLONG_TRACE("prepare container");
+    const auto mode = mounts.mode;
 
     auto containerContext = ContainerContext::create(context,
                                                      ContainerContext::CreateOptions{
@@ -398,7 +389,12 @@ auto ContainerBuilder::prepareContainer(runtime::RunContext &context,
         .mode = mode,
     };
 
-    auto res = context.fillContextCfg(prepared.cfgBuilder, prepared.context->getBundleDir());
+    auto res = prepared.context->setupLayerMounts(context, mounts, prepared.cfgBuilder);
+    if (!res) {
+        return LINGLONG_ERR("setup layer mounts", res);
+    }
+
+    res = context.fillContextCfg(prepared.cfgBuilder, prepared.context->getBundleDir());
     if (!res) {
         return LINGLONG_ERR(res);
     }
@@ -469,16 +465,11 @@ auto ContainerBuilder::configureBuildContainer(PreparedContainer &prepared,
 {
     LINGLONG_TRACE("configure build container");
 
-    prepared.cfgBuilder.setBasePath(options.basePath, false)
-      .forwardDefaultEnv()
+    prepared.cfgBuilder.forwardDefaultEnv()
       .appendEnv("LINYAPS_INIT_SKIP_LOCK", "YES")
       .disableUserNamespace()
       .setCapabilities(buildContainerCaps)
       .enableLDConf();
-
-    if (options.runtimePath) {
-        prepared.cfgBuilder.setRuntimePath(*options.runtimePath, false);
-    }
 
     if (!options.startContainerHooks.empty()) {
         prepared.cfgBuilder.setStartContainerHooks(options.startContainerHooks);
@@ -659,19 +650,10 @@ auto ContainerBuilder::configureInitContainer(PreparedContainer &prepared) noexc
       .forwardDefaultEnv()
       .appendEnv("LINYAPS_INIT_SKIP_LOCK", "YES");
 
-    if (runContext.getConfig().overlayfs) {
-        auto res = prepared.context->setupOverlayFS(runContext, true);
-        if (!res) {
-            return LINGLONG_ERR("setup overlayfs", res);
-        }
-
-        res = normalizeContainerRootfs(prepared.context->getBundleDir() / "rootfs",
-                                       runContext.getConfig());
-        if (!res) {
-            return LINGLONG_ERR(res);
-        }
-
-        prepared.cfgBuilder.enableOverlayMode(prepared.context->getBundleDir() / "rootfs", false);
+    auto res =
+      normalizeContainerRootfs(prepared.context->getBundleDir() / "rootfs", runContext.getConfig());
+    if (!res) {
+        return LINGLONG_ERR(res);
     }
 
     auto applyRes = runContext.setupCDIDevices(prepared.cfgBuilder);
@@ -688,7 +670,7 @@ auto ContainerBuilder::createInitContainer(runtime::RunContext &context,
 {
     LINGLONG_TRACE("create init container");
 
-    auto prepared = this->prepareContainer(context, ContainerMode::Init, options);
+    auto prepared = this->prepareContainer(context, { .mode = ContainerMode::Init }, options);
     if (!prepared) {
         return LINGLONG_ERR(prepared);
     }
@@ -809,14 +791,6 @@ auto ContainerBuilder::configureRunContainer(PreparedContainer &prepared,
         prepared.context->addSecurityContext(std::move(*securityContext));
     }
 
-    if (runContext.getConfig().overlayfs) {
-        auto res = prepared.context->setupOverlayFS(runContext, false);
-        if (!res) {
-            return LINGLONG_ERR("setup overlayfs", res);
-        }
-        prepared.cfgBuilder.enableOverlayMode(prepared.context->getBundleDir() / "rootfs", true);
-    }
-
     auto applyRes = runContext.setupCDIDevices(prepared.cfgBuilder, false);
     if (!applyRes) {
         return LINGLONG_ERR(applyRes);
@@ -853,7 +827,7 @@ auto ContainerBuilder::createRunContainer(runtime::RunContext &context,
 {
     LINGLONG_TRACE("create run container");
 
-    auto prepared = this->prepareContainer(context, ContainerMode::Run, options.common);
+    auto prepared = this->prepareContainer(context, { .mode = ContainerMode::Run }, options.common);
     if (!prepared) {
         return LINGLONG_ERR(prepared);
     }

@@ -33,6 +33,10 @@ using nlohmann::json;
 */
 struct PackageManager1Package {
 /**
+* architecture of the selected package
+*/
+std::optional<std::string> arch;
+/**
 * channel of package manager
 */
 std::optional<std::string> channel;

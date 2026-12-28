@@ -15,6 +15,12 @@ ll\-cli\-install - 安装应用程序或运行时
 
 `ll-cli install` 命令用来安装如意玲珑应用。该命令支持通过应用名、.layer 文件或 .uab 文件安装应用程序或运行时。
 
+按名称安装时，省略渠道只会查找 `main`。例如，`ll-cli install org.example.App` 等价于 `ll-cli install main:org.example.App`。从文件安装时使用包内声明的渠道。
+
+安装其他渠道的同一应用会请求确认切换渠道，无论目标版本高低。确认后，新渠道的应用将替换当前应用，后续更新也将使用新渠道。使用 `-y` 会自动确认切换。
+
+补装模块也默认使用 `main`。如果已安装的应用来自 `beta`，请使用 `ll-cli install beta:org.example.App --module=develop`。补装模块不会切换应用渠道。
+
 ## OPTIONS
 
 **-h, --help**

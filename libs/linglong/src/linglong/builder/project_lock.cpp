@@ -6,6 +6,7 @@
 #include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/builder/source_cache.h"
 #include "linglong/builder/source_fetcher.h"
+#include "linglong/common/constants.h"
 #include "linglong/package/architecture.h"
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/package/reference.h"
@@ -328,6 +329,14 @@ auto lockedDependencyReference(const LockedDependency &entry) noexcept
     }
     if (!locked->channel || !locked->version) {
         return LINGLONG_ERR("locked dependency must contain channel, ID and exact version; "
+                            "run ll-builder update-lockfile");
+    }
+    auto requested = package::FuzzyReference::parse(entry.requested);
+    if (!requested) {
+        return LINGLONG_ERR(requested);
+    }
+    if (locked->channel != requested->channel.value_or(common::default_channel)) {
+        return LINGLONG_ERR("locked dependency channel differs from declaration; "
                             "run ll-builder update-lockfile");
     }
     auto version = package::Version::parse(*locked->version);

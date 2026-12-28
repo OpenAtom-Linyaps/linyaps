@@ -21,15 +21,20 @@
 
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace fs = std::filesystem;
 
 namespace {
 
+using linglong::generator::ContainerCfgBuilder;
+using linglong::package::Reference;
 using linglong::runtime::Container;
 using linglong::runtime::ContainerContext;
+using linglong::runtime::ContainerMode;
 using linglong::runtime::RunContext;
 using linglong::utils::EnvironmentVariableGuard;
 
@@ -37,14 +42,26 @@ class DummyRepo : public linglong::repo::OSTreeRepo
 {
 public:
     DummyRepo(const fs::path &path)
-        : linglong::repo::OSTreeRepo(path,
-                                     linglong::api::types::v1::RepoConfigV2{
-                                       .defaultRepo = "",
-                                       .repos = {},
-                                       .version = 2,
-                                     })
+        : linglong::repo::OSTreeRepo(path)
+        , fixtureCache(path / "states.json")
     {
     }
+
+    void initialize()
+    {
+        ASSERT_TRUE(
+          fixtureCache.initialize({ .defaultRepo = "local", .repos = {}, .version = 2 }, {}));
+    }
+
+    void addLayer(const linglong::repo::LayerItem &item)
+    {
+        ASSERT_TRUE(fixtureCache.addLayerItem(item));
+        ASSERT_TRUE(fixtureCache.commit());
+        ASSERT_TRUE(loadCache());
+    }
+
+private:
+    linglong::repo::RepoCache fixtureCache;
 };
 
 class ContainerTestRunContext final : public RunContext
@@ -89,7 +106,30 @@ protected:
         env_guard =
           std::make_unique<EnvironmentVariableGuard>("XDG_RUNTIME_DIR", temp_dir->path().string());
         repo = std::make_unique<DummyRepo>(temp_dir->path());
+        ASSERT_NO_FATAL_FAILURE(repo->initialize());
         context = std::make_unique<ContainerTestRunContext>(*repo);
+    }
+
+    fs::path addModule(const std::string &kind,
+                       const std::string &module = "binary",
+                       std::string id = {},
+                       const std::string &channel = "stable")
+    {
+        if (id.empty()) {
+            id = "org.test." + kind;
+        }
+        linglong::repo::LayerItem item{ .state = linglong::repo::LayerState::Ready };
+        item.info.channel = channel;
+        item.info.version = "1.0.0";
+        item.info.arch = { "x86_64" };
+        item.info.kind = kind;
+        item.info.id = id;
+        item.info.packageInfoV2Module = module;
+        item.commit = channel + "-" + id + "-" + module;
+        repo->addLayer(item);
+        const auto files = temp_dir->path() / "layers" / item.commit / "files";
+        fs::create_directories(files);
+        return files;
     }
 
     std::unique_ptr<TempDir> temp_dir;
@@ -120,6 +160,247 @@ TEST_F(ContainerTest, CreateWithAppCacheCreatesCacheDirectory)
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ((*result)->getContainerCache(), cache);
     EXPECT_TRUE(fs::is_directory(cache));
+}
+
+TEST_F(ContainerTest, SingleBaseModuleStillRequiresRootfsCache)
+{
+    const auto path = addModule("base");
+    const auto ref = Reference::parse("stable:org.test.base/1.0.0/x86_64");
+    ASSERT_TRUE(ref);
+    ASSERT_TRUE(context->resolve(*ref));
+    for (auto mode : { ContainerMode::Init, ContainerMode::Run }) {
+        auto ctx = ContainerContext::create(*context, { .bundleSuffix = "-single" });
+        ASSERT_TRUE(ctx);
+        ContainerCfgBuilder builder;
+        builder.setAppId(ref->id).setBundlePath((*ctx)->getBundleDir());
+        auto result = (*ctx)->setupLayerMounts(*context, { .mode = mode }, builder);
+        ASSERT_FALSE(result);
+        EXPECT_THAT(result.error().message(), ::testing::HasSubstr("app cache is empty"));
+    }
+    EXPECT_TRUE(fs::is_directory(path));
+}
+
+TEST_F(ContainerTest, BuildUsesExplicitBaseAndOnlyTheCurrentWritableOutput)
+{
+    addModule("base");
+    addModule("base", "develop");
+    const auto base = temp_dir->path() / "builder-base";
+    fs::create_directory(base);
+    linglong::api::types::v1::BuilderProject project;
+    project.version = "1";
+    project.package.id = "org.test.project";
+    project.package.version = "1.0.0.0";
+    project.base = "stable:org.test.base/1.0.0";
+    const linglong::api::types::v1::BuilderProjectLock lock{
+        .dependencies = { { *project.base,
+                            { { "binary", "develop" }, "stable:org.test.base/1.0.0/x86_64" },
+                            "base" } },
+        .sources = {},
+        .version = 1
+    };
+
+    struct Target
+    {
+        std::string kind;
+        fs::path destination;
+        bool overrideRuntime = false;
+    };
+
+    const std::vector<Target> targets{
+        { "app", ContainerCfgBuilder::appMountPoint(project.package.id) },
+        { "extension", ContainerCfgBuilder::extensionMountPoint(project.package.id) },
+        { "runtime", "/runtime" },
+        { "runtime", "/runtime", true },
+    };
+    for (const auto &[kind, destination, overrideRuntime] : targets) {
+        SCOPED_TRACE(kind);
+        project.package.kind = kind;
+        const auto output = temp_dir->path() / kind;
+        fs::create_directory(output);
+        auto resolved = context->resolve(project, output, lock);
+        ASSERT_TRUE(resolved) << resolved.error().message();
+        if (kind == "extension") {
+            // Project resolution currently has no extension dependencies. Supply both a
+            // same-ID layer and an unrelated dependency to exercise mount selection.
+            auto &extensions = const_cast<std::list<linglong::runtime::ResolvedLayer> &>(
+              context->getExtensionLayers());
+            for (const auto &id : { project.package.id, std::string("org.test.other") }) {
+                addModule("extension", "binary", id);
+                auto ref = Reference::parse("stable:" + id + "/1.0.0/x86_64");
+                ASSERT_TRUE(ref);
+                auto layer = linglong::runtime::ResolvedLayer::create(*ref, *repo);
+                ASSERT_TRUE(layer);
+                extensions.push_back(std::move(*layer));
+            }
+        }
+        auto ctx = ContainerContext::create(*context, { .bundleSuffix = "-build" });
+        ASSERT_TRUE(ctx);
+        ContainerCfgBuilder builder;
+        builder.setAppId(project.package.id).setBundlePath((*ctx)->getBundleDir());
+        linglong::runtime::LayerMountOptions options{ .mode = ContainerMode::Build,
+                                                      .basePath = base };
+        if (overrideRuntime) {
+            options.runtimePath = temp_dir->path() / "runtime-overlay";
+            fs::create_directory(*options.runtimePath);
+        }
+        ASSERT_TRUE((*ctx)->setupLayerMounts(*context, options, builder));
+        ASSERT_TRUE(builder.build());
+        const auto &cfg = builder.getConfig();
+        ASSERT_TRUE(cfg.root);
+        EXPECT_EQ(cfg.root->path, base);
+        ASSERT_TRUE(cfg.mounts);
+        int outputs = 0;
+        int dependencies = 0;
+        for (const auto &mount : *cfg.mounts) {
+            if (mount.destination == ContainerCfgBuilder::extensionMountPoint("org.test.other")) {
+                ++dependencies;
+                ASSERT_TRUE(mount.options);
+                EXPECT_THAT(*mount.options, ::testing::Contains("ro"));
+            }
+            if (mount.destination == destination
+                || (mount.source && fs::path(*mount.source).parent_path() == temp_dir->path())) {
+                ++outputs;
+                ASSERT_TRUE(mount.source);
+                EXPECT_EQ(mount.source.value(), options.runtimePath.value_or(output));
+                EXPECT_EQ(mount.destination, destination);
+                ASSERT_TRUE(mount.options);
+                EXPECT_THAT(*mount.options, ::testing::Not(::testing::Contains("ro")));
+            }
+        }
+        EXPECT_EQ(outputs, 1);
+        EXPECT_EQ(dependencies, kind == "extension" ? 1 : 0);
+    }
+}
+
+TEST_F(ContainerTest, ModuleMountsLiveUntilContainerCleanup)
+{
+    addModule("base", "binary", {}, "main");
+    const auto runtime = addModule("runtime", "binary", {}, "main");
+    for (const auto &kind : { "app", "extension" }) {
+        const auto *channel = std::string_view(kind) == "app" ? "stable" : "main";
+        std::ofstream(addModule(kind, "binary", {}, channel) / "same") << kind;
+        auto extra = addModule(kind, "develop", {}, channel);
+        std::ofstream(extra / "same") << "extra";
+        std::ofstream(extra / "other") << "secondary";
+    }
+    const auto ref = Reference::parse("stable:org.test.app/1.0.0/x86_64");
+    ASSERT_TRUE(ref);
+    linglong::runtime::ResolveOptions opts;
+    opts.baseRef = "org.test.base";
+    opts.runtimeRef = "org.test.runtime";
+    opts.extensionRefs = { "org.test.extension" };
+    auto resolved = context->resolve(*ref, opts);
+    ASSERT_TRUE(resolved) << resolved.error().message();
+    ASSERT_EQ(context->getExtensionLayers().size(), 1);
+    EXPECT_EQ(context->getExtensionLayers().front().getReference().channel, "main");
+    ASSERT_TRUE(context->getRuntimeLayer());
+    EXPECT_EQ(context->getRuntimeLayer()->getReference().channel, "main");
+    ASSERT_TRUE(context->getBaseLayer());
+    EXPECT_EQ(context->getBaseLayer()->getReference().channel, "main");
+
+    fs::path appPath;
+    fs::path extensionPath;
+    {
+        const auto cache = temp_dir->path() / "cache";
+        fs::create_directories(cache / "overlay/upperdir");
+        auto ctx =
+          ContainerContext::create(*context, { .bundleSuffix = "-modules", .appCache = cache });
+        ASSERT_TRUE(ctx);
+        ContainerCfgBuilder builder;
+        builder.setAppId(ref->id).setBundlePath((*ctx)->getBundleDir());
+        auto mounted = (*ctx)->setupLayerMounts(*context, { .mode = ContainerMode::Run }, builder);
+        if (!mounted) {
+            GTEST_SKIP() << mounted.error().message();
+        }
+        ASSERT_TRUE(builder.build());
+        ASSERT_TRUE(builder.getConfig().root);
+        EXPECT_EQ(builder.getConfig().root->path, (*ctx)->getBundleDir() / "rootfs");
+        const auto &mounts = builder.getConfig().mounts;
+        ASSERT_TRUE(mounts);
+        std::map<fs::path, fs::path> sources;
+        for (const auto &mount : *mounts) {
+            if (mount.source) {
+                sources[mount.destination] = *mount.source;
+            }
+        }
+        EXPECT_EQ(sources["/runtime"], runtime);
+        appPath = sources[ContainerCfgBuilder::appMountPoint(ref->id)];
+        extensionPath = sources[ContainerCfgBuilder::extensionMountPoint("org.test.extension")];
+        ASSERT_FALSE(appPath.empty());
+        ASSERT_FALSE(extensionPath.empty());
+        EXPECT_NE(appPath, extensionPath);
+        std::string contents;
+        std::ifstream(appPath / "same") >> contents;
+        EXPECT_EQ(contents, "app");
+        std::ifstream(extensionPath / "same") >> contents;
+        EXPECT_EQ(contents, "extension");
+        EXPECT_TRUE(fs::exists(appPath / "other"));
+        EXPECT_TRUE(fs::exists(extensionPath / "other"));
+    }
+    EXPECT_FALSE(fs::exists(appPath / "same"));
+    EXPECT_FALSE(fs::exists(extensionPath / "same"));
+}
+
+TEST_F(ContainerTest, RunRootfsUsesInitCacheAboveAllBaseModulesAndIsolatesWrites)
+{
+    const auto cache = temp_dir->path() / "cache";
+    const auto main = addModule("base");
+    const auto extra = addModule("base", "develop");
+    auto ref = Reference::parse("stable:org.test.base/1.0.0/x86_64");
+    ASSERT_TRUE(ref);
+    ASSERT_TRUE(context->resolve(*ref));
+    std::ofstream(main / "same") << "primary";
+    std::ofstream(extra / "same") << "extra";
+    std::ofstream(extra / "other") << "secondary";
+    {
+        auto init =
+          ContainerContext::create(*context, { .bundleSuffix = "-init", .appCache = cache });
+        ASSERT_TRUE(init);
+        ContainerCfgBuilder builder;
+        builder.setAppId(ref->id).setBundlePath((*init)->getBundleDir());
+        auto mounted =
+          (*init)->setupLayerMounts(*context, { .mode = ContainerMode::Init }, builder);
+        if (!mounted) {
+            GTEST_SKIP() << mounted.error().message();
+        }
+        const auto root = (*init)->getBundleDir() / "rootfs";
+        ASSERT_TRUE(builder.build());
+        ASSERT_TRUE(builder.getConfig().root);
+        EXPECT_EQ(builder.getConfig().root->path, root);
+        EXPECT_EQ(builder.getConfig().root->readonly, false);
+        std::string contents;
+        std::ifstream(root / "same") >> contents;
+        EXPECT_EQ(contents, "primary");
+        EXPECT_TRUE(fs::exists(root / "other"));
+        ASSERT_TRUE(std::ofstream(root / "same") << "init");
+    }
+    const auto cached = cache / "overlay" / "upperdir" / "same";
+    ASSERT_TRUE(fs::exists(cached));
+    {
+        auto run =
+          ContainerContext::create(*context, { .bundleSuffix = "-run", .appCache = cache });
+        ASSERT_TRUE(run);
+        ContainerCfgBuilder builder;
+        builder.setAppId(ref->id).setBundlePath((*run)->getBundleDir());
+        auto mounted = (*run)->setupLayerMounts(*context, { .mode = ContainerMode::Run }, builder);
+        ASSERT_TRUE(mounted) << mounted.error().message();
+        const auto root = (*run)->getBundleDir() / "rootfs";
+        ASSERT_TRUE(builder.build());
+        ASSERT_TRUE(builder.getConfig().root);
+        EXPECT_EQ(builder.getConfig().root->path, root);
+        EXPECT_EQ(builder.getConfig().root->readonly, true);
+        std::string contents;
+        std::ifstream(root / "same") >> contents;
+        EXPECT_EQ(contents, "init");
+        EXPECT_TRUE(fs::exists(root / "other"));
+        ASSERT_TRUE(std::ofstream(root / "same") << "run");
+        EXPECT_TRUE(fs::exists((*run)->getBundleDir() / "overlay" / "upperdir" / "same"));
+    }
+    std::string contents;
+    std::ifstream(cached) >> contents;
+    EXPECT_EQ(contents, "init");
+    std::ifstream(main / "same") >> contents;
+    EXPECT_EQ(contents, "primary");
 }
 
 TEST_F(ContainerTest, GenLdConfWithOverlayWritesIntoRootfs)

@@ -93,6 +93,13 @@ FuzzyReference::FuzzyReference(const std::optional<std::string> &channel,
     }
 }
 
+FuzzyReference FuzzyReference::withFallbackArch(const Architecture &fallback) const noexcept
+{
+    auto query = *this;
+    query.arch = arch.value_or(fallback);
+    return query;
+}
+
 std::string FuzzyReference::toString() const noexcept
 {
     return fmt::format("{}:{}/{}/{}",

@@ -4,70 +4,81 @@
 
 #pragma once
 
-#include "linglong/api/types/v1/RepositoryCacheLayersItem.hpp"
-#include "linglong/package/layer_dir.h"
+#include "linglong/api/types/v1/ExtensionDefine.hpp"
 #include "linglong/package/reference.h"
+#include "linglong/repo/repo_cache.h"
 #include "linglong/utils/error/error.h"
 
-#include <functional>
+#include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
+
+namespace linglong::repo {
+class OSTreeRepo;
+}
 
 namespace linglong::runtime {
 
-class RunContext;
+struct LayerExtensionInfo
+{
+    api::types::v1::ExtensionDefine extensionInfo;
+    std::string forRef;
+};
 
-class RuntimeLayer
+class ResolvedLayer
 {
 public:
-    RuntimeLayer(const RuntimeLayer &) = delete;
-    RuntimeLayer &operator=(const RuntimeLayer &) = delete;
-    RuntimeLayer(RuntimeLayer &&) = default;
-    RuntimeLayer &operator=(RuntimeLayer &&) = default;
+    ResolvedLayer(const ResolvedLayer &) = delete;
+    ResolvedLayer &operator=(const ResolvedLayer &) = delete;
+    ResolvedLayer(ResolvedLayer &&) = default;
+    ResolvedLayer &operator=(ResolvedLayer &&) = default;
 
-    static utils::error::Result<RuntimeLayer> create(package::Reference ref,
-                                                     const RunContext &context);
+    static utils::error::Result<ResolvedLayer>
+    create(package::Reference ref,
+           const repo::OSTreeRepo &repository,
+           const std::optional<std::vector<std::string>> &includeModules = std::nullopt,
+           const std::optional<std::vector<std::string>> &excludeModules = std::nullopt);
 
-    struct ExtensionRuntimeLayerInfo
-    {
-        api::types::v1::ExtensionDefine extensionInfo;
-        std::reference_wrapper<RuntimeLayer> extensionLayer;
-        std::string forRef;
-    };
+    static utils::error::Result<ResolvedLayer>
+    fromView(package::Reference ref,
+             const repo::OSTreeRepo &repository,
+             repo::LayerView view,
+             const std::optional<std::vector<std::string>> &includeModules = std::nullopt,
+             const std::optional<std::vector<std::string>> &excludeModules = std::nullopt);
 
-    utils::error::Result<void>
-    resolveLayer(const std::optional<std::vector<std::string>> &includeModules = std::nullopt,
-                 const std::optional<std::vector<std::string>> &excludeModules = std::nullopt);
+    static utils::error::Result<ResolvedLayer>
+    restore(package::Reference ref,
+            const repo::OSTreeRepo &repository,
+            const std::map<std::string, std::string> &modules);
 
-    [[nodiscard]] const api::types::v1::RepositoryCacheLayersItem &getCachedItem() const noexcept
-    {
-        return cachedItem;
-    }
+    const package::Reference &getReference() const noexcept { return reference; }
 
-    [[nodiscard]] const package::Reference &getReference() const noexcept { return reference; }
+    const repo::LayerItem &getPrimaryItem() const noexcept { return primaryItem; }
 
-    [[nodiscard]] const std::optional<package::LayerDir> &getLayerDir() const noexcept
-    {
-        return layerDir;
-    }
+    const std::vector<std::filesystem::path> &getFilesDirs() const noexcept { return filesDirs; }
 
-    void setExtensionInfo(ExtensionRuntimeLayerInfo info) noexcept { extensionOf = info; }
+    const std::map<std::string, std::string> &getModules() const noexcept { return modules; }
 
-    [[nodiscard]] const std::optional<ExtensionRuntimeLayerInfo> &getExtensionInfo() const noexcept
+    void setExtensionInfo(LayerExtensionInfo info) { extensionOf = std::move(info); }
+
+    const std::optional<LayerExtensionInfo> &getExtensionInfo() const noexcept
     {
         return extensionOf;
     }
 
 private:
-    RuntimeLayer(package::Reference ref, const RunContext &context);
+    ResolvedLayer(package::Reference ref,
+                  repo::LayerItem primary,
+                  std::map<std::string, std::string> selectedModules,
+                  std::vector<std::filesystem::path> directories);
 
     package::Reference reference;
-    const RunContext *runContext{ nullptr };
-    std::optional<package::LayerDir> layerDir;
-    std::optional<package::TempLayerDir> tempLayerDir;
-    api::types::v1::RepositoryCacheLayersItem cachedItem;
-    std::optional<ExtensionRuntimeLayerInfo> extensionOf;
+    repo::LayerItem primaryItem;
+    std::map<std::string, std::string> modules;
+    std::vector<std::filesystem::path> filesDirs;
+    std::optional<LayerExtensionInfo> extensionOf;
 };
 
-}; // namespace linglong::runtime
+} // namespace linglong::runtime

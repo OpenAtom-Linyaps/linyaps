@@ -20,6 +20,7 @@
 #include "linglong/common/serialize/json.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/utils/error/error.h"
+#include "linglong/utils/filelock.h"
 #include "linglong/utils/log/log.h"
 #include "ocppi/cli/CLI.hpp"
 
@@ -32,6 +33,7 @@
 namespace linglong::runtime {
 class ContainerBuilder;
 class RunContext;
+struct ResolveOptions;
 } // namespace linglong::runtime
 
 namespace linglong::generator {
@@ -256,8 +258,6 @@ private:
     static void filterPackageInfosByType(
       std::map<std::string, std::vector<api::types::v1::PackageInfoV2>> &list,
       const std::string &type) noexcept;
-    static void filterPackageInfosByType(std::vector<api::types::v1::PackageInfoDisplay> &list,
-                                         const std::string &type);
     static void filterPackageInfosByVersion(
       std::map<std::string, std::vector<api::types::v1::PackageInfoV2>> &list) noexcept;
     [[nodiscard]] utils::error::Result<std::vector<api::types::v1::CliContainer>>
@@ -276,6 +276,15 @@ private:
     int getLayerDir(const InspectOptions &options);
     int getBundleDir(const InspectOptions &options);
     void detectDrivers();
+    // Caller holds the repository read lock.
+    utils::error::Result<std::unique_ptr<runtime::RunContext>> resolveRunContext(
+      const package::FuzzyReference &fuzzyRef, const runtime::ResolveOptions &options);
+    // Caller holds the repository read lock until the usage record has been written.
+    utils::error::Result<std::optional<utils::filelock::FileLock>>
+    tryRegisterContainer(runtime::RunContext &runContext);
+    int startNewContainer(runtime::RunContext &runContext,
+                          const RunOptions &options,
+                          std::optional<api::types::v1::RuntimeConfigure> runtimeConfig);
     int runResolvedContext(runtime::RunContext &runContext,
                            const RunOptions &options,
                            std::optional<api::types::v1::RuntimeConfigure> runtimeConfig);

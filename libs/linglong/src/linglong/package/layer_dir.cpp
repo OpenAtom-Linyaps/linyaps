@@ -35,27 +35,4 @@ bool LayerDir::valid() const noexcept
     return std::filesystem::exists(this->path_ / "info.json", ec);
 }
 
-TempLayerDir::TempLayerDir(utils::TemporaryDirectory directory)
-    : temporaryDirectory_(std::move(directory))
-    , layerDir_(temporaryDirectory_.path())
-{
-}
-
-TempLayerDir::TempLayerDir(TempLayerDir &&other) noexcept
-    : temporaryDirectory_(std::move(other.temporaryDirectory_))
-    , layerDir_(std::move(other.layerDir_))
-{
-}
-
-TempLayerDir &TempLayerDir::operator=(TempLayerDir &&other) noexcept
-{
-    if (this == &other) {
-        return *this;
-    }
-
-    temporaryDirectory_ = std::move(other.temporaryDirectory_);
-    layerDir_ = std::move(other.layerDir_);
-    return *this;
-}
-
 } // namespace linglong::package

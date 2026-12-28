@@ -8,7 +8,6 @@
 #include "linglong/package/reference.h"
 #include "linglong/package_manager/action.h"
 #include "linglong/repo/ostree_repo.h"
-#include "linglong/utils/transaction.h"
 
 namespace linglong::package {
 class FuzzyReference;
@@ -21,10 +20,6 @@ class Task;
 class PackageUpdateAction : public Action
 {
 public:
-    using RefsToInstall =
-      std::vector<std::pair<package::ReferenceWithRepo,
-                            std::vector<std::pair<std::string, repo::RefMetaData>>>>;
-
     static std::shared_ptr<PackageUpdateAction>
     create(std::vector<api::types::v1::PackageManager1Package> toUpgrade,
            bool depsOnly,
@@ -42,6 +37,8 @@ protected:
     virtual utils::error::Result<void> postUpdate(Task &task);
 
 private:
+    using RefsToInstall = std::vector<RefToInstall>;
+
     PackageUpdateAction(std::vector<api::types::v1::PackageManager1Package> toUpgrade,
                         bool depsOnly,
                         bool noAutoPrune,
@@ -51,28 +48,24 @@ private:
     utils::error::Result<void> updateApp(Task &task,
                                          const api::types::v1::PackageInfoV2 &app,
                                          bool depsOnly);
-    utils::error::Result<void> postUpdateApp(Task &task,
-                                             const package::Reference &localRef,
-                                             const package::ReferenceWithRepo &remoteRef);
-
-    utils::error::Result<void> gatherRefsToUpdate(RefsToInstall &refsToInstall,
-                                                  const package::FuzzyReference &fuzzyRef,
-                                                  std::optional<package::Reference> &local,
-                                                  bool installIfMissing = false);
+    utils::error::Result<std::optional<RefToInstall>>
+    gatherRefToUpdate(const package::FuzzyReference &fuzzyRef,
+                      std::optional<package::Reference> &local,
+                      bool installIfMissing = false);
     utils::error::Result<void> gatherExtensionsToUpdate(RefsToInstall &refsToInstall,
-                                                        const api::types::v1::PackageInfoV2 &info);
+                                                        const api::types::v1::PackageInfoV2 &info,
+                                                        const package::Architecture &arch);
     utils::error::Result<void> gatherDepsToUpdate(RefsToInstall &refsToInstall,
-                                                  const std::string &refStr,
-                                                  const std::string &channel,
+                                                  package::FuzzyReference fuzzyRef,
                                                   bool isExtension = false);
     utils::error::Result<void> gatherAppDepsToUpgrade(RefsToInstall &refsToInstall,
-                                                      const api::types::v1::PackageInfoV2 &info);
+                                                      const api::types::v1::PackageInfoV2 &info,
+                                                      const package::Architecture &arch);
 
     std::vector<api::types::v1::PackageManager1Package> toUpgrade;
     bool depsOnly;
     bool noAutoPrune;
 
-    utils::Transaction transaction;
     bool prepared = false;
     std::vector<api::types::v1::PackageInfoV2> appsToUpgrade;
     uint64_t taskTotalSize;

@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "../mocks/linglong_builder_mock.h"
+#include "common/layer_query_matchers.h"
 #include "common/tempdir.h"
 #include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/builder/linglong_builder.h"
@@ -46,17 +47,19 @@ private:
     std::streambuf *old_;
 };
 
-api::types::v1::PackageInfoV2 makePkg(const std::string &id,
-                                      const std::string &version,
-                                      const std::string &channel = "main")
+repo::LayerItem makeLayer(const std::string &id,
+                          const std::string &version,
+                          const std::string &module = "binary")
 {
-    api::types::v1::PackageInfoV2 pkg;
+    repo::LayerItem item{};
+    auto &pkg = item.info;
     pkg.arch = { "x86_64" };
-    pkg.channel = channel;
+    pkg.channel = "main";
+    pkg.packageInfoV2Module = module;
     pkg.id = id;
     pkg.kind = "app";
     pkg.version = version;
-    return pkg;
+    return item;
 }
 
 api::types::v1::RepoConfigV2 makeRepoConfig()
@@ -76,7 +79,8 @@ std::optional<package::Reference> importLayer(repo::OSTreeRepo &repo,
                                               const std::filesystem::path &workspace,
                                               const std::string &id,
                                               const std::string &version,
-                                              const std::string &module)
+                                              const std::string &module,
+                                              const std::string &kind = "app")
 {
     const auto layerDir = workspace / (id + "-" + module);
     std::filesystem::create_directories(layerDir);
@@ -86,7 +90,7 @@ std::optional<package::Reference> importLayer(repo::OSTreeRepo &repo,
     info.channel = "stable";
     info.command = std::vector<std::string>{ "echo", id };
     info.id = id;
-    info.kind = "app";
+    info.kind = kind;
     info.packageInfoV2Module = module;
     info.version = version;
     std::ofstream(layerDir / "info.json") << nlohmann::json(info).dump();
@@ -110,23 +114,19 @@ class MockRepo : public repo::OSTreeRepo
 {
 public:
     MockRepo(const std::filesystem::path &path)
-        : repo::OSTreeRepo(path, makeConfig())
+        : repo::OSTreeRepo(path)
     {
     }
 
-    MOCK_METHOD(utils::error::Result<std::vector<api::types::v1::PackageInfoV2>>,
-                listLocal,
-                (),
+    MOCK_METHOD(std::vector<repo::LayerItem>,
+                queryLayers,
+                (const repo::LayerQuery &),
                 (override, const, noexcept));
     MOCK_METHOD(std::vector<std::string>,
                 getModuleList,
                 (const package::Reference &ref),
                 (override, const, noexcept));
-    MOCK_METHOD(utils::error::Result<void>, prune, (), (override));
-    MOCK_METHOD(utils::error::Result<void>, mergeModules, (), (override, const, noexcept));
-
-private:
-    static api::types::v1::RepoConfigV2 makeConfig() { return makeRepoConfig(); }
+    MOCK_METHOD(utils::error::Result<void>, prune, (), (override, noexcept));
 };
 
 TEST(BuilderCommands, SetConfigGetConfigRoundTrip)
@@ -145,11 +145,12 @@ TEST(BuilderCommands, CmdListAppPrintsSortedUniqueRefs)
     TempDir dir;
     MockRepo repo(dir.path());
 
-    EXPECT_CALL(repo, listLocal())
-      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{
-        makePkg("org.example.b", "1.0.0.1"),
-        makePkg("org.example.a", "1.0.0.1"),
-        makePkg("org.example.a", "1.0.0.1"),
+    EXPECT_CALL(repo, queryLayers(test::availableLayers()))
+      .WillOnce(Return(std::vector<repo::LayerItem>{
+        makeLayer("org.example.b", "1.0.0.1"),
+        makeLayer("org.example.a", "2.0.0.1"),
+        makeLayer("org.example.a", "1.0.0.1"),
+        makeLayer("org.example.a", "1.0.0.1", "runtime"),
       }));
 
     CaptureStdout capture;
@@ -158,19 +159,46 @@ TEST(BuilderCommands, CmdListAppPrintsSortedUniqueRefs)
 
     EXPECT_EQ(capture.str(),
               "main:org.example.a/1.0.0.1/x86_64\n"
+              "main:org.example.a/2.0.0.1/x86_64\n"
               "main:org.example.b/1.0.0.1/x86_64\n");
 }
 
-TEST(BuilderCommands, CmdListAppReturnsErrorOnListFailure)
+TEST(BuilderCommands, CmdListAppIncludesLegacyRuntimeAndSkipsOrphanModules)
 {
-    LINGLONG_TRACE("cmd list app");
+    TempDir dir;
+    const auto repoDir = dir.path() / "repo";
+    std::filesystem::create_directories(repoDir);
+    auto created = repo::OSTreeRepo::loadOrCreate(repoDir, makeRepoConfig());
+    ASSERT_TRUE(created) << created.error().message();
+    auto repo = std::move(*created);
+
+    const auto sources = dir.path() / "layer-sources";
+    const auto legacy =
+      importLayer(*repo, sources, "org.example.runtime", "1.0.0.1", "runtime", "runtime");
+    ASSERT_TRUE(legacy);
+    const auto orphan = importLayer(*repo, sources, "org.example.app", "2.0.0.1", "binary");
+    ASSERT_TRUE(orphan);
+    ASSERT_TRUE(importLayer(*repo, sources, "org.example.app", "2.0.0.1", "develop"));
+    ASSERT_TRUE(repo->remove(*orphan, { "binary" }, repo::RemoveMode::Immediate));
+    ASSERT_THAT(repo->getModuleList(*orphan), testing::ElementsAre("develop"));
+
+    CaptureStdout capture;
+    ASSERT_TRUE(builder::cmdListApp(*repo));
+    EXPECT_EQ(capture.str(), legacy->toString() + "\n");
+}
+
+TEST(BuilderCommands, CmdListAppPrintsNothingWhenNoLayersAreAvailable)
+{
     TempDir dir;
     MockRepo repo(dir.path());
 
-    EXPECT_CALL(repo, listLocal()).WillOnce(Return(LINGLONG_ERR("list failed")));
+    EXPECT_CALL(repo, queryLayers(test::availableLayers()))
+      .WillOnce(Return(std::vector<repo::LayerItem>{}));
 
+    CaptureStdout capture;
     auto result = linglong::builder::cmdListApp(repo);
-    EXPECT_FALSE(result.has_value());
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    EXPECT_TRUE(capture.str().empty());
 }
 
 TEST(BuilderCommands, CmdRemoveAppWithValidRefRemovesLayerAndClearsModules)
@@ -179,7 +207,7 @@ TEST(BuilderCommands, CmdRemoveAppWithValidRefRemovesLayerAndClearsModules)
     const auto repoDir = dir.path() / "repo";
     std::filesystem::create_directories(repoDir);
 
-    auto created = repo::OSTreeRepo::create(repoDir, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoDir, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto repo = std::move(*created);
 
@@ -201,8 +229,6 @@ TEST(BuilderCommands, CmdRemoveAppSkipsInvalidRef)
 {
     TempDir dir;
     MockRepo repo(dir.path());
-
-    EXPECT_CALL(repo, mergeModules()).WillOnce(Return(utils::error::Result<void>{}));
 
     auto result = linglong::builder::cmdRemoveApp(repo, { "not a valid ref" }, false);
     EXPECT_TRUE(result.has_value());

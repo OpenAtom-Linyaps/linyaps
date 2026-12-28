@@ -144,6 +144,10 @@ RuntimeConfigure MergeRuntimeConfig(const std::vector<RuntimeConfigure> &configs
     RuntimeConfigure result;
 
     for (const auto &config : configs) {
+        if (config.overlayfs) {
+            result.overlayfs = config.overlayfs;
+        }
+
         if (config.disableXdp.has_value()) {
             result.disableXdp = config.disableXdp;
         }

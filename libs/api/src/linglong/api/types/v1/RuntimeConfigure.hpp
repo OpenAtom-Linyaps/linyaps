@@ -52,6 +52,10 @@ std::optional<std::map<std::string, std::string>> env;
 std::optional<std::map<std::string, std::vector<ExtensionDefine>>> extDefs;
 std::optional<std::map<std::string, RuntimeConfigure>> instances;
 std::optional<std::vector<Mount>> mounts;
+/**
+* Preferred OverlayFS backend (auto, kernel or fuse). Defaults to auto.
+*/
+std::optional<std::string> overlayfs;
 };
 }
 }

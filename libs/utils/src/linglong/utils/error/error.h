@@ -46,11 +46,12 @@ enum class ErrorCode : int {
     AppUninstallNotFoundFromLocal = 2102, // 本地不存在对应应用
     AppUninstallAppIsRunning = 2103,      // 卸载的app正在运行
     LayerCompatibilityError = 2104,       // 找不到兼容的layer
-    AppUninstallMultipleVersions = 2105,
+    AmbiguousReference = 2105,
     AppUninstallBaseOrRuntime = 2106,
     /* 升级 */
-    AppUpgradeFailed = 2201,        // 升级失败
-    AppUpgradeLocalNotFound = 2202, // 本地不存在对应应用
+    AppUpgradeFailed = 2201,         // 升级失败
+    AppUpgradeLocalNotFound = 2202,  // 本地不存在对应应用
+    AppUpgradeTargetMismatch = 2203, // 请求的渠道或版本与当前应用不一致
     /* 网络 */
     NetworkError = 3001, // 网络错误
 

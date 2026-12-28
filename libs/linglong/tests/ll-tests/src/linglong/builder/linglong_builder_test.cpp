@@ -859,11 +859,12 @@ using SignInPtr = std::unique_ptr<sign_in_200_response_t, decltype(&sign_in_200_
 class BuilderPushRepoMock : public linglong::repo::OSTreeRepo
 {
 public:
-    BuilderPushRepoMock(const std::filesystem::path &path,
-                        linglong::api::types::v1::RepoConfigV2 config)
-        : linglong::repo::OSTreeRepo(path, std::move(config))
+    explicit BuilderPushRepoMock(const std::filesystem::path &path)
+        : linglong::repo::OSTreeRepo(path)
     {
     }
+
+    using OSTreeRepo::createNew;
 
     MOCK_METHOD(linglong::utils::error::Result<linglong::package::LayerDir>,
                 getLayerDir,
@@ -1068,7 +1069,8 @@ TEST(LinglongBuilder, PushResolvesAliasAndPassesCanonicalRepoName)
 {
     TempDir workingDir;
     TempDir repoDir;
-    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    BuilderPushRepoMock mockRepo(repoDir.path());
+    ASSERT_TRUE(mockRepo.createNew(makeBuilderPushRepoConfig()));
     auto project = makeProjectForBuilderBehavior();
     auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
     ASSERT_TRUE(ociCLI);
@@ -1096,7 +1098,8 @@ TEST(LinglongBuilder, PushResolvesUnaliasedRepoByName)
 {
     TempDir workingDir;
     TempDir repoDir;
-    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    BuilderPushRepoMock mockRepo(repoDir.path());
+    ASSERT_TRUE(mockRepo.createNew(makeBuilderPushRepoConfig()));
     auto project = makeProjectForBuilderBehavior();
     auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
     ASSERT_TRUE(ociCLI);
@@ -1124,7 +1127,8 @@ TEST(LinglongBuilder, PushRejectsCanonicalNameWhenRepoHasAlias)
 {
     TempDir workingDir;
     TempDir repoDir;
-    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    BuilderPushRepoMock mockRepo(repoDir.path());
+    ASSERT_TRUE(mockRepo.createNew(makeBuilderPushRepoConfig()));
     auto project = makeProjectForBuilderBehavior();
     auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
     ASSERT_TRUE(ociCLI);
@@ -1148,7 +1152,8 @@ TEST(LinglongBuilder, PushWithExplicitRepoUrlSkipsConfigLookup)
 {
     TempDir workingDir;
     TempDir repoDir;
-    BuilderPushRepoMock mockRepo(repoDir.path(), makeBuilderPushRepoConfig());
+    BuilderPushRepoMock mockRepo(repoDir.path());
+    ASSERT_TRUE(mockRepo.createNew(makeBuilderPushRepoConfig()));
     auto project = makeProjectForBuilderBehavior();
     auto ociCLI = ocppi::cli::crun::Crun::New("/bin/false");
     ASSERT_TRUE(ociCLI);
@@ -1199,7 +1204,7 @@ TEST(LinglongBuilder, ImportLayerRejectsMissingPath)
     TempDir workingDir;
     auto repoRoot = workingDir.path() / "repo";
     ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
-    auto created = linglong::repo::OSTreeRepo::create(
+    auto created = linglong::repo::OSTreeRepo::loadOrCreate(
       repoRoot,
       linglong::api::types::v1::RepoConfigV2{
         .defaultRepo = "stable",
@@ -1220,7 +1225,7 @@ TEST(LinglongBuilder, ImportLayerRejectsDirectoryWithoutInfo)
     TempDir workingDir;
     auto repoRoot = workingDir.path() / "repo";
     ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
-    auto created = linglong::repo::OSTreeRepo::create(
+    auto created = linglong::repo::OSTreeRepo::loadOrCreate(
       repoRoot,
       linglong::api::types::v1::RepoConfigV2{
         .defaultRepo = "stable",
@@ -1244,7 +1249,7 @@ TEST(LinglongBuilder, ImportLayerImportsValidDirectory)
     TempDir workingDir;
     auto repoRoot = workingDir.path() / "repo";
     ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
-    auto created = linglong::repo::OSTreeRepo::create(
+    auto created = linglong::repo::OSTreeRepo::loadOrCreate(
       repoRoot,
       linglong::api::types::v1::RepoConfigV2{
         .defaultRepo = "stable",
@@ -1283,15 +1288,16 @@ TEST(LinglongBuilder, ProcessProjectLockGenerateAndUpdateFetchGitSourceAndRecord
     TempDir workingDir;
     const auto repoRoot = workingDir.path() / "repo";
     ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
-    auto created = linglong::repo::OSTreeRepo::create(repoRoot,
-                                                      linglong::api::types::v1::RepoConfigV2{
-                                                        .defaultRepo = "stable",
-                                                        .repos = { linglong::api::types::v1::Repo{
-                                                          .name = "stable",
-                                                          .url = "file:///nonexistent",
-                                                        } },
-                                                        .version = 2,
-                                                      });
+    auto created =
+      linglong::repo::OSTreeRepo::loadOrCreate(repoRoot,
+                                               linglong::api::types::v1::RepoConfigV2{
+                                                 .defaultRepo = "stable",
+                                                 .repos = { linglong::api::types::v1::Repo{
+                                                   .name = "stable",
+                                                   .url = "file:///nonexistent",
+                                                 } },
+                                                 .version = 2,
+                                               });
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto repo = std::move(*created);
 

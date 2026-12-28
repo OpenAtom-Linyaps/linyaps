@@ -5,6 +5,7 @@
 #pragma once
 
 #include "linglong/utils/error/error.h"
+#include "linglong/utils/temporary_directory.h"
 
 #include <filesystem>
 #include <optional>
@@ -33,6 +34,10 @@ public:
               OverlayMode mode,
               std::string fuseOverlayfsCommand = "fuse-overlayfs");
     ~OverlayFS();
+
+    static auto resolveMode(OverlayMode mode,
+                            const std::string &fuseCommand = "fuse-overlayfs") noexcept
+      -> error::Result<OverlayMode>;
 
     bool mount();
     void unmount();
@@ -63,6 +68,7 @@ private:
     bool mounted_;
     OverlayMode mode_;
     std::string fuseOverlayfsCommand_;
+    std::optional<TemporaryDirectory> fuseScratch_;
 };
 
 } // namespace linglong::utils

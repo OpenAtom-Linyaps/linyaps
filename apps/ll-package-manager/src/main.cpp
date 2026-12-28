@@ -10,7 +10,6 @@
 #include "linglong/common/global/initialize.h"
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/repo/config.h"
-#include "linglong/repo/migrate.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/file.h"
@@ -76,7 +75,7 @@ auto parseCommandLine(int argc, char *argv[], CommandLineOptions &options) -> in
     return 0;
 }
 
-auto createRepoForDaemon(bool migrateRepo)
+auto createRepoForDaemon()
   -> linglong::utils::error::Result<std::unique_ptr<linglong::repo::OSTreeRepo>>
 {
     LINGLONG_TRACE("create repo for daemon");
@@ -94,16 +93,9 @@ auto createRepoForDaemon(bool migrateRepo)
         return LINGLONG_ERR("failed to create repository directory", std::move(res));
     }
 
-    if (migrateRepo) {
-        auto ret = linglong::repo::tryMigrate(LINGLONG_ROOT, *config);
-        if (ret == linglong::repo::MigrateResult::Failed) {
-            return LINGLONG_ERR("failed to migrate repository");
-        }
-    }
-
-    auto repo = linglong::repo::OSTreeRepo::create(repoRoot, *config);
+    auto repo = linglong::repo::OSTreeRepo::loadOrCreate(repoRoot, *config);
     if (!repo) {
-        return LINGLONG_ERR("failed to create repo", std::move(repo));
+        return LINGLONG_ERR("failed to load or create repo", std::move(repo));
     }
 
     auto repoInstance = std::move(repo).value();
@@ -131,7 +123,7 @@ auto runDaemonMode(ocppi::cli::CLI &cli, const CommandLineOptions &options) -> i
 {
     LINGLONG_TRACE("run daemon mode");
 
-    auto repo = createRepoForDaemon(!options.noDBus);
+    auto repo = createRepoForDaemon();
     if (!repo) {
         LogE("{}", repo.error());
         return -1;

@@ -13,7 +13,7 @@
 #include "linglong/api/types/v1/PackageInfoV2.hpp"
 #include "linglong/api/types/v1/Repo.hpp"
 #include "linglong/api/types/v1/RepositoryCacheLayersItem.hpp"
-#include "linglong/api/types/v1/RepositoryCacheMergedItem.hpp"
+#include "linglong/common/constants.h"
 #include "linglong/common/error.h"
 #include "linglong/common/formatter.h"
 #include "linglong/common/gkeyfile_wrapper.h"
@@ -25,6 +25,8 @@
 #include "linglong/package_manager/package_task.h"
 #include "linglong/repo/config.h"
 #include "linglong/repo/http2.h"
+#include "linglong/repo/layer_utils.h"
+#include "linglong/repo/migrate.h"
 #include "linglong/utils/cmd.h"
 #include "linglong/utils/env.h"
 #include "linglong/utils/error/error.h"
@@ -35,13 +37,13 @@
 #include "linglong/utils/serialize/packageinfo_handler.h"
 #include "linglong/utils/temporary_directory.h"
 #include "linglong/utils/transaction.h"
+#include "linglong/utils/unique_fd.h"
 
 #include <gio/gio.h>
 #include <glib.h>
 #include <nlohmann/json.hpp>
 #include <ostree-repo.h>
 
-#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
@@ -63,11 +65,12 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -88,12 +91,6 @@ struct ostreeUserData
     service::Task *taskContext{ nullptr };
 
     ~ostreeUserData() { g_clear_pointer(&ostree_status, g_free); }
-};
-
-struct OstreeRefEntry
-{
-    std::string refspec;
-    std::string commit;
 };
 
 void progress_changed(OstreeAsyncProgress *progress, gpointer user_data)
@@ -150,6 +147,34 @@ std::string ostreeRefSpecFromLayerItem(const api::types::v1::RepositoryCacheLaye
     return refspec;
 }
 
+std::string referenceKey(const api::types::v1::RepositoryCacheLayersItem &layer)
+{
+    std::string arch;
+    if (!layer.info.arch.empty()) {
+        arch = layer.info.arch.front();
+    }
+    // Group modules by channel, ID, version, and architecture.
+    return fmt::format("{}:{}/{}/{}", layer.info.channel, layer.info.id, layer.info.version, arch);
+}
+
+// Both primary names replace the same module. Keep the actual name in metadata and refs.
+std::string moduleKey(const std::string &name)
+{
+    return isPrimaryModule(name) ? "binary" : name;
+}
+
+LayerQuery moduleCandidates(const package::Reference &ref, const std::string &module)
+{
+    auto query = LayerQuery::all();
+    query.reference(ref);
+    if (isPrimaryModule(module)) {
+        query.primary();
+    } else {
+        query.module(module);
+    }
+    return query;
+}
+
 std::string ostreeSpecFromReference(const package::Reference &ref,
                                     const std::optional<std::string> &repo = std::nullopt,
                                     std::string module = "binary") noexcept
@@ -180,9 +205,7 @@ std::string ostreeSpecFromReferenceV2(const package::Reference &ref,
     return ret;
 }
 
-utils::error::Result<QString> commitDirToRepo(std::vector<GFile *> dirs,
-                                              OstreeRepo *repo,
-                                              const char *refspec) noexcept
+utils::error::Result<QString> commitDirToRepo(std::vector<GFile *> dirs, OstreeRepo *repo) noexcept
 {
     Q_ASSERT(dirs.size() >= 1);
     Q_ASSERT(repo != nullptr);
@@ -241,13 +264,10 @@ utils::error::Result<QString> commitDirToRepo(std::vector<GFile *> dirs,
         return LINGLONG_ERR(fmt::format("ostree_repo_write_commit {}", ptr_view(gErr)));
     }
 
-    ostree_repo_transaction_set_ref(repo, "local", refspec, commit);
-
-    transaction.commit();
-
     if (ostree_repo_commit_transaction(repo, NULL, NULL, &gErr) == FALSE) {
         return LINGLONG_ERR(fmt::format("ostree_repo_commit_transaction {}", ptr_view(gErr)));
     }
+    transaction.commit();
 
     return commit;
 }
@@ -421,6 +441,22 @@ createOstreeRepo(const std::filesystem::path &location,
     return static_cast<OstreeRepo *>(g_steal_pointer(&ostreeRepo));
 }
 
+// The OSTree config and initial directory entries must survive publication of states.json.
+utils::error::Result<void> syncOstreeLayout(const std::filesystem::path &root)
+{
+    LINGLONG_TRACE("sync new ostree repository");
+    utils::fd::UniqueFd config{ ::open((root / "config").c_str(), O_RDONLY | O_CLOEXEC) };
+    if (!config) {
+        return LINGLONG_ERR("open ostree config for syncing",
+                            std::error_code(errno, std::generic_category()));
+    }
+    auto synced = utils::fsyncRetry(config.get());
+    if (!synced) {
+        return LINGLONG_ERR(synced);
+    }
+    return utils::syncDirectory(root);
+}
+
 utils::error::Result<bool> semanticMatch(const package::FuzzyReference &fuzzy,
                                          const api::types::v1::PackageInfoV2 &record) noexcept
 {
@@ -446,74 +482,90 @@ utils::error::Result<bool> semanticMatch(const package::FuzzyReference &fuzzy,
 
 } // namespace
 
-utils::error::Result<package::Reference> OSTreeRepo::clearReferenceLocal(
-  const package::FuzzyReference &fuzzy, bool semanticMatching) const noexcept
+utils::error::Result<package::Reference>
+uniqueReference(const std::vector<package::Reference> &candidates) noexcept
 {
-    LINGLONG_TRACE("clear fuzzy reference locally");
+    LINGLONG_TRACE("resolve a unique local reference");
 
-    // NOTE: ignore channel, two packages with the same version but different channels are not
-    // allowed to be installed
-    repoCacheQuery query;
-    query.id = fuzzy.id;
-    if (fuzzy.arch) {
-        query.architecture = fuzzy.arch->toString();
+    if (candidates.empty()) {
+        return LINGLONG_ERR("package not found", utils::error::ErrorCode::AppNotFoundFromLocal);
     }
-    const auto availablePackage = this->cache->queryLayerItem(query);
-    if (availablePackage.empty()) {
+    if (candidates.size() > 1) {
+        std::set<std::string> refs;
+        for (const auto &ref : candidates) {
+            refs.insert(ref.toString());
+        }
+        if (refs.size() > 1) {
+            return LINGLONG_ERR(common::strings::join({ refs.begin(), refs.end() }, '\n'),
+                                utils::error::ErrorCode::AmbiguousReference);
+        }
+    }
+    return candidates.front();
+}
+
+namespace {
+
+package::FuzzyReference withDefaultChannel(package::FuzzyReference query)
+{
+    if (!query.channel) {
+        query.channel = common::default_channel;
+    }
+    return query;
+}
+
+package::FuzzyReference normalizeRequirement(const package::FuzzyReference &request)
+{
+    return withDefaultChannel(
+      request.withFallbackArch(package::Architecture::currentCPUArchitecture()));
+}
+
+} // namespace
+
+bool matchesRequirement(const package::Reference &ref,
+                        const package::FuzzyReference &requirement) noexcept
+{
+    return ref.semanticMatch(normalizeRequirement(requirement));
+}
+
+std::string describeRequirement(const package::FuzzyReference &requirement)
+{
+    return normalizeRequirement(requirement).toString();
+}
+
+utils::error::Result<package::Reference> OSTreeRepo::resolveLocal(
+  const package::FuzzyReference &request, LocalResolvePolicy policy) const noexcept
+{
+    const auto fuzzy = policy == LocalResolvePolicy::Requirement
+      ? normalizeRequirement(request)
+      : request.withFallbackArch(package::Architecture::currentCPUArchitecture());
+    LINGLONG_TRACE("resolve local reference " + fuzzy.toString());
+    const auto layers = queryLayers(LayerQuery::available()
+                                      .primary()
+                                      .id(fuzzy.id)
+                                      .channel(fuzzy.channel)
+                                      .architecture(fuzzy.arch->toString()));
+    // RepoCache is stable and newest first, including across channels.
+    for (const auto &layer : layers) {
+        if (fuzzy.version && !fuzzy.version->empty() && layer.info.version != *fuzzy.version) {
+            if (policy == LocalResolvePolicy::Target) {
+                continue;
+            }
+            auto version = package::Version::parse(layer.info.version);
+            if (!version) {
+                return LINGLONG_ERR(version);
+            }
+            if (!version->semanticMatch(*fuzzy.version)) {
+                continue;
+            }
+        }
+        return package::Reference::fromPackageInfo(layer.info);
+    }
+    if (layers.empty()) {
         return LINGLONG_ERR("package not found:" + fuzzy.toString(),
                             utils::error::ErrorCode::AppNotFoundFromLocal);
     }
-
-    std::optional<linglong::package::Version> version;
-    if (fuzzy.version && !fuzzy.version->empty()) {
-        auto ret = linglong::package::Version::parse(fuzzy.version.value());
-        if (!ret) {
-            return LINGLONG_ERR(ret);
-        }
-        version = *ret;
-    }
-
-    utils::error::Result<linglong::api::types::v1::RepositoryCacheLayersItem> foundRef =
-      LINGLONG_ERR("compatible layer not found", utils::error::ErrorCode::LayerCompatibilityError);
-    for (const auto &ref : availablePackage) {
-        // we should ignore deleted layers
-        if (ref.deleted && ref.deleted.value()) {
-            continue;
-        }
-
-        auto pkgVer = linglong::package::Version::parse(ref.info.version);
-        if (!pkgVer) {
-            LogE("internal error: broken data of repo cache: {}", ref.info.version);
-            return LINGLONG_ERR(pkgVer);
-        }
-
-        if (version) {
-            if (semanticMatching && pkgVer->semanticMatch(version->toString())) {
-                foundRef = ref;
-                break;
-            }
-            if (*pkgVer == version.value()) {
-                foundRef = ref;
-                break;
-            }
-            continue;
-        }
-
-        foundRef = ref;
-        break;
-    }
-
-    if (!foundRef) {
-        return LINGLONG_ERR(foundRef);
-    }
-
-    auto ref = package::Reference::fromPackageInfo(foundRef->info);
-    if (!ref) {
-        return LINGLONG_ERR(ref);
-    }
-
-    LogD("clear fuzzy ref {} to {}", fuzzy.toString(), ref->toString());
-    return ref;
+    return LINGLONG_ERR("compatible layer not found",
+                        utils::error::ErrorCode::LayerCompatibilityError);
 }
 
 utils::error::Result<api::types::v1::PackageInfoV2> RefMetaData::getPackageInfo() const noexcept
@@ -569,99 +621,87 @@ OSTreeRepo::removeOstreeRef(const api::types::v1::RepositoryCacheLayersItem &lay
     return this->removeOstreeRef(layer.repo, ostreeRefFromLayerItem(layer), layer.commit);
 }
 
-utils::error::Result<void> OSTreeRepo::handleRepositoryUpdate(
-  QDir layerDir, const api::types::v1::RepositoryCacheLayersItem &layer) noexcept
+static utils::error::Result<bool> hasDeployment(const std::filesystem::path &directory)
+{
+    LINGLONG_TRACE("check deployment directory");
+    std::error_code ec;
+    const bool present = std::filesystem::is_directory(directory, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory) {
+        return LINGLONG_ERR("inspect deployment " + directory.string(), ec);
+    }
+    return present;
+}
+
+utils::error::Result<package::LayerDir>
+OSTreeRepo::prepareLayerDirectory(const LayerItem &item) noexcept
+{
+    LINGLONG_TRACE("prepare module directory from an acquired commit");
+    const auto directory = layerPath(item.commit);
+    auto present = hasDeployment(directory);
+    if (!present) {
+        return LINGLONG_ERR(present);
+    }
+    if (*present) {
+        return package::LayerDir{ directory };
+    }
+    return handleRepositoryUpdate(item);
+}
+
+utils::error::Result<package::LayerDir>
+OSTreeRepo::handleRepositoryUpdate(const LayerItem &layer) noexcept
 {
     std::string refspec = ostreeRefSpecFromLayerItem(layer);
     LINGLONG_TRACE(fmt::format("checkout {} from ostree repository to layers dir", refspec));
+
+    const auto layerDir = layerPath(layer.commit);
+    if (!layerDir.is_absolute()) {
+        return LINGLONG_ERR(fmt::format("layer directory must be absolute: {}", layerDir));
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(layerDir.parent_path(), ec);
+    if (ec) {
+        return LINGLONG_ERR(
+          fmt::format("failed to create layers directory {}", layerDir.parent_path()),
+          ec);
+    }
+
+    // Directory presence signals a finished checkout, so publish only after checkout succeeds.
+    // The repository write lock serializes checkouts, including retries after interruption.
+    const auto staging = layerDir.parent_path() / ".checkout";
+    std::filesystem::remove_all(staging, ec);
+    if (ec) {
+        return LINGLONG_ERR("clean interrupted layer checkout", ec);
+    }
 
     int root = open("/", O_DIRECTORY);
     auto _ = utils::finally::finally([root]() {
         close(root);
     });
 
-    auto path = layerDir.absolutePath();
-    path = path.right(path.length() - 1);
-
-    if (!layerDir.mkpath(".")) {
-        Q_ASSERT(false);
-        return LINGLONG_ERR(
-          fmt::format("couldn't create directory {}", layerDir.absolutePath().toStdString()));
-    }
-
-    if (!layerDir.removeRecursively()) {
-        Q_ASSERT(false);
-        return LINGLONG_ERR(
-          fmt::format("couldn't remove directory {}", layerDir.absolutePath().toStdString()));
-    }
-
+    const auto path = staging.relative_path();
     g_autoptr(GError) gErr = nullptr;
-    g_autofree char *commit{ nullptr };
-
-    if (ostree_repo_resolve_rev_ext(this->ostreeRepo.get(),
-                                    refspec.c_str(),
-                                    FALSE,
-                                    OstreeRepoResolveRevExtFlags::OSTREE_REPO_RESOLVE_REV_EXT_NONE,
-                                    &commit,
-                                    &gErr)
-        == FALSE) {
-        return LINGLONG_ERR(fmt::format("ostree_repo_resolve_rev {}", ptr_view(gErr)));
-    }
-
     if (ostree_repo_checkout_at(this->ostreeRepo.get(),
                                 nullptr,
                                 root,
-                                path.toUtf8().constData(),
-                                commit,
+                                path.c_str(),
+                                layer.commit.c_str(),
                                 nullptr,
                                 &gErr)
         == FALSE) {
         return LINGLONG_ERR(
-          fmt::format("ostree_repo_checkout_at {} {}", path.toStdString(), ptr_view(gErr)));
+          fmt::format("ostree_repo_checkout_at {} {}", path.string(), ptr_view(gErr)));
     }
 
-    auto ret = this->cache->addLayerItem(layer);
-    if (!ret) {
-        return LINGLONG_ERR(ret);
+    std::filesystem::remove_all(layerDir, ec);
+    if (ec) {
+        return LINGLONG_ERR(fmt::format("failed to remove layer directory {}", layerDir), ec);
     }
-    return LINGLONG_OK;
-}
-
-utils::error::Result<QDir> OSTreeRepo::ensureEmptyLayerDir(const std::string &commit) const noexcept
-{
-    LINGLONG_TRACE(fmt::format("ensure empty layer dir exist {}", commit));
-
-    auto dir = this->repoDir / "layers" / commit;
-
-    std::error_code ec;
-    std::optional<std::filesystem::path> target;
-    if (std::filesystem::is_symlink(dir, ec)) {
-        target = std::filesystem::read_symlink(dir, ec);
-        if (ec) {
-            return LINGLONG_ERR(fmt::format("failed to resolve symlink {}", dir), ec);
-        }
-
-        if (!std::filesystem::remove(dir, ec)) {
-            return LINGLONG_ERR(fmt::format("failed to remove symlink {}", dir), ec);
-        }
+    std::filesystem::rename(staging, layerDir, ec);
+    if (ec) {
+        return LINGLONG_ERR("publish layer checkout", ec);
     }
-    if (ec && ec != std::errc::no_such_file_or_directory) {
-        return LINGLONG_ERR(fmt::format("check {} is symlink failed", dir), ec);
-    }
-
-    if (target && std::filesystem::exists(*target, ec)) {
-        if (std::filesystem::remove_all(*target, ec) == static_cast<std::uintmax_t>(-1)) {
-            return LINGLONG_ERR(fmt::format("failed to remove layer dir {}", *target), ec);
-        }
-    }
-
-    if (!std::filesystem::create_directories(dir, ec)) {
-        if (ec) {
-            return LINGLONG_ERR(fmt::format("failed to create layer dir {}", dir), ec);
-        }
-    }
-
-    return QDir{ dir.c_str() };
+    return package::LayerDir{ layerDir };
 }
 
 std::filesystem::path OSTreeRepo::ostreeRepoDir() const noexcept
@@ -679,15 +719,51 @@ std::filesystem::path OSTreeRepo::configFilePath() const noexcept
     return repoDir / "config.yaml";
 }
 
-OSTreeRepo::OSTreeRepo(std::filesystem::path path, api::types::v1::RepoConfigV2 cfg) noexcept
-    : cfg(std::move(cfg))
-    , repoDir(std::move(path))
+OSTreeRepo::OSTreeRepo(std::filesystem::path path) noexcept
+    : repoDir(std::move(path))
 {
 }
 
-utils::error::Result<void> OSTreeRepo::init(bool create) noexcept
+utils::error::Result<void>
+OSTreeRepo::openExisting(api::types::v1::RepoConfigV2 persistedConfig) noexcept
 {
-    LINGLONG_TRACE("init from existing repo");
+    LINGLONG_TRACE("open existing repo");
+
+    auto opened = openOstree();
+    if (!opened) {
+        return LINGLONG_ERR(opened);
+    }
+
+    auto result = loadCache();
+    if (!result) {
+        return LINGLONG_ERR(result);
+    }
+
+    this->cfg = std::move(persistedConfig);
+    return LINGLONG_OK;
+}
+
+utils::error::Result<OSTreeStorageState> OSTreeRepo::inspectOSTreeRepo() noexcept
+{
+    LINGLONG_TRACE("inspect ostree repository");
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(ostreeRepoDir(), ec);
+    if (status.type() == std::filesystem::file_type::not_found) {
+        return OSTreeStorageState::NoExist;
+    }
+    if (ec) {
+        return LINGLONG_ERR("cannot inspect ostree repository", ec);
+    }
+    auto opened = openOstree();
+    if (!opened) {
+        return LINGLONG_ERR(opened);
+    }
+    return OSTreeStorageState::Valid;
+}
+
+utils::error::Result<void> OSTreeRepo::openOstree() noexcept
+{
+    LINGLONG_TRACE("open ostree repository");
 
     g_autoptr(GError) gErr = nullptr;
     g_autoptr(GFile) repoPath = nullptr;
@@ -696,40 +772,184 @@ utils::error::Result<void> OSTreeRepo::init(bool create) noexcept
     repoPath = g_file_new_for_path(ostreeRepoDir().c_str());
     ostreeRepo = ostree_repo_new(repoPath);
 
-    if (ostree_repo_open(ostreeRepo, nullptr, &gErr) == TRUE) {
-        this->ostreeRepo.reset(static_cast<OstreeRepo *>(g_steal_pointer(&ostreeRepo)));
-    } else {
-        if (!create) {
-            return LINGLONG_ERR(fmt::format("open ostree repo failed: {}", ptr_view(gErr)));
-        }
-
-        auto result = createOstreeRepo(ostreeRepoDir(), this->cfg);
-        if (!result) {
-            return LINGLONG_ERR(fmt::format("create ostree repo failed: {}", result.error()));
-        }
-        this->ostreeRepo.reset(*result);
+    if (ostree_repo_open(ostreeRepo, nullptr, &gErr) == FALSE) {
+        return LINGLONG_ERR(fmt::format("open ostree repo failed: {}", ptr_view(gErr)));
     }
-
-    reconcileHttp2Config(this->ostreeRepo.get());
-
-    return initCache(create);
+    this->ostreeRepo.reset(static_cast<OstreeRepo *>(g_steal_pointer(&ostreeRepo)));
+    return LINGLONG_OK;
 }
 
-utils::error::Result<void> OSTreeRepo::initCache(bool create) noexcept
+utils::error::Result<void>
+OSTreeRepo::createNew(api::types::v1::RepoConfigV2 initialConfig) noexcept
 {
-    LINGLONG_TRACE("init repo cache");
+    LINGLONG_TRACE("create new repo");
 
-    this->cache = std::make_unique<RepoCache>(cacheFilePath());
-    auto res = this->cache->load();
-    if (!res) {
-        if (!create) {
-            return LINGLONG_ERR(res);
-        }
-
-        return this->cache->rebuild(this->cfg, *(this->ostreeRepo));
+    std::error_code ec;
+    const auto ostreeExists = std::filesystem::exists(ostreeRepoDir(), ec);
+    if (ec) {
+        return LINGLONG_ERR("cannot inspect ostree repository", ec);
+    }
+    if (ostreeExists) {
+        return LINGLONG_ERR("ostree repository already exists");
     }
 
+    const auto cacheExists = std::filesystem::exists(cacheFilePath(), ec);
+    if (ec) {
+        return LINGLONG_ERR("cannot inspect repository cache", ec);
+    }
+    if (cacheExists) {
+        return LINGLONG_ERR("repository cache already exists");
+    }
+
+    const auto staging = repoDir / ".repo.tmp";
+    std::filesystem::remove_all(staging, ec);
+    if (ec) {
+        return LINGLONG_ERR("clean interrupted ostree repository creation", ec);
+    }
+    auto cleanup = utils::finally::finally([&staging]() {
+        std::error_code cleanupError;
+        std::filesystem::remove_all(staging, cleanupError);
+        if (cleanupError) {
+            LogW("failed to remove temporary ostree repository {}: {}",
+                 staging.string(),
+                 cleanupError.message());
+        }
+    });
+
+    auto result = createOstreeRepo(staging, initialConfig);
+    if (!result) {
+        return LINGLONG_ERR(fmt::format("create ostree repo failed: {}", result.error()));
+    }
+    g_object_unref(*result);
+
+    auto synced = syncOstreeLayout(staging);
+    if (!synced) {
+        return LINGLONG_ERR(synced);
+    }
+    std::filesystem::rename(staging, ostreeRepoDir(), ec);
+    if (ec) {
+        return LINGLONG_ERR("publish new ostree repository", ec);
+    }
+    synced = utils::syncDirectory(repoDir);
+    if (!synced) {
+        return LINGLONG_ERR(synced);
+    }
+
+    auto opened = openOstree();
+    if (!opened) {
+        return LINGLONG_ERR(opened);
+    }
+
+    auto cacheCreated = createCache(initialConfig);
+    if (!cacheCreated) {
+        return LINGLONG_ERR(cacheCreated);
+    }
+
+    this->cfg = std::move(initialConfig);
     return LINGLONG_OK;
+}
+
+utils::error::Result<void> OSTreeRepo::loadCache() noexcept
+{
+    LINGLONG_TRACE("load repository cache");
+    this->cache = std::make_unique<RepoCache>(cacheFilePath());
+    auto result = this->cache->load();
+    if (!result) {
+        return LINGLONG_ERR(result);
+    }
+    return LINGLONG_OK;
+}
+
+utils::error::Result<void> OSTreeRepo::reloadCache() noexcept
+{
+    LINGLONG_TRACE("reload repository cache at a task boundary");
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    return cache->load();
+}
+
+utils::error::Result<void>
+OSTreeRepo::createCache(const api::types::v1::RepoConfigV2 &initialConfig) noexcept
+{
+    LINGLONG_TRACE("create repository cache");
+    this->cache = std::make_unique<RepoCache>(cacheFilePath());
+    auto initialized = this->cache->initialize(initialConfig);
+    if (!initialized) {
+        return LINGLONG_ERR(initialized);
+    }
+    return cache->commit();
+}
+
+utils::error::Result<std::vector<LayerItem>> OSTreeRepo::scanOstreeLayers() noexcept
+{
+    LINGLONG_TRACE("scan layers from ostree repository");
+    g_autoptr(GError) gErr = nullptr;
+    g_autoptr(GHashTable) refs = nullptr;
+    if (!ostree_repo_list_refs(ostreeRepo.get(), nullptr, &refs, nullptr, &gErr)) {
+        return LINGLONG_ERR(fmt::format("list refs: {}", ptr_view(gErr)));
+    }
+
+    GHashTableIter iter;
+    gpointer key = nullptr;
+    gpointer value = nullptr;
+    g_hash_table_iter_init(&iter, refs);
+    std::vector<std::pair<std::string, std::string>> sortedRefs;
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        sortedRefs.emplace_back(static_cast<const char *>(key), static_cast<const char *>(value));
+    }
+
+    // Keep the first module refspec as the source of each commit, independent of hash order.
+    std::sort(sortedRefs.begin(), sortedRefs.end());
+
+    std::set<std::string> seenCommits;
+    std::vector<LayerItem> layers;
+    for (const auto &[refspec, commitID] : sortedRefs) {
+        auto branch = std::string_view(refspec);
+        auto repo = std::string("local");
+        const auto separator = branch.find(':');
+        if (separator != std::string_view::npos) {
+            repo = branch.substr(0, separator);
+            branch.remove_prefix(separator + 1);
+        }
+        if (common::strings::split(branch, '/').size() != 5) {
+            continue;
+        }
+        if (!seenCommits.insert(commitID).second) {
+            continue;
+        }
+
+        g_autoptr(GFile) layerRoot = nullptr;
+        g_autofree char *commit = nullptr;
+        g_clear_error(&gErr);
+        if (!ostree_repo_read_commit(ostreeRepo.get(),
+                                     commitID.c_str(),
+                                     &layerRoot,
+                                     &commit,
+                                     nullptr,
+                                     &gErr)) {
+            return LINGLONG_ERR(fmt::format("read commit {}: {}", commitID, ptr_view(gErr)));
+        }
+        g_autoptr(GFile) infoFile = g_file_resolve_relative_path(layerRoot, "info.json");
+        g_autofree gchar *content = nullptr;
+        g_clear_error(&gErr);
+        if (!g_file_load_contents(infoFile, nullptr, &content, nullptr, nullptr, &gErr)) {
+            return LINGLONG_ERR(
+              fmt::format("read info.json from {}: {}", commitID, ptr_view(gErr)));
+        }
+        auto info = utils::serialize::parsePackageInfo(content);
+        if (!info) {
+            return LINGLONG_ERR(fmt::format("parse info.json from {}", commitID), info);
+        }
+
+        LayerItem item{ .commit = commitID,
+                        .deleted = false,
+                        .info = std::move(*info),
+                        .repo = std::move(repo) };
+        layers.push_back(std::move(item));
+    }
+    return layers;
 }
 
 utils::error::Result<std::unique_ptr<OSTreeRepo>>
@@ -744,16 +964,19 @@ OSTreeRepo::loadFromPath(std::filesystem::path repoRoot) noexcept
 
     std::error_code ec;
     if (!std::filesystem::exists(repoRoot, ec)) {
+        if (ec) {
+            return LINGLONG_ERR("cannot inspect repo path", ec);
+        }
         return LINGLONG_ERR("repo path doesn't exist");
     }
 
-    auto cfg = linglong::repo::loadConfig(repoRoot / "config.yaml");
-    if (!cfg) {
-        return LINGLONG_ERR("failed to load config", cfg);
+    auto persistedConfig = linglong::repo::loadConfig(repoRoot / "config.yaml");
+    if (!persistedConfig) {
+        return LINGLONG_ERR("failed to load config", persistedConfig);
     }
 
-    auto repo = std::unique_ptr<OSTreeRepo>(new OSTreeRepo(std::move(repoRoot), std::move(*cfg)));
-    auto err = repo->init(false);
+    auto repo = std::unique_ptr<OSTreeRepo>(new OSTreeRepo(std::move(repoRoot)));
+    auto err = repo->openExisting(std::move(*persistedConfig));
     if (!err) {
         return LINGLONG_ERR(err);
     }
@@ -761,46 +984,235 @@ OSTreeRepo::loadFromPath(std::filesystem::path repoRoot) noexcept
     return repo;
 }
 
-utils::error::Result<std::unique_ptr<OSTreeRepo>>
-OSTreeRepo::create(std::filesystem::path repoRoot, api::types::v1::RepoConfigV2 cfg) noexcept
+namespace {
+
+// Invalid databases and storage return their diagnostic through Result.
+enum class DatabaseState { NoExist, Legacy, Valid };
+enum class InitializationAction { CreateNew, Recover, Migrate, Load };
+
+struct DatabaseInspection
 {
-    LINGLONG_TRACE(fmt::format("create repo at {}", repoRoot));
+    DatabaseState state{ DatabaseState::NoExist };
+    nlohmann::json metadata;
+    std::vector<LayerItem> legacyLayers;
+    std::unique_ptr<RepoCache> current;
+};
+
+utils::error::Result<DatabaseInspection> inspectDatabase(const std::filesystem::path &path)
+{
+    LINGLONG_TRACE("inspect repository database");
+    std::error_code ec;
+    auto status = std::filesystem::symlink_status(path, ec);
+    if (status.type() == std::filesystem::file_type::not_found) {
+        return DatabaseInspection{};
+    }
+    if (ec) {
+        return LINGLONG_ERR("cannot inspect repository database", ec);
+    }
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        return LINGLONG_ERR("repository database must be a regular file");
+    }
+
+    auto source = utils::serialize::LoadJSONFile<nlohmann::json>(path);
+    if (!source) {
+        return LINGLONG_ERR(source);
+    }
+    if (!source->is_object()) {
+        return LINGLONG_ERR("repository state must be an object");
+    }
+    auto field = source->find("version");
+    const auto *version = field != source->end() ? field->get_ptr<const std::string *>() : nullptr;
+    if (!version) {
+        return LINGLONG_ERR("repository state version must be a string");
+    }
+
+    DatabaseInspection database;
+    if (*version == RepoCache::currentVersion) {
+        database.current = std::make_unique<RepoCache>(path);
+        auto loaded = database.current->loadDocument(*source);
+        if (!loaded) {
+            return LINGLONG_ERR(loaded);
+        }
+        database.state = DatabaseState::Valid;
+    } else if (*version == "1" || *version == "2") {
+        auto records = source->find("layers");
+        if (records == source->end()) {
+            return LINGLONG_ERR("repository layers are missing");
+        }
+        auto layers = utils::serialize::LoadJSON<std::vector<LayerItem>>(*records);
+        if (!layers) {
+            return LINGLONG_ERR(layers);
+        }
+        database.state = DatabaseState::Legacy;
+        database.legacyLayers = std::move(*layers);
+    } else {
+        return LINGLONG_ERR("unsupported cache version: " + *version);
+    }
+
+    // The layers are decoded. Keep the remaining metadata for config fallback.
+    source->erase("layers");
+    database.metadata = std::move(*source);
+    return database;
+}
+
+utils::error::Result<InitializationAction> determineAction(DatabaseState database,
+                                                           OSTreeStorageState storage)
+{
+    LINGLONG_TRACE("choose repository initialization");
+    if (storage == OSTreeStorageState::NoExist) {
+        if (database != DatabaseState::NoExist) {
+            return LINGLONG_ERR("repository cache exists but its OSTree repository is missing");
+        }
+        return InitializationAction::CreateNew;
+    }
+    switch (database) {
+    case DatabaseState::NoExist:
+        return InitializationAction::Recover;
+    case DatabaseState::Legacy:
+        return InitializationAction::Migrate;
+    case DatabaseState::Valid:
+        return InitializationAction::Load;
+    }
+    return LINGLONG_ERR("unknown database state");
+}
+
+enum class ConfigSource { Local, Database, Initial };
+
+struct ResolvedConfig
+{
+    api::types::v1::RepoConfigV2 config;
+    ConfigSource source;
+};
+
+utils::error::Result<ResolvedConfig> resolveConfig(const std::filesystem::path &path,
+                                                   const DatabaseInspection &database,
+                                                   api::types::v1::RepoConfigV2 initial)
+{
+    LINGLONG_TRACE("resolve repository config");
+    auto local = loadConfig(path);
+    if (local) {
+        return ResolvedConfig{ std::move(*local), ConfigSource::Local };
+    }
+    // loadConfig already validated the local config. Validate only the selected fallback.
+    ResolvedConfig resolved{ std::move(initial), ConfigSource::Initial };
+    if (database.state != DatabaseState::NoExist) {
+        auto cached = RepoCache::configFromDocument(database.metadata);
+        if (!cached) {
+            return LINGLONG_ERR("existing repository has no recoverable configuration", cached);
+        }
+        resolved = { std::move(*cached), ConfigSource::Database };
+    }
+    auto validated = validateConfig(resolved.config);
+    if (!validated) {
+        return LINGLONG_ERR("invalid repo config", validated);
+    }
+    return resolved;
+}
+
+utils::error::Result<void> persistConfig(const std::filesystem::path &root,
+                                         OstreeRepo *storage,
+                                         const ResolvedConfig &resolved)
+{
+    LINGLONG_TRACE("persist repository config");
+    if (resolved.source == ConfigSource::Local) {
+        return LINGLONG_OK;
+    }
+    if (resolved.source == ConfigSource::Initial && storage) {
+        // Recovery must use the same remotes as the new database.
+        auto updated = updateOstreeRepoConfig(storage, resolved.config);
+        if (!updated) {
+            return LINGLONG_ERR(updated);
+        }
+        auto synced = syncOstreeLayout(root / "repo");
+        if (!synced) {
+            return LINGLONG_ERR(synced);
+        }
+    }
+    return saveConfig(resolved.config, root / "config.yaml");
+}
+
+} // namespace
+
+utils::error::Result<std::unique_ptr<OSTreeRepo>> OSTreeRepo::loadOrCreate(
+  std::filesystem::path repoRoot, api::types::v1::RepoConfigV2 initialConfig) noexcept
+{
+    LINGLONG_TRACE(fmt::format("load or create repo at {}", repoRoot));
+    RepositoryWriteLock writeLock(repoRoot);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
 
     utils::EnvironmentVariableGuard gioGuard{ "GIO_USE_VFS", "local" };
     utils::EnvironmentVariableGuard gvfsGuard{ "GVFS_REMOTE_VOLUME_MONITOR_IGNORE", "1" };
 
-    std::error_code ec;
-    if (!std::filesystem::exists(repoRoot, ec)) {
-        return LINGLONG_ERR("repo path doesn't exist");
+    auto repo = std::unique_ptr<OSTreeRepo>(new OSTreeRepo(repoRoot));
+    auto database = inspectDatabase(repo->cacheFilePath());
+    if (!database) {
+        return LINGLONG_ERR(database);
+    }
+    auto storage = repo->inspectOSTreeRepo();
+    if (!storage) {
+        return LINGLONG_ERR(storage);
+    }
+    auto action = determineAction(database->state, *storage);
+    if (!action) {
+        return LINGLONG_ERR(action);
     }
 
-    auto configPath = repoRoot / "config.yaml";
-    auto configExists = false;
-    if (std::filesystem::exists(configPath, ec)) {
-        configExists = true;
-        auto res = linglong::repo::loadConfig(configPath);
-        if (res) {
-            cfg = std::move(res).value();
-        } else {
-            return LINGLONG_ERR("failed to load config", res);
+    auto config = resolveConfig(repo->configFilePath(), *database, std::move(initialConfig));
+    if (!config) {
+        return LINGLONG_ERR(config);
+    }
+
+    bool updateMarker = true;
+    if (*storage == OSTreeStorageState::Valid) {
+        auto layout = detail::migrateLegacyLayout(repo->ostreeRepo.get(), repoRoot, config->config);
+        if (!layout) {
+            return LINGLONG_ERR(layout);
         }
-    } else {
-        auto validated = validateConfig(cfg);
-        if (!validated) {
-            return LINGLONG_ERR("invalid repo config", validated);
+        updateMarker = *layout;
+    }
+
+    auto saved = persistConfig(repoRoot, repo->ostreeRepo.get(), *config);
+    if (!saved) {
+        return LINGLONG_ERR(saved);
+    }
+    repo->cfg = std::move(config->config);
+
+    utils::error::Result<void> initialized;
+    switch (*action) {
+    case InitializationAction::CreateNew:
+        initialized = repo->createNew(repo->cfg);
+        break;
+    case InitializationAction::Recover:
+        initialized = repo->recoverCache(writeLock, repo->cfg);
+        break;
+    case InitializationAction::Migrate:
+        initialized = repo->migrateState(std::move(database->legacyLayers));
+        break;
+    case InitializationAction::Load:
+        repo->cache = std::move(database->current);
+        initialized = repo->cache->updateConfig(repo->cfg);
+        if (initialized) {
+            initialized = repo->cache->commit();
         }
+        break;
+    }
+    if (!initialized) {
+        return LINGLONG_ERR(initialized);
     }
 
-    auto repo = std::unique_ptr<OSTreeRepo>(new OSTreeRepo(std::move(repoRoot), std::move(cfg)));
-    auto err = repo->init(true);
-    if (!err) {
-        return LINGLONG_ERR(err);
+    if (*storage == OSTreeStorageState::Valid) {
+        reconcileHttp2Config(repo->ostreeRepo.get());
     }
 
-    if (!configExists) {
-        auto result = saveConfig(repo->cfg, repo->configFilePath());
-        if (!result) {
-            return LINGLONG_ERR(fmt::format("save config failed: {}", result.error()));
+    // Never mark a failed migration as complete.
+    if (updateMarker) {
+        auto marked = utils::writeFileAtomically(repoRoot / ".version",
+                                                 LINGLONG_VERSION,
+                                                 common::shared_file_permissions);
+        if (!marked) {
+            LogW("cannot update repository layout marker: {}", marked.error());
         }
     }
 
@@ -849,9 +1261,23 @@ OSTreeRepo::getRepoByAlias(const std::string &alias) const noexcept
 utils::error::Result<void> OSTreeRepo::setConfig(const api::types::v1::RepoConfigV2 &cfg) noexcept
 {
     LINGLONG_TRACE("set config");
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    auto refreshed = cache->load();
+    if (!refreshed) {
+        return LINGLONG_ERR(refreshed);
+    }
     LogD("set config: {}", nlohmann::json(cfg).dump());
 
     utils::Transaction transaction;
+    transaction.addRollBack([this]() noexcept {
+        auto loaded = cache->load();
+        if (!loaded) {
+            LogE("failed to reload repository cache: {}", loaded.error());
+        }
+    });
 
     LogI("save config to disk");
     auto result = saveConfig(cfg, configFilePath());
@@ -875,11 +1301,15 @@ utils::error::Result<void> OSTreeRepo::setConfig(const api::types::v1::RepoConfi
             LogE("{}", result.error());
         }
     });
-    LogI("update repo cache config");
+    LogI("update repository cache config");
     if (auto ret = this->cache->updateConfig(cfg); !ret) {
         return LINGLONG_ERR(ret);
     }
 
+    auto committed = cache->commit();
+    if (!committed) {
+        return LINGLONG_ERR(committed);
+    }
     this->cfg = cfg;
 
     transaction.commit();
@@ -887,11 +1317,117 @@ utils::error::Result<void> OSTreeRepo::setConfig(const api::types::v1::RepoConfi
     return LINGLONG_OK;
 }
 
-utils::error::Result<api::types::v1::RepositoryCacheLayersItem> OSTreeRepo::importLayerDir(
-  const package::LayerDir &dir, std::vector<std::filesystem::path> overlays) noexcept
+utils::error::Result<void> OSTreeRepo::importLayerDir(const package::LayerDir &dir,
+                                                      std::vector<std::filesystem::path> overlays,
+                                                      LayerView *view,
+                                                      AppVersionPolicy appVersionPolicy) noexcept
 {
     LINGLONG_TRACE("import layer dir");
+    return importLayerDirs({ { dir, std::move(overlays) } }, view, appVersionPolicy);
+}
 
+utils::error::Result<void> OSTreeRepo::importLayerDirs(const std::vector<LayerImport> &layers,
+                                                       LayerView *view,
+                                                       AppVersionPolicy appVersionPolicy,
+                                                       bool replaceModuleSet) noexcept
+{
+    LINGLONG_TRACE("import modules of one reference");
+    if (layers.empty()) {
+        return LINGLONG_ERR("no modules to import");
+    }
+    // Validate the complete request before replacing or staging any layer.
+    std::optional<package::Reference> reference;
+    std::set<std::string> modules;
+    for (const auto &source : layers) {
+        auto info = source.directory.info();
+        if (!info) {
+            return LINGLONG_ERR(info);
+        }
+        auto ref = package::Reference::fromPackageInfo(*info);
+        if (!ref) {
+            return LINGLONG_ERR(ref);
+        }
+        if (reference && *reference != *ref) {
+            return LINGLONG_ERR("module batch must belong to one reference");
+        }
+        reference = *ref;
+        if (!modules.insert(moduleKey(info->packageInfoV2Module)).second) {
+            return LINGLONG_ERR("duplicate module in import request");
+        }
+    }
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    auto refreshed = cache->load();
+    if (!refreshed) {
+        return LINGLONG_ERR(refreshed);
+    }
+    if (findPrimaryModule(modules.begin(), modules.end()) == modules.end()) {
+        auto checked = checkExtraModuleInstall(*reference);
+        if (!checked) {
+            return LINGLONG_ERR(checked);
+        }
+    }
+
+    utils::Transaction transaction;
+    transaction.addRollBack([this]() noexcept {
+        auto loaded = cache->load();
+        if (!loaded) {
+            LogE("failed to reload repository cache: {}", loaded.error());
+        }
+    });
+
+    std::vector<LayerItem> items;
+    for (const auto &source : layers) {
+        auto item = importLayer(writeLock, source.directory, source.overlays);
+        if (!item) {
+            return LINGLONG_ERR(item);
+        }
+
+        items.push_back(std::move(*item));
+    }
+
+    g_autoptr(GError) error = nullptr;
+    if (!ostree_repo_prepare_transaction(ostreeRepo.get(), nullptr, nullptr, &error)) {
+        return LINGLONG_ERR(fmt::format("prepare imported module refs: {}", ptr_view(error)));
+    }
+    transaction.addRollBack([this]() noexcept {
+        g_autoptr(GError) error = nullptr;
+        if (!ostree_repo_abort_transaction(ostreeRepo.get(), nullptr, &error)) {
+            LogE("abort imported module refs: {}", ptr_view(error));
+        }
+    });
+
+    // Publish recoverable module refs only after the entire batch is Ready.
+    for (const auto &item : items) {
+        const auto branch = ostreeRefFromLayerItem(item);
+        ostree_repo_transaction_set_ref(ostreeRepo.get(),
+                                        item.repo.c_str(),
+                                        branch.c_str(),
+                                        item.commit.c_str());
+    }
+
+    auto completed =
+      commitLayers(writeLock, std::move(items), view, appVersionPolicy, replaceModuleSet);
+    if (!completed) {
+        return LINGLONG_ERR(completed);
+    }
+
+    if (!ostree_repo_commit_transaction(ostreeRepo.get(), nullptr, nullptr, &error)) {
+        return LINGLONG_ERR(fmt::format("commit imported module refs: {}", ptr_view(error)));
+    }
+
+    transaction.commit();
+    return LINGLONG_OK;
+}
+
+utils::error::Result<LayerItem>
+OSTreeRepo::importLayer(const RepositoryWriteLock &writeLock,
+                        const package::LayerDir &dir,
+                        std::vector<std::filesystem::path> overlays) noexcept
+{
+    LINGLONG_TRACE("acquire imported module");
     if (!dir.valid()) {
         return LINGLONG_ERR(fmt::format("invalid layer directory {}", dir.path()));
     }
@@ -899,11 +1435,6 @@ utils::error::Result<api::types::v1::RepositoryCacheLayersItem> OSTreeRepo::impo
     auto info = dir.info();
     if (!info) {
         return LINGLONG_ERR(info);
-    }
-
-    auto reference = package::Reference::fromPackageInfo(*info);
-    if (!reference) {
-        return LINGLONG_ERR(reference);
     }
 
     overlays.insert(overlays.begin(), dir.path());
@@ -924,29 +1455,52 @@ utils::error::Result<api::types::v1::RepositoryCacheLayersItem> OSTreeRepo::impo
     }
 
     // NOTE: we save repo info in cache, if import a local layer dir, set repo to 'local'
-    auto refspec = ostreeSpecFromReferenceV2(*reference, std::nullopt, info->packageInfoV2Module);
-    auto commitID = commitDirToRepo(dirs, this->ostreeRepo.get(), refspec.c_str());
+    auto commitID = commitDirToRepo(dirs, this->ostreeRepo.get());
     if (!commitID) {
         return LINGLONG_ERR(commitID);
     }
 
+    const auto commit = commitID->toStdString();
+    g_autoptr(GError) error = nullptr;
+    g_autoptr(GFile) layerRoot = nullptr;
+    g_autofree char *resolvedCommit = nullptr;
+    if (!ostree_repo_read_commit(ostreeRepo.get(),
+                                 commit.c_str(),
+                                 &layerRoot,
+                                 &resolvedCommit,
+                                 nullptr,
+                                 &error)) {
+        return LINGLONG_ERR(
+          fmt::format("cannot read imported commit {}: {}", commit, ptr_view(error)));
+    }
+
+    g_autoptr(GFile) infoFile = g_file_resolve_relative_path(layerRoot, "info.json");
+    g_autofree char *content = nullptr;
+    if (!g_file_load_contents(infoFile, nullptr, &content, nullptr, nullptr, &error)) {
+        return LINGLONG_ERR(fmt::format("cannot read imported metadata: {}", ptr_view(error)));
+    }
+    auto committedInfo = utils::serialize::parsePackageInfo(content);
+    if (!committedInfo) {
+        return LINGLONG_ERR(committedInfo);
+    }
+    if (committedInfo->id != info->id || committedInfo->version != info->version
+        || committedInfo->channel != info->channel || committedInfo->arch != info->arch
+        || committedInfo->packageInfoV2Module != info->packageInfoV2Module) {
+        return LINGLONG_ERR("imported metadata does not match the source module");
+    }
+
     api::types::v1::RepositoryCacheLayersItem item;
 
-    item.commit = (*commitID).toStdString();
-    item.info = *info;
+    item.commit = resolvedCommit;
+    item.info = std::move(*committedInfo);
     item.repo = "local";
 
-    auto layerDir = this->ensureEmptyLayerDir(item.commit);
-    if (!layerDir) {
-        return LINGLONG_ERR(layerDir);
+    auto staged = stageLayer(writeLock, std::move(item));
+    if (!staged) {
+        return LINGLONG_ERR(staged);
     }
 
-    auto result = this->handleRepositoryUpdate(*layerDir, item);
-    if (!result) {
-        return LINGLONG_ERR(result);
-    }
-
-    return item;
+    return checkoutLayer(writeLock, std::move(*staged));
 }
 
 [[nodiscard]] utils::error::Result<void> OSTreeRepo::push(const package::Reference &reference,
@@ -1053,53 +1607,324 @@ utils::error::Result<void> OSTreeRepo::pushToRemote(const std::string &remoteRep
     }
 }
 
-utils::error::Result<void> OSTreeRepo::remove(const package::Reference &ref,
-                                              const std::string &module) noexcept
+utils::error::Result<std::vector<LayerItem>> OSTreeRepo::remove(
+  const package::Reference &ref, const std::vector<std::string> &modules, RemoveMode mode) noexcept
 {
     LINGLONG_TRACE(fmt::format("remove {}", ref.toString()));
-
-    if (module.empty()) {
-        return LINGLONG_ERR("module is empty");
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    auto refreshed = cache->load();
+    if (!refreshed) {
+        return LINGLONG_ERR(refreshed);
     }
 
-    auto layer = this->getLayerItem(ref, module);
-    if (!layer) {
-        return LINGLONG_ERR(layer);
+    utils::Transaction transaction;
+    transaction.addRollBack([this]() noexcept {
+        auto loaded = cache->load();
+        if (!loaded) {
+            LogE("failed to reload repository cache: {}", loaded.error());
+        }
+    });
+
+    if (std::all_of(modules.begin(), modules.end(), [](const auto &module) {
+            return module.empty();
+        })) {
+        return std::vector<LayerItem>{};
     }
 
-    return remove(*layer);
+    auto refItems = queryLayers(LayerQuery::all().reference(ref));
+    std::vector<LayerItem> items;
+    for (auto item : refItems) {
+        const auto &module = item.info.packageInfoV2Module;
+        bool selected = std::find(modules.begin(), modules.end(), module) != modules.end();
+        if (!selected && module == "runtime"
+            && std::find(modules.begin(), modules.end(), "binary") != modules.end()) {
+            selected = std::none_of(refItems.begin(), refItems.end(), [](const auto &candidate) {
+                return candidate.info.packageInfoV2Module == "binary";
+            });
+        }
+        if (selected) {
+            items.push_back(std::move(item));
+        }
+    }
+    if (items.empty()) {
+        return LINGLONG_ERR("layer not found");
+    }
+
+    auto removed = removeLayers(writeLock, std::move(items), mode);
+    if (!removed) {
+        return LINGLONG_ERR(removed);
+    }
+    transaction.commit();
+    return std::move(*removed);
 }
 
-utils::error::Result<void>
+utils::error::Result<std::vector<LayerItem>>
 OSTreeRepo::remove(const api::types::v1::RepositoryCacheLayersItem &item) noexcept
 {
-    LINGLONG_TRACE(fmt::format("remove commit {}", item.commit));
+    return remove(std::vector<LayerItem>{ item });
+}
 
-    // unset ostree ref
-    auto res = this->removeOstreeRef(item);
-    if (!res) {
-        return LINGLONG_ERR(res);
+utils::error::Result<std::vector<LayerItem>>
+OSTreeRepo::remove(const std::vector<LayerItem> &items) noexcept
+{
+    LINGLONG_TRACE("remove retained layers");
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    auto refreshed = cache->load();
+    if (!refreshed) {
+        return LINGLONG_ERR(refreshed);
     }
 
-    // delete from db
-    res = this->cache->deleteLayerItem(item);
-    if (!res) {
-        return LINGLONG_ERR(res);
+    utils::Transaction transaction;
+    transaction.addRollBack([this]() noexcept {
+        auto loaded = cache->load();
+        if (!loaded) {
+            LogE("failed to reload repository cache: {}", loaded.error());
+        }
+    });
+
+    auto removed = removeLayerGroups(writeLock, items);
+    if (!removed) {
+        return LINGLONG_ERR(removed);
+    }
+    transaction.commit();
+    return std::move(*removed);
+}
+
+utils::error::Result<std::vector<LayerItem>> OSTreeRepo::removeLayerGroups(
+  const RepositoryWriteLock &writeLock, const std::vector<LayerItem> &items) noexcept
+{
+    LINGLONG_TRACE("remove layers grouped by reference");
+    std::map<std::string, std::vector<LayerItem>> groups;
+    for (const auto &item : items) {
+        groups[referenceKey(item)].push_back(item);
     }
 
-    auto unexported = this->unexportLayerSignData(this->getEntriesDir(), item);
-    if (!unexported) {
-        LogW("failed to unexport layer before removing {}: {}", item.commit, unexported.error());
+    std::vector<LayerItem> removedItems;
+    for (auto &[name, group] : groups) {
+        auto removed = removeLayers(writeLock, std::move(group), RemoveMode::Immediate);
+        if (!removed) {
+            return LINGLONG_ERR(removed);
+        }
+        for (auto &item : *removed) {
+            removedItems.push_back(std::move(item));
+        }
+    }
+    return removedItems;
+}
+
+utils::error::Result<void> OSTreeRepo::cleanupInactiveLayers(const package::Reference &ref) noexcept
+{
+    LINGLONG_TRACE("clean up inactive layers of " + ref.toString());
+
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    auto refreshed = cache->load();
+    if (!refreshed) {
+        return LINGLONG_ERR(refreshed);
     }
 
-    // remove deployed layer
+    utils::Transaction transaction;
+    transaction.addRollBack([this]() noexcept {
+        auto loaded = cache->load();
+        if (!loaded) {
+            LogE("failed to reload repository cache: {}", loaded.error());
+        }
+    });
+
+    auto items = queryLayers(LayerQuery::all().reference(ref));
+    items.erase(std::remove_if(items.begin(), items.end(), isAvailable), items.end());
+    if (!items.empty()) {
+        auto removed = removeLayerGroups(writeLock, items);
+        if (!removed) {
+            return LINGLONG_ERR(removed);
+        }
+    }
+
+    // A previous cleanup may have removed the records before it could prune the objects.
+    auto pruned = prune(writeLock);
+    if (!pruned) {
+        return LINGLONG_ERR(pruned);
+    }
+
+    transaction.commit();
+    return LINGLONG_OK;
+}
+
+utils::error::Result<void> OSTreeRepo::removeLayer(const RepositoryWriteLock &writeLock,
+                                                   const LayerItem &item) noexcept
+{
+    LINGLONG_TRACE("remove layer under repository lock");
+
+    auto removed = removeLayers(writeLock, { item }, RemoveMode::Immediate);
+    if (!removed) {
+        return LINGLONG_ERR(removed);
+    }
+    return LINGLONG_OK;
+}
+
+utils::error::Result<std::vector<LayerItem>> OSTreeRepo::removeLayers(
+  const RepositoryWriteLock &writeLock, std::vector<LayerItem> items, RemoveMode mode) noexcept
+{
+    LINGLONG_TRACE("remove layers under repository lock");
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+
+    if (items.empty()) {
+        return std::vector<LayerItem>{};
+    }
+
+    if (std::any_of(items.begin(), items.end(), [](const auto &item) {
+            return item.deleted.value_or(false);
+        })) {
+        const auto current = queryLayers(LayerQuery::all());
+        items.erase(std::remove_if(
+                      items.begin(),
+                      items.end(),
+                      [&](const auto &item) {
+                          if (!item.deleted.value_or(false)) {
+                              return false;
+                          }
+                          auto found =
+                            std::find_if(current.begin(), current.end(), [&](const auto &record) {
+                                return sameLayer(record, item);
+                            });
+                          // A retained commit may have been reused since the cleanup snapshot was
+                          // taken.
+                          return found != current.end() && !found->deleted.value_or(false);
+                      }),
+                    items.end());
+        if (items.empty()) {
+            return std::vector<LayerItem>{};
+        }
+    }
+
+    const auto &info = items.front().info;
+    auto reference = package::Reference::fromPackageInfo(info);
+    const bool republish =
+      info.kind == "app" && std::any_of(items.begin(), items.end(), isAvailable);
+    for (auto &item : items) {
+        item.deleted = true;
+        if (mode != RemoveMode::Deferred) {
+            item.state = LayerState::Removing;
+        }
+    }
+
+    auto marked = cache->updateLayerItems(items);
+    if (!marked) {
+        return LINGLONG_ERR(marked);
+    }
+
+    auto committed = cache->commit();
+    if (!committed) {
+        return LINGLONG_ERR(committed);
+    }
+
+    if (info.kind == "app") {
+        auto unexported = unexportAppEntries(getEntriesDir(), items);
+        if (!unexported) {
+            return LINGLONG_ERR(unexported);
+        }
+    }
+
+    if (mode != RemoveMode::Deferred) {
+        for (const auto &item : items) {
+            auto removed = finishRemovingLayer(writeLock, item);
+            if (!removed) {
+                return LINGLONG_ERR(removed);
+            }
+        }
+    }
+
+    if (republish && reference) {
+        auto remaining = getDefaultView(*reference);
+        if (!remaining.empty()) {
+            publishEntries(remaining);
+        }
+    }
+
+    if (mode != RemoveMode::Deferred) {
+        // Retain the batch until physical cleanup has succeeded.
+        auto deleted = cache->deleteLayerItems(items);
+        if (!deleted) {
+            return LINGLONG_ERR(deleted);
+        }
+
+        auto committed = cache->commit();
+        if (!committed) {
+            return LINGLONG_ERR(committed);
+        }
+    }
+
+    if (info.kind == "app") {
+        updateSharedInfo();
+    }
+
+    if (mode == RemoveMode::Deferred) {
+        // Entries are withdrawn, but callers must retain runtime caches with the content.
+        return std::vector<LayerItem>{};
+    }
+    return items;
+}
+
+utils::error::Result<void> OSTreeRepo::finishRemovingLayer(const RepositoryWriteLock &writeLock,
+                                                           const LayerItem &item) noexcept
+{
+    LINGLONG_TRACE("finish removing layer");
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    if (item.state != LayerState::Removing || !item.deleted.value_or(false)) {
+        return LINGLONG_ERR("layer has not entered removal");
+    }
+
+    auto signs = unexportLayerSignData(getEntriesDir(), item);
+    if (!signs) {
+        return LINGLONG_ERR(signs);
+    }
+
     auto removed = undeployedLayer(item);
     if (!removed) {
-        // continue anyway since we've already unset the ostree ref and deleted from db
-        LogW("failed to remove layer dir: {}", removed.error());
+        return LINGLONG_ERR(removed);
+    }
+    auto res = removeOstreeRef(item);
+    if (!res) {
+        return LINGLONG_ERR(res);
+    }
+    return LINGLONG_OK;
+}
+
+utils::error::Result<std::optional<LayerItem>>
+OSTreeRepo::handleLocalLayerState(const RepositoryWriteLock &writeLock,
+                                  const package::Reference &ref,
+                                  const std::string &module) noexcept
+{
+    LINGLONG_TRACE("handle pulled layer state");
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    auto existing = getRefModuleItem(ref, module);
+    if (existing) {
+        return existing;
     }
 
-    return LINGLONG_OK;
+    // Finish interrupted cleanup without retiring a commit retained for a running container.
+    for (const auto &item :
+         queryLayers(moduleCandidates(ref, module).deleted(true).state(LayerState::Removing))) {
+        auto result = removeLayer(writeLock, item);
+        if (!result) {
+            return LINGLONG_ERR(result);
+        }
+    }
+    return std::optional<LayerItem>{};
 }
 
 utils::error::Result<void> OSTreeRepo::undeployedLayer(const std::string &commit) noexcept
@@ -1174,78 +1999,261 @@ OSTreeRepo::undeployedLayer(const api::types::v1::RepositoryCacheLayersItem &lay
 }
 
 // clean all checkout files and refs/objects from ostree repo but reserved items
-utils::error::Result<void>
-OSTreeRepo::clean(const std::vector<api::types::v1::RepositoryCacheLayersItem> &reserved) noexcept
+utils::error::Result<void> OSTreeRepo::clean(const std::vector<LayerItem> &reserved) noexcept
 {
-    LINGLONG_TRACE(fmt::format("clean refs: {}", reserved.size()));
-
-    std::unordered_set<std::string> keepCommits;
-    keepCommits.reserve(reserved.size());
-    for (const auto &item : reserved) {
-        keepCommits.insert(item.commit);
+    LINGLONG_TRACE("clean repository");
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    auto refreshed = cache->load();
+    if (!refreshed) {
+        return LINGLONG_ERR(refreshed);
     }
 
-    g_autoptr(GHashTable) refsTable = nullptr;
-    g_autoptr(GError) gErr = nullptr;
-    std::vector<OstreeRefEntry> existingRefs;
-    if (ostree_repo_list_refs(this->ostreeRepo.get(), nullptr, &refsTable, nullptr, &gErr)
-        == FALSE) {
-        return LINGLONG_ERR(fmt::format("ostree_repo_list_refs {}", ptr_view(gErr)));
+    utils::Transaction transaction;
+    transaction.addRollBack([this]() noexcept {
+        auto loaded = cache->load();
+        if (!loaded) {
+            LogE("failed to reload repository cache: {}", loaded.error());
+        }
+    });
+
+    auto isReserved = [&](const std::string &commit) {
+        return std::any_of(reserved.begin(), reserved.end(), [&](const auto &item) {
+            return item.commit == commit;
+        });
+    };
+
+    std::map<std::string, std::vector<LayerItem>> groups;
+    for (const auto &item : queryLayers(LayerQuery::all())) {
+        if (!isReserved(item.commit)) {
+            groups[referenceKey(item)].push_back(item);
+        }
     }
 
-    g_hash_table_foreach(
-      refsTable,
-      [](gpointer key, gpointer value, gpointer data) {
-          auto *entries = static_cast<std::vector<OstreeRefEntry> *>(data);
-          entries->push_back(
-            OstreeRefEntry{ static_cast<const char *>(key), static_cast<const char *>(value) });
-      },
-      &existingRefs);
+    for (auto &[name, group] : groups) {
+        auto removed = removeLayers(writeLock, std::move(group), RemoveMode::Immediate);
+        if (!removed) {
+            return LINGLONG_ERR(removed);
+        }
+    }
 
-    for (const auto &entry : existingRefs) {
-        if (keepCommits.find(entry.commit) != keepCommits.end()) {
+    auto completed = cleanOrphansLocked(writeLock);
+    if (!completed) {
+        return LINGLONG_ERR(completed);
+    }
+    transaction.commit();
+    return LINGLONG_OK;
+}
+
+utils::error::Result<void> OSTreeRepo::cleanOrphans() noexcept
+{
+    LINGLONG_TRACE("clean untracked repository content");
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    auto loaded = cache->load();
+    if (!loaded) {
+        return LINGLONG_ERR(loaded);
+    }
+    return cleanOrphansLocked(writeLock);
+}
+
+utils::error::Result<void> OSTreeRepo::cleanOrphansLocked(const RepositoryWriteLock &writeLock)
+{
+    LINGLONG_TRACE("collect untracked module deployments");
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    std::set<std::string> commits;
+    std::set<std::pair<std::string, std::string>> recordedRefs;
+    for (const auto &item : queryLayers(LayerQuery::all())) {
+        commits.insert(item.commit);
+        recordedRefs.emplace(ostreeRefSpecFromLayerItem(item), item.commit);
+    }
+    const auto sweep = [](const std::filesystem::path &root,
+                          const std::set<std::string> &keep) -> utils::error::Result<void> {
+        LINGLONG_TRACE("clean untracked deployments");
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto status = fs::symlink_status(root, ec);
+        if (status.type() == fs::file_type::not_found) {
+            return LINGLONG_OK;
+        }
+        if (!fs::is_directory(status)) {
+            return LINGLONG_ERR("invalid deployment directory " + root.string());
+        }
+        fs::directory_iterator it(root, ec);
+        for (; !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+            const auto id = it->path().filename().string();
+            // Only canonical deployment names belong to this sweep. Leave temporary
+            // directories and legacy layouts alone.
+            if (!ostree_validate_checksum_string(id.c_str(), nullptr) || keep.count(id)) {
+                continue;
+            }
+            const auto type = it->symlink_status(ec);
+            if (ec) {
+                break;
+            }
+            if (fs::is_directory(type) || fs::is_symlink(type)) {
+                fs::remove_all(it->path(), ec);
+                if (ec) {
+                    break;
+                }
+            }
+        }
+        if (ec) {
+            return LINGLONG_ERR("clean deployments in " + root.string(), ec);
+        }
+        return LINGLONG_OK;
+    };
+    auto layers = sweep(repoDir / "layers", commits);
+    if (!layers) {
+        return LINGLONG_ERR(layers);
+    }
+
+    g_autoptr(GHashTable) refs = nullptr;
+    g_autoptr(GError) error = nullptr;
+    if (!ostree_repo_list_refs(ostreeRepo.get(), nullptr, &refs, nullptr, &error)) {
+        return LINGLONG_ERR(fmt::format("list repository refs: {}", error->message));
+    }
+    GHashTableIter iter;
+    gpointer key = nullptr;
+    gpointer value = nullptr;
+    g_hash_table_iter_init(&iter, refs);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        const std::string spec(static_cast<const char *>(key));
+        const auto *commit = static_cast<const char *>(value);
+        const auto separator = spec.find(':');
+        const auto branch = spec.substr(separator == std::string::npos ? 0 : separator + 1);
+        const auto parts = common::strings::split(branch, '/');
+        if (parts.size() != 5
+            || !package::Reference::parse(
+              fmt::format("{}:{}/{}/{}", parts[0], parts[1], parts[2], parts[3]))) {
             continue;
         }
-
-        auto removedLayer = this->undeployedLayer(entry.commit);
-        if (!removedLayer) {
-            LogW("failed to remove layer dir for {}: {}", entry.commit, removedLayer.error());
+        const auto remote = separator == std::string::npos ? "local" : spec.substr(0, separator);
+        if (recordedRefs.count({ remote + ":" + branch, commit })) {
+            continue;
         }
-
-        g_autoptr(GError) parseErr = nullptr;
-        g_autofree char *remote = nullptr;
-        g_autofree char *ref = nullptr;
-        if (ostree_parse_refspec(entry.refspec.c_str(), &remote, &ref, &parseErr) == FALSE) {
-            return LINGLONG_ERR(fmt::format("ostree_parse_refspec {}", ptr_view(parseErr)));
-        }
-
-        auto removedRef = this->removeOstreeRef(remote ? remote : "", ref ? ref : "", entry.commit);
-        if (!removedRef) {
-            return LINGLONG_ERR(removedRef);
+        if (!ostree_repo_set_ref_immediate(ostreeRepo.get(),
+                                           separator == std::string::npos ? nullptr
+                                                                          : remote.c_str(),
+                                           branch.c_str(),
+                                           nullptr,
+                                           nullptr,
+                                           &error)) {
+            return LINGLONG_ERR(fmt::format("remove ref {}: {}", spec, error->message));
         }
     }
-
-    return this->prune();
+    return prune(writeLock);
 }
 
 utils::error::Result<void> OSTreeRepo::prune()
 {
     LINGLONG_TRACE("prune ostree repo");
-    // TODO(wurongjie) Perform pruning at the right time
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+
+    return prune(writeLock);
+}
+
+utils::error::Result<void> OSTreeRepo::prune(const RepositoryWriteLock &writeLock)
+{
+    LINGLONG_TRACE("prune ostree repo under repository lock");
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+
+    auto refreshed = cache->load();
+    if (!refreshed) {
+        return LINGLONG_ERR(refreshed);
+    }
+
+    std::set<std::string> commits;
+    for (const auto &item : queryLayers(LayerQuery::all())) {
+        commits.insert(item.commit);
+    }
+
+    g_autoptr(GError) gErr = nullptr;
+    g_autoptr(GHashTable) refs = nullptr;
+    if (!ostree_repo_list_refs(ostreeRepo.get(), nullptr, &refs, nullptr, &gErr)) {
+        return LINGLONG_ERR(fmt::format("cannot list repository refs: {}", ptr_view(gErr)));
+    }
+
+    constexpr std::string_view commitRefPrefix = "local:linglong/layers/";
+    GHashTableIter iter;
+    gpointer key = nullptr;
+    gpointer value = nullptr;
+    g_hash_table_iter_init(&iter, refs);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        const std::string_view name(static_cast<const char *>(key));
+        if (name.rfind(commitRefPrefix, 0) != 0) {
+            commits.emplace(static_cast<const char *>(value));
+        }
+    }
+
+    g_autoptr(GHashTable) reachable = ostree_repo_traverse_new_reachable();
+    for (const auto &commit : commits) {
+        // Traversal tolerates missing commits. Validate each retention root before pruning.
+        g_autoptr(GVariant) commitData = nullptr;
+        if (!ostree_repo_load_commit(ostreeRepo.get(),
+                                     commit.c_str(),
+                                     &commitData,
+                                     nullptr,
+                                     &gErr)) {
+            return LINGLONG_ERR(fmt::format("cannot load commit {}: {}", commit, ptr_view(gErr)));
+        }
+
+        if (!ostree_repo_traverse_commit_union(ostreeRepo.get(),
+                                               commit.c_str(),
+                                               0,
+                                               reachable,
+                                               nullptr,
+                                               &gErr)) {
+            return LINGLONG_ERR(
+              fmt::format("cannot traverse commit {}: {}", commit, ptr_view(gErr)));
+        }
+    }
+
+    // Per-commit refs from earlier installations no longer determine content retention.
+    g_hash_table_iter_init(&iter, refs);
+    while (g_hash_table_iter_next(&iter, &key, nullptr)) {
+        const std::string_view name(static_cast<const char *>(key));
+        if (name.rfind(commitRefPrefix, 0) != 0) {
+            continue;
+        }
+        if (!ostree_repo_set_ref_immediate(ostreeRepo.get(),
+                                           "local",
+                                           name.data() + std::string_view("local:").size(),
+                                           nullptr,
+                                           nullptr,
+                                           &gErr)) {
+            return LINGLONG_ERR(
+              fmt::format("cannot remove obsolete commit ref {}: {}", name, ptr_view(gErr)));
+        }
+    }
+
+    OstreeRepoPruneOptions options{};
+    options.flags = OSTREE_REPO_PRUNE_FLAGS_NONE;
+    options.reachable = reachable;
+
     [[maybe_unused]] gint out_objects_total = 0;
     [[maybe_unused]] gint out_objects_pruned = 0;
     [[maybe_unused]] guint64 out_pruned_object_size_total = 0;
-    g_autoptr(GError) gErr = nullptr;
-    if (ostree_repo_prune(this->ostreeRepo.get(),
-                          OSTREE_REPO_PRUNE_FLAGS_REFS_ONLY,
-                          0,
-                          &out_objects_total,
-                          &out_objects_pruned,
-                          &out_pruned_object_size_total,
-                          nullptr,
-                          &gErr)
+    if (ostree_repo_prune_from_reachable(this->ostreeRepo.get(),
+                                         &options,
+                                         &out_objects_total,
+                                         &out_objects_pruned,
+                                         &out_pruned_object_size_total,
+                                         nullptr,
+                                         &gErr)
         == FALSE) {
-        return LINGLONG_ERR(fmt::format("ostree_repo_prune {}", ptr_view(gErr)));
+        return LINGLONG_ERR(fmt::format("ostree_repo_prune_from_reachable {}", ptr_view(gErr)));
     }
     return LINGLONG_OK;
 }
@@ -1258,88 +2266,71 @@ OSTreeRepo::fetchRefMetaData(const package::ReferenceWithRepo &refRepo,
     auto repoName = refRepo.repo.alias.value_or(refRepo.repo.name);
 
     g_autoptr(GError) gErr = nullptr;
-    auto refCandidates = buildPullRefCandidates(refRepo.reference, module);
-    auto refString = refCandidates.front();
-    LINGLONG_TRACE(fmt::format("fetch info.json from {}:{}", repoName, refString));
+    const auto refCandidates = buildPullRefCandidates(refRepo.reference, module);
+    LINGLONG_TRACE(fmt::format("fetch metadata for {}:{}", repoName, refCandidates.front()));
 
-    for (size_t idx = 0; idx < refCandidates.size(); ++idx) {
-        refString = refCandidates[idx];
+    g_autoptr(GHashTable) remoteRefs = nullptr;
+    if (!ostree_repo_remote_list_refs(ostreeRepo.get(),
+                                      repoName.c_str(),
+                                      &remoteRefs,
+                                      nullptr,
+                                      &gErr)) {
+        return LINGLONG_ERR(fmt::format("ostree_repo_remote_list_refs {}", ptr_view(gErr)));
+    }
 
-        GVariantBuilder builder = this->initOStreePullOptions(refString);
-        if (fetchPackageInfo) {
-            std::vector<const char *> subdirs{ "/info.json", nullptr };
-            g_variant_builder_add(&builder,
-                                  "{s@v}",
-                                  "subdirs",
-                                  g_variant_new_variant(g_variant_new_strv(subdirs.data(), -1)));
-        } else {
-            g_variant_builder_add(
-              &builder,
-              "{s@v}",
-              "flags",
-              g_variant_new_variant(g_variant_new_int32(OSTREE_REPO_PULL_FLAGS_COMMIT_ONLY)));
-        }
-
-        g_autoptr(GVariant) pull_options = g_variant_ref_sink(g_variant_builder_end(&builder));
-        auto status = ostree_repo_pull_with_options(this->ostreeRepo.get(),
-                                                    repoName.c_str(),
-                                                    pull_options,
-                                                    nullptr,
-                                                    nullptr,
-                                                    &gErr);
-        if (status != FALSE) {
+    std::string checksum;
+    for (const auto &candidate : refCandidates) {
+        const auto *revision =
+          static_cast<const char *>(g_hash_table_lookup(remoteRefs, candidate.c_str()));
+        if (revision) {
+            checksum = revision;
             break;
         }
-
-        if (idx + 1 == refCandidates.size() || !shouldFallbackToRuntimeBranch(module, gErr)) {
-            return LINGLONG_ERR(fmt::format("ostree_repo_pull_with_options {}", ptr_view(gErr)));
-        }
-
-        LogW("ostree_repo_pull_with_options failed with [{}]: {}", gErr->code, gErr->message);
-        LogW("fallback to module runtime, fetch {}", refCandidates[idx + 1]);
-        g_clear_error(&gErr);
     }
-    g_clear_error(&gErr);
-
-    auto removeRef = utils::finally::finally([this, &repoName, &refString] {
-        g_autoptr(GError) gErr = nullptr;
-        if (ostree_repo_set_ref_immediate(this->ostreeRepo.get(),
-                                          repoName.c_str(),
-                                          refString.c_str(),
-                                          nullptr,
-                                          nullptr,
-                                          &gErr)
-            == FALSE) {
-            LogE("ostree_repo_set_ref_immediate {}", ptr_view(gErr));
-        }
-    });
-
-    g_autofree char *resolved_rev = NULL;
-    if (!ostree_repo_resolve_rev(this->ostreeRepo.get(),
-                                 refString.c_str(),
-                                 FALSE,
-                                 &resolved_rev,
-                                 &gErr)) {
-        return LINGLONG_ERR(fmt::format("ostree_repo_resolve_rev {}", ptr_view(gErr)));
+    if (checksum.empty()) {
+        return LINGLONG_ERR(
+          fmt::format("remote module not found: {}:{}", repoName, refCandidates.front()));
     }
-    g_clear_error(&gErr);
+
+    // A checksum pull fetches objects without updating any local branch refs.
+    GVariantBuilder builder = initOStreePullOptions(checksum);
+    if (fetchPackageInfo) {
+        const char *subdirs[] = { "/info.json", nullptr };
+        g_variant_builder_add(&builder,
+                              "{s@v}",
+                              "subdirs",
+                              g_variant_new_variant(g_variant_new_strv(subdirs, -1)));
+    } else {
+        g_variant_builder_add(
+          &builder,
+          "{s@v}",
+          "flags",
+          g_variant_new_variant(g_variant_new_int32(OSTREE_REPO_PULL_FLAGS_COMMIT_ONLY)));
+    }
+    g_autoptr(GVariant) options = g_variant_ref_sink(g_variant_builder_end(&builder));
+    if (!ostree_repo_pull_with_options(ostreeRepo.get(),
+                                       repoName.c_str(),
+                                       options,
+                                       nullptr,
+                                       nullptr,
+                                       &gErr)) {
+        return LINGLONG_ERR(fmt::format("ostree_repo_pull_with_options {}", ptr_view(gErr)));
+    }
 
     if (!fetchPackageInfo) {
-        return RefMetaData(resolved_rev);
+        return RefMetaData(checksum);
     }
 
     g_autofree char *commit = nullptr;
     g_autoptr(GFile) layerRootDir = nullptr;
-    if (ostree_repo_read_commit(this->ostreeRepo.get(),
-                                refString.c_str(),
-                                &layerRootDir,
-                                &commit,
-                                nullptr,
-                                &gErr)
-        == 0) {
+    if (!ostree_repo_read_commit(ostreeRepo.get(),
+                                 checksum.c_str(),
+                                 &layerRootDir,
+                                 &commit,
+                                 nullptr,
+                                 &gErr)) {
         return LINGLONG_ERR(fmt::format("ostree_repo_read_commit {}", ptr_view(gErr)));
     }
-    g_clear_error(&gErr);
 
     g_autoptr(GFile) infoFile = g_file_resolve_relative_path(layerRootDir, "info.json");
     g_autofree gchar *content = nullptr;
@@ -1349,7 +2340,7 @@ OSTreeRepo::fetchRefMetaData(const package::ReferenceWithRepo &refRepo,
     }
     g_clear_error(&gErr);
 
-    return RefMetaData(resolved_rev, std::string_view(content, length));
+    return RefMetaData(checksum, std::string_view(content, length));
 }
 
 utils::error::Result<api::types::v1::PackageInfoV2> OSTreeRepo::fetchRemotePackageInfo(
@@ -1362,7 +2353,7 @@ utils::error::Result<api::types::v1::PackageInfoV2> OSTreeRepo::fetchRemotePacka
         return LINGLONG_ERR("failed to create temporary directory", temporaryDirectory);
     }
 
-    auto temporaryRepo = OSTreeRepo::create(temporaryDirectory->path(), this->cfg);
+    auto temporaryRepo = OSTreeRepo::loadOrCreate(temporaryDirectory->path(), this->cfg);
     if (!temporaryRepo) {
         return LINGLONG_ERR("failed to create temporary repository", temporaryRepo);
     }
@@ -1474,14 +2465,138 @@ bool OSTreeRepo::shouldFallbackToRuntimeBranch(const std::string &module,
       && strstr(gErr->message, "No such branch") != nullptr;
 }
 
-utils::error::Result<void> OSTreeRepo::pull(service::Task &taskContext,
-                                            const package::ReferenceWithRepo &refRepo,
-                                            const std::string &module) noexcept
+utils::error::Result<void> OSTreeRepo::prepareModules(service::Task &taskContext,
+                                                      const package::Reference &ref,
+                                                      const std::vector<std::string> &modules,
+                                                      const ModuleSources &sources,
+                                                      LayerView *view,
+                                                      AppVersionPolicy appVersionPolicy) noexcept
+{
+    LINGLONG_TRACE("prepare modules of " + ref.toString());
+    if (std::all_of(modules.begin(), modules.end(), [](const auto &module) {
+            return module.empty();
+        })) {
+        return LINGLONG_ERR("no modules to prepare");
+    }
+
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+
+    auto refreshed = cache->load();
+    if (!refreshed) {
+        return LINGLONG_ERR(refreshed);
+    }
+    if (findPrimaryModule(modules.begin(), modules.end()) == modules.end()) {
+        auto checked = checkExtraModuleInstall(ref);
+        if (!checked) {
+            return LINGLONG_ERR(checked);
+        }
+    }
+
+    utils::Transaction transaction;
+    transaction.addRollBack([this]() noexcept {
+        auto loaded = cache->load();
+        if (!loaded) {
+            LogE("failed to reload repository cache: {}", loaded.error());
+        }
+    });
+
+    std::vector<LayerItem> items;
+    for (const auto &module : modules) {
+        if (module.empty()) {
+            continue;
+        }
+
+        if (taskContext.isTaskDone()) {
+            return LINGLONG_ERR("task was cancelled");
+        }
+
+        if (std::any_of(items.begin(), items.end(), [&](const auto &item) {
+                const auto &name = item.info.packageInfoV2Module;
+                return moduleKey(name) == moduleKey(module);
+            })) {
+            continue;
+        }
+
+        const auto source = sources.find(module);
+        auto item =
+          prepareModule(writeLock,
+                        taskContext,
+                        ref,
+                        module,
+                        source == sources.end() ? std::nullopt : std::optional{ source->second });
+        if (!item) {
+            return LINGLONG_ERR(item);
+        }
+        items.push_back(std::move(*item));
+    }
+
+    if (taskContext.isTaskDone()) {
+        return LINGLONG_ERR("task was cancelled");
+    }
+
+    auto completed = commitLayers(writeLock, std::move(items), view, appVersionPolicy);
+    if (!completed) {
+        return LINGLONG_ERR(completed);
+    }
+    transaction.commit();
+    return LINGLONG_OK;
+}
+
+utils::error::Result<LayerItem>
+OSTreeRepo::prepareModule(const RepositoryWriteLock &writeLock,
+                          service::Task &taskContext,
+                          const package::Reference &ref,
+                          const std::string &module,
+                          const std::optional<api::types::v1::Repo> &remoteRepo) noexcept
+{
+    LINGLONG_TRACE(fmt::format("prepare module {} of {}", module, ref.toString()));
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+
+    auto handled = handleLocalLayerState(writeLock, ref, module);
+    if (!handled) {
+        return LINGLONG_ERR(handled);
+    }
+
+    if (!handled->has_value()) {
+        if (!remoteRepo) {
+            return LINGLONG_ERR(
+              "module is not available locally and no remote repository was provided: "
+              + ref.toString() + "/" + module);
+        }
+
+        const package::ReferenceWithRepo source{ .repo = *remoteRepo, .reference = ref };
+        auto downloaded = downloadLayer(writeLock, taskContext, source, module);
+        if (!downloaded) {
+            return LINGLONG_ERR(downloaded);
+        }
+
+        auto staged = stageLayer(writeLock, std::move(*downloaded));
+        if (!staged) {
+            return LINGLONG_ERR(staged);
+        }
+        handled->emplace(std::move(*staged));
+    }
+
+    return checkoutLayer(writeLock, std::move(**handled));
+}
+
+utils::error::Result<LayerItem> OSTreeRepo::downloadLayer(const RepositoryWriteLock &writeLock,
+                                                          service::Task &taskContext,
+                                                          const package::ReferenceWithRepo &refRepo,
+                                                          const std::string &module) noexcept
 {
     auto repoName = refRepo.repo.alias.value_or(refRepo.repo.name);
     auto refCandidates = buildPullRefCandidates(refRepo.reference, module);
     auto refString = refCandidates.front();
-    LINGLONG_TRACE(fmt::format("pull {} from {}", refString, repoName));
+    LINGLONG_TRACE(fmt::format("download {} from {}", refString, repoName));
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
 
     auto *cancellable = taskContext.cancellable();
 
@@ -1531,7 +2646,7 @@ utils::error::Result<void> OSTreeRepo::pull(service::Task &taskContext,
 
     g_clear_error(&gErr);
     if (ostree_repo_read_commit(this->ostreeRepo.get(),
-                                refString.c_str(),
+                                (repoName + ":" + refString).c_str(),
                                 &layerRootDir,
                                 &commit,
                                 cancellable,
@@ -1546,48 +2661,27 @@ utils::error::Result<void> OSTreeRepo::pull(service::Task &taskContext,
     if (!g_file_load_contents(infoFile, nullptr, &content, nullptr, nullptr, &gErr)) {
         return LINGLONG_ERR(fmt::format("g_file_load_contents: {}", ptr_view(gErr)));
     }
+
     auto info = utils::serialize::parsePackageInfo(content);
     if (!info) {
         return LINGLONG_ERR(info);
+    }
+
+    auto reference = package::Reference::fromPackageInfo(*info);
+    if (!reference) {
+        return LINGLONG_ERR(reference);
+    }
+    if (ostreeSpecFromReferenceV2(*reference, std::nullopt, info->packageInfoV2Module)
+        != refString) {
+        return LINGLONG_ERR(
+          fmt::format("downloaded metadata does not match requested branch {}", refString));
     }
 
     item.commit = commit;
     item.info = *info;
     item.repo = repoName;
 
-    auto layerDir = this->ensureEmptyLayerDir(item.commit);
-    if (!layerDir) {
-        return LINGLONG_ERR(layerDir);
-    }
-
-    auto result = this->handleRepositoryUpdate(*layerDir, item);
-    if (!result) {
-        return LINGLONG_ERR(result);
-    }
-
-    return LINGLONG_OK;
-}
-
-utils::error::Result<std::vector<api::types::v1::PackageInfoV2>>
-OSTreeRepo::listLocal() const noexcept
-{
-    std::vector<api::types::v1::PackageInfoV2> pkgInfos;
-    auto items = this->cache->queryExistingLayerItem();
-    for (const auto &item : items) {
-        if (item.deleted && item.deleted.value()) {
-            continue;
-        }
-
-        pkgInfos.emplace_back(item.info);
-    }
-
-    return pkgInfos;
-}
-
-utils::error::Result<std::vector<api::types::v1::RepositoryCacheLayersItem>>
-OSTreeRepo::listLayerItem() const noexcept
-{
-    return this->cache->queryExistingLayerItem();
+    return item;
 }
 
 utils::error::Result<int64_t>
@@ -1604,45 +2698,22 @@ OSTreeRepo::getLayerCreateTime(const api::types::v1::RepositoryCacheLayersItem &
 utils::error::Result<std::vector<api::types::v1::PackageInfoV2>>
 OSTreeRepo::listLocalApps() const noexcept
 {
-    LINGLONG_TRACE("list local latest package");
+    LINGLONG_TRACE("list default local applications");
 
-    auto allPkgs = this->listLocal();
-    if (!allPkgs) {
-        return LINGLONG_ERR(allPkgs);
-    }
-
+    auto layers = queryLayers(LayerQuery::available().kind("app").primary());
+    const auto apps = selectDefaultApps(layers);
     std::vector<api::types::v1::PackageInfoV2> appPkgs;
-    for (const auto &pkg : *allPkgs) {
-        if (pkg.kind == "app") {
-            appPkgs.push_back(pkg);
-        }
+    appPkgs.reserve(apps.size());
+    for (const auto &[ref, index] : apps) {
+        appPkgs.push_back(std::move(layers[index].info));
     }
 
-    // apps sharing the same ID and channel are considered the same app
     std::sort(appPkgs.begin(), appPkgs.end(), [](const auto &lhs, const auto &rhs) {
         if (lhs.id != rhs.id) {
             return lhs.id < rhs.id;
         }
-        if (lhs.channel != rhs.channel) {
-            return lhs.channel < rhs.channel;
-        }
-
-        auto lhsVer = package::Version::parse(lhs.version);
-        auto rhsVer = package::Version::parse(rhs.version);
-        if (!lhsVer) {
-            return false;
-        } else if (!rhsVer) {
-            return true;
-        }
-        return *lhsVer > *rhsVer;
+        return lhs.channel < rhs.channel;
     });
-    // return only latest version of each app
-    appPkgs.erase(std::unique(appPkgs.begin(),
-                              appPkgs.end(),
-                              [](const auto &lhs, const auto &rhs) {
-                                  return lhs.id == rhs.id && lhs.channel == rhs.channel;
-                              }),
-                  appPkgs.end());
 
     return appPkgs;
 }
@@ -1703,8 +2774,8 @@ OSTreeRepo::searchRemote(const package::FuzzyReference &fuzzyRef,
         }
     }
 
-    // use current CPU architecture if no architecture is specified
-    auto arch = fuzzyRef.arch.value_or(package::Architecture::currentCPUArchitecture()).toString();
+    const auto arch =
+      fuzzyRef.arch.value_or(package::Architecture::currentCPUArchitecture()).toString();
     char *archStr = strndup(arch.data(), arch.size());
     if (archStr == nullptr) {
         return LINGLONG_ERR(fmt::format("strndup arch failed: {}", arch));
@@ -1752,9 +2823,10 @@ OSTreeRepo::searchRemote(const package::FuzzyReference &fuzzyRef,
 
         auto *item = (request_register_struct_t *)entry->data;
         nlohmann::json pkgJson = nlohmann::json::object();
-        if (item->arch != nullptr) {
-            pkgJson["arch"] = nlohmann::json::array({ item->arch });
+        if (!item->arch || arch != item->arch) {
+            continue;
         }
+        pkgJson["arch"] = nlohmann::json::array({ item->arch });
         if (item->base != nullptr) {
             pkgJson["base"] = item->base;
         }
@@ -1816,12 +2888,48 @@ utils::error::Result<repo::RemotePackages>
 OSTreeRepo::matchRemoteByPriority(const package::FuzzyReference &fuzzyRef,
                                   const std::optional<api::types::v1::Repo> &repo) const noexcept
 {
+    return matchRemoteGroup(withDefaultChannel(fuzzyRef), repo, nullptr);
+}
+
+utils::error::Result<repo::RemotePackages> OSTreeRepo::matchRemoteReferenceByPriority(
+  const package::Reference &ref, const std::optional<api::types::v1::Repo> &repo) const noexcept
+{
+    LINGLONG_TRACE("match an exact remote reference by priority");
+    auto fuzzy = package::FuzzyReference::parse(ref.toString());
+    if (!fuzzy) {
+        return LINGLONG_ERR(fuzzy);
+    }
+    return matchRemoteGroup(*fuzzy, repo, &ref);
+}
+
+utils::error::Result<repo::RemotePackages>
+OSTreeRepo::matchRemoteGroup(const package::FuzzyReference &fuzzyRef,
+                             const std::optional<api::types::v1::Repo> &repo,
+                             const package::Reference *exactRef) const noexcept
+{
     LINGLONG_TRACE("match remote packages by priority");
 
-    repo::RemotePackages remotePackages;
+    auto search = [&](const api::types::v1::Repo &remote) {
+        auto result = searchRemote(fuzzyRef, remote, true);
+        if (result && exactRef) {
+            auto &packages = *result;
+            packages.erase(std::remove_if(packages.begin(),
+                                          packages.end(),
+                                          [&](const auto &info) {
+                                              return info.id != exactRef->id
+                                                || info.channel != exactRef->channel
+                                                || info.version != exactRef->version.toString()
+                                                || info.arch.empty()
+                                                || info.arch.front() != exactRef->arch.toString();
+                                          }),
+                           packages.end());
+        }
+        return result;
+    };
 
+    repo::RemotePackages remotePackages;
     if (repo) {
-        auto list = this->searchRemote(fuzzyRef, *repo, true);
+        auto list = search(*repo);
         if (!list) {
             return LINGLONG_ERR(fmt::format("failed to search remote packages from {}", repo->name),
                                 utils::error::ErrorCode::NetworkError);
@@ -1835,7 +2943,7 @@ OSTreeRepo::matchRemoteByPriority(const package::FuzzyReference &fuzzyRef,
         auto repos = this->getPriorityGroupedRepos();
         for (const auto &repoGroup : repos) {
             for (const auto &repo : repoGroup) {
-                auto list = this->searchRemote(fuzzyRef, repo, true);
+                auto list = search(repo);
                 if (!list) {
                     LogW("failed to search remote packages from {}: {}", repo.name, list.error());
                     continue;
@@ -1864,20 +2972,35 @@ OSTreeRepo::matchRemoteByPriority(const package::FuzzyReference &fuzzyRef,
     return remotePackages;
 }
 
-utils::error::Result<void>
-OSTreeRepo::unexportAppEntries(const std::filesystem::path &rootEntriesDir,
-                               const std::vector<std::filesystem::path> &layerDirs) noexcept
+utils::error::Result<void> OSTreeRepo::unexportAppEntries(
+  const std::filesystem::path &rootEntriesDir, const std::vector<LayerItem> &items) noexcept
 {
     LINGLONG_TRACE("unexport app entries");
 
-    if (layerDirs.empty()) {
+    if (items.empty()) {
         return LINGLONG_OK;
     }
 
+    std::error_code ec;
+    const auto exists = std::filesystem::exists(rootEntriesDir, ec);
+    if (ec) {
+        return LINGLONG_ERR("cannot check entries directory", ec);
+    }
+    if (!exists) {
+        return LINGLONG_OK;
+    }
+    const auto isDirectory = std::filesystem::is_directory(rootEntriesDir, ec);
+    if (ec) {
+        return LINGLONG_ERR("cannot inspect entries directory", ec);
+    }
+    if (!isDirectory) {
+        return LINGLONG_ERR("entries path is not a directory");
+    }
+
     std::vector<QString> layerDirPrefixes;
-    layerDirPrefixes.reserve(layerDirs.size());
-    for (const auto &path : layerDirs) {
-        layerDirPrefixes.emplace_back(QString::fromStdString(path.string()));
+    layerDirPrefixes.reserve(items.size());
+    for (const auto &item : items) {
+        layerDirPrefixes.emplace_back(QString::fromStdString(layerPath(item.commit).string()));
     }
 
     QDir entriesDir(rootEntriesDir.c_str());
@@ -1926,7 +3049,7 @@ OSTreeRepo::unexportAppEntries(const std::filesystem::path &rootEntriesDir,
         }
 
         if (!entriesDir.remove(it.filePath())) {
-            LogE("Failed to remove {}", it.filePath().toStdString());
+            return LINGLONG_ERR("failed to remove entry " + it.filePath().toStdString());
         }
     }
 
@@ -1935,17 +3058,8 @@ OSTreeRepo::unexportAppEntries(const std::filesystem::path &rootEntriesDir,
     // unexport batch. This keeps the wrapper alive across upgrades and module-level
     // uninstalls and removes it when the last layer of the app is uninstalled.
     std::vector<std::string> handledAppIDs;
-    for (const auto &layerPath : layerDirs) {
-        package::LayerDir layerDir(layerPath);
-        auto infoResult = layerDir.info();
-        if (!infoResult) {
-            LogW("Failed to read info from {}: {}",
-                 layerPath.string(),
-                 infoResult.error().message());
-            continue;
-        }
-
-        auto appID = infoResult->id;
+    for (const auto &removed : items) {
+        const auto &appID = removed.info.id;
         if (std::find(handledAppIDs.cbegin(), handledAppIDs.cend(), appID)
             != handledAppIDs.cend()) {
             continue;
@@ -1954,13 +3068,11 @@ OSTreeRepo::unexportAppEntries(const std::filesystem::path &rootEntriesDir,
 
         // Is there still an undeleted layer with the same app id that is not part of this
         // unexport batch?
-        auto remaining =
-          this->cache->queryLayerItem(repoCacheQuery{ .id = appID, .deleted = false });
+        auto remaining = queryLayers(LayerQuery::all().deleted(false).id(appID));
         auto hasOtherLayer =
           std::any_of(remaining.cbegin(), remaining.cend(), [&](const auto &item) {
-              auto itemPath = this->layerPath(item.commit).lexically_normal();
-              return std::none_of(layerDirs.cbegin(), layerDirs.cend(), [&](const auto &p) {
-                  return p.lexically_normal() == itemPath;
+              return std::none_of(items.cbegin(), items.cend(), [&](const auto &removed) {
+                  return removed.commit == item.commit;
               });
           });
 
@@ -1986,8 +3098,6 @@ OSTreeRepo::unexportAppEntries(const std::filesystem::path &rootEntriesDir,
             LogW("Failed to remove {}: {}", appBinDir.string(), ec.message());
         }
     }
-
-    this->updateSharedInfo();
 
     const QString entriesRoot = entriesDir.absolutePath();
     std::function<void(const QString &path)> removeEmptySubdirectories =
@@ -2025,131 +3135,55 @@ OSTreeRepo::unexportAppEntries(const std::filesystem::path &rootEntriesDir,
     return LINGLONG_OK;
 }
 
-void OSTreeRepo::unexportAppReference(const package::Reference &ref,
-                                      const std::optional<std::string> &module) noexcept
+utils::error::Result<void> OSTreeRepo::publishReference(const package::Reference &ref) noexcept
 {
-    auto items = this->cache->queryLayerItem(repoCacheQuery{
-      .id = ref.id,
-      .channel = ref.channel,
-      .version = ref.version.toString(),
-      .module = module,
-      .architecture = ref.arch.toString(),
-    });
-    if (items.empty()) {
-        LogE("Failed to unexport app reference {}: no layer found", ref.toString());
-        return;
+    LINGLONG_TRACE("publish installed application modules");
+    RepositoryWriteLock lock(repoDir);
+    if (!lock) {
+        return LINGLONG_ERR("cannot lock repository");
     }
-
-    std::vector<std::filesystem::path> layerDirs;
-    for (const auto &item : items) {
-        if (item.info.kind != "app") {
-            continue;
-        }
-
-        auto layerDir = this->getLayerDir(item);
-        if (!layerDir) {
-            LogE("Failed to unexport app module {}: {}",
-                 item.info.packageInfoV2Module,
-                 layerDir.error().message());
-            continue;
-        }
-        layerDirs.emplace_back(layerDir->path());
+    auto loaded = cache->load();
+    if (!loaded) {
+        return LINGLONG_ERR(loaded);
     }
-
-    if (layerDirs.empty()) {
-        LogW("No app module entries unexported for {}", ref.toString());
-        return;
+    auto view = getDefaultView(ref);
+    if (view.empty()) {
+        return LINGLONG_ERR("no installed view for " + ref.toString());
     }
-
-    auto ret = this->unexportAppEntries(this->getEntriesDir(), layerDirs);
-    if (!ret) {
-        LogE("Failed to unexport app reference {}: {}", ref.toString(), ret.error().message());
-    }
+    publishEntries(view);
+    updateSharedInfo();
+    return LINGLONG_OK;
 }
 
-void OSTreeRepo::exportAppReference(const package::Reference &ref,
-                                    const std::optional<std::string> &module) noexcept
+void OSTreeRepo::publishEntries(const LayerView &view) noexcept
 {
-    QDir entriesDir(this->getEntriesDir().c_str());
-    if (!entriesDir.exists()) {
-        entriesDir.mkpath(".");
-    }
-
-    auto items = this->cache->queryLayerItem(repoCacheQuery{
-      .id = ref.id,
-      .channel = ref.channel,
-      .version = ref.version.toString(),
-      .module = module,
-      .deleted = false,
-      .architecture = ref.arch.toString(),
-    });
-    if (items.empty()) {
-        LogE("Failed to export app reference {}: no layer found", ref.toString());
+    const auto &primary = view.front();
+    if (primary.info.kind != "app") {
         return;
     }
 
-    bool exported = false;
-    for (const auto &item : items) {
-        if (item.info.kind != "app") {
-            continue;
+    std::error_code ec;
+    std::filesystem::create_directories(getEntriesDir(), ec);
+    if (ec) {
+        LogW("Cannot create application entries directory: {}", ec.message());
+        return;
+    }
+    auto retired = queryLayers(
+      LayerQuery::all().deleted(true).id(primary.info.id).architecture(primary.info.arch.front()));
+    auto withdrawn = unexportAppEntries(getEntriesDir(), retired);
+    if (!withdrawn) {
+        LogW("Cannot withdraw old application entries: {}", withdrawn.error());
+        return;
+    }
+    auto wrapper = exportAppBinaries(getEntriesDir(), primary);
+    if (!wrapper) {
+        LogW("Cannot publish {} wrapper: {}", primary.info.id, wrapper.error());
+    }
+    for (const auto &layer : view) {
+        auto result = exportAppEntries(getEntriesDir(), layer);
+        if (!result) {
+            LogW("Cannot publish {}: {}", layer.commit, result.error());
         }
-
-        auto ret = exportAppEntries(entriesDir.absolutePath().toStdString(), item);
-        if (!ret) {
-            LogE("Failed to export app module {}: {}",
-                 item.info.packageInfoV2Module,
-                 ret.error().message());
-            continue;
-        }
-        exported = true;
-    }
-
-    if (!exported) {
-        LogW("No app module entries exported for {}", ref.toString());
-        return;
-    }
-    this->updateSharedInfo();
-}
-
-void OSTreeRepo::exportLayerSignData(const package::Reference &ref,
-                                     const std::string &module) noexcept
-{
-    auto items = this->cache->queryLayerItem(repoCacheQuery{
-      .id = ref.id,
-      .channel = ref.channel,
-      .version = ref.version.toString(),
-      .module = module,
-      .deleted = false,
-      .architecture = ref.arch.toString(),
-    });
-    for (const auto &item : items) {
-        this->exportLayerSignData(item);
-        return;
-    }
-
-    LogE("Failed to export sign data for {}/{}: no layer found", ref.toString(), module);
-}
-
-void OSTreeRepo::exportLayerSignData(const api::types::v1::RepositoryCacheLayersItem &item) noexcept
-{
-    auto ret = this->exportLayerSignData(this->getEntriesDir(), item);
-    if (!ret) {
-        LogE("Failed to export sign data for {}/{}: {}",
-             item.info.id,
-             item.info.packageInfoV2Module,
-             ret.error().message());
-    }
-}
-
-void OSTreeRepo::unexportLayerSignData(
-  const api::types::v1::RepositoryCacheLayersItem &item) noexcept
-{
-    auto ret = this->unexportLayerSignData(this->getEntriesDir(), item);
-    if (!ret) {
-        LogE("Failed to unexport sign data for {}/{}: {}",
-             item.info.id,
-             item.info.packageInfoV2Module,
-             ret.error().message());
     }
 }
 
@@ -2230,7 +3264,17 @@ utils::error::Result<void> OSTreeRepo::exportDir(const std::string &appID,
                 // 如果原始文件不存在，当前source作为原始文件
                 auto originPath = source_path.string() + ".linyaps.original";
                 if (!std::filesystem::exists(originPath, ec)) {
-                    std::filesystem::rename(source_path, originPath, ec);
+                    // Keep the source available until the rewritten file can replace it.
+                    // Legacy copies with a single link have already been rewritten.
+                    const auto links = std::filesystem::hard_link_count(source_path, ec);
+                    if (ec) {
+                        return LINGLONG_ERR("get source link count", ec);
+                    }
+                    if (links > 1) {
+                        std::filesystem::create_hard_link(source_path, originPath, ec);
+                    } else {
+                        std::filesystem::copy_file(source_path, originPath, ec);
+                    }
                     if (ec) {
                         return LINGLONG_ERR(fmt::format("failed to backup file: {}", source_path),
                                             ec);
@@ -2254,8 +3298,8 @@ utils::error::Result<void> OSTreeRepo::exportDir(const std::string &appID,
                 if (hard_link_count > 1) {
                     auto ret = IniLikeFileRewrite(QFileInfo(sourceNewPath.c_str()), appID.c_str());
                     if (!ret) {
-                        LogW("rewrite file failed: {}", ret.error());
-                        continue;
+                        std::filesystem::remove(sourceNewPath, ec);
+                        return LINGLONG_ERR("rewrite file failed", ret);
                     }
                 }
                 std::filesystem::rename(sourceNewPath, source_path, ec);
@@ -2307,7 +3351,7 @@ utils::error::Result<void> OSTreeRepo::exportDir(const std::string &appID,
             auto target = source_path.lexically_relative(linkpath.parent_path());
             auto res = utils::relinkFileTo(linkpath, target);
             if (!res) {
-                LogE("failed to link {} to {}", linkpath.string(), target.string());
+                return LINGLONG_ERR(res);
             }
             continue;
         }
@@ -2327,37 +3371,10 @@ utils::error::Result<void> OSTreeRepo::exportDir(const std::string &appID,
 }
 
 utils::error::Result<void>
-OSTreeRepo::exportLayerEntries(const std::filesystem::path &rootEntriesDir,
-                               const api::types::v1::RepositoryCacheLayersItem &item) noexcept
-{
-    LINGLONG_TRACE(fmt::format("export {}", item.info.id));
-
-    auto signDataExported = this->exportLayerSignData(rootEntriesDir, item);
-    if (!signDataExported) {
-        return signDataExported;
-    }
-
-    // Only applications expose the regular desktop integration entries.
-    if (item.info.kind != "app") {
-        return LINGLONG_OK;
-    }
-
-    return this->exportAppEntries(rootEntriesDir, item);
-}
-
-utils::error::Result<void>
 OSTreeRepo::exportAppEntries(const std::filesystem::path &rootEntriesDir,
                              const api::types::v1::RepositoryCacheLayersItem &item) noexcept
 {
     LINGLONG_TRACE(fmt::format("export app entries for {}", item.info.id));
-
-    // Binary wrapper scripts are exported regardless of the white-listed app entries:
-    // the appid-named wrapper is generated even when the layer has no entries directory
-    // or the host lacks the export-dirs.json whitelist, so the script is always created.
-    auto binRet = this->exportAppBinaries(rootEntriesDir, item);
-    if (!binRet) {
-        return binRet;
-    }
 
     auto layerDir = getLayerDir(item);
     if (!layerDir.has_value()) {
@@ -2540,9 +3557,8 @@ OSTreeRepo::exportAppBinaries(const std::filesystem::path &rootEntriesDir,
 {
     LINGLONG_TRACE(fmt::format("export app binaries for {}", item.info.id));
 
-    // The appid-named wrapper is owned by the binary module; other modules (e.g.
-    // develop) must not overwrite it.
-    if (item.info.packageInfoV2Module != "binary") {
+    // The appid-named wrapper belongs to the selected main module.
+    if (!isPrimaryModule(item.info.packageInfoV2Module)) {
         return LINGLONG_OK;
     }
 
@@ -2576,38 +3592,24 @@ OSTreeRepo::exportAppBinaries(const std::filesystem::path &rootEntriesDir,
           fmt::format("create {}: {}", (rootEntriesDir / "share").string(), dirEc.message()));
     }
 
-    // Helper: create a wrapper script and a symlink in entries/bin/ pointing to it
-    auto exportOne = [&](const std::string &name, const std::vector<std::string> &command) -> void {
-        auto realScript = appBinDir / name;
-        auto ret = createBinaryWrapperScript(realScript, item.info.id, command);
-        if (!ret) {
-            LogW("Failed to create binary script {} for {}: {}",
-                 name,
-                 item.info.id,
-                 ret.error().message());
-            return;
-        }
-        // Create relative symlink: entries/bin/<name> → apps/APPID/bin/<name>
-        auto linkPath = binDir / name;
-        auto target = std::filesystem::path("apps") / item.info.id / "bin" / name;
-        std::error_code ec;
-        if (std::filesystem::exists(linkPath, ec) || std::filesystem::is_symlink(linkPath, ec)) {
-            // Already exists (e.g. upgrade); remove old link before creating new one
-            std::filesystem::remove(linkPath, ec);
-        }
-        std::filesystem::create_symlink(target, linkPath, ec);
-        if (ec) {
-            LogW("Failed to create symlink {} → {} for {}: {}",
-                 linkPath.string(),
-                 target.string(),
-                 item.info.id,
-                 ec.message());
-        }
-    };
+    const auto &name = item.info.id;
+    auto script = createBinaryWrapperScript(appBinDir / name, name, cmd);
+    if (!script) {
+        return LINGLONG_ERR(script);
+    }
 
-    // Always export a single script named after the appid, using the full command array
-    exportOne(item.info.id, cmd);
-
+    // The public link is relative to entries/bin, even during an entries rebuild.
+    const auto linkPath = binDir / name;
+    const auto target = std::filesystem::path("apps") / name / "bin" / name;
+    std::error_code ec;
+    std::filesystem::remove(linkPath, ec);
+    if (ec) {
+        return LINGLONG_ERR("cannot replace application wrapper link", ec);
+    }
+    std::filesystem::create_symlink(target, linkPath, ec);
+    if (ec) {
+        return LINGLONG_ERR("cannot link application wrapper", ec);
+    }
     return LINGLONG_OK;
 }
 
@@ -2700,76 +3702,189 @@ OSTreeRepo::unexportLayerSignData(const std::filesystem::path &rootEntriesDir,
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> OSTreeRepo::fixExportAllEntries() noexcept
+std::unordered_map<package::Reference, std::size_t>
+selectDefaultApps(const std::vector<LayerItem> &layers) noexcept
 {
-    auto exportVersion = repoDir / "entries/.version";
-    auto data = linglong::utils::readFile(exportVersion);
-    if (data && data == LINGLONG_EXPORT_VERSION) {
-        LogD("skip export entry, already exported: {} {}", exportVersion, *data);
-    } else {
-        auto ret = exportAllEntries();
-        if (!ret.has_value()) {
-            LogE("failed to export entries: {}", ret.error());
-            return ret;
-        } else {
-            ret = linglong::utils::writeFile(exportVersion, LINGLONG_EXPORT_VERSION);
-            if (!ret.has_value()) {
-                LogE("failed to write export version: {}", ret.error());
-                return ret;
+    std::set<std::pair<std::string, std::string>> seen;
+    std::unordered_map<package::Reference, std::size_t> defaults;
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto &item = layers[i];
+        if (!isAvailable(item) || item.info.kind != "app" || !isPrimaryModule(moduleName(item))) {
+            continue;
+        }
+        auto ref = package::Reference::fromPackageInfo(item.info);
+        if (!ref) {
+            LogW("skipping invalid application reference: {}", ref.error());
+            continue;
+        }
+        if (seen.emplace(ref->id, ref->arch.toString()).second) {
+            defaults.emplace(std::move(*ref), i);
+        } else if (moduleName(item) == "binary") {
+            // A binary can supersede a legacy runtime only within the selected reference.
+            auto selected = defaults.find(*ref);
+            if (selected != defaults.end()) {
+                selected->second = i;
             }
         }
     }
-
-    return LINGLONG_OK;
+    return defaults;
 }
 
-utils::error::Result<void> OSTreeRepo::exportAllEntries() noexcept
+utils::error::Result<std::vector<LayerView>>
+OSTreeRepo::selectDefaultViews(const std::vector<LayerItem> &layers) const noexcept
+{
+    LINGLONG_TRACE("select default installed views");
+
+    const auto apps = selectDefaultApps(layers);
+    // Group the snapshot once, preserving cache order without querying it again per reference.
+    std::unordered_map<package::Reference, std::size_t> groups;
+    std::vector<LayerView> grouped;
+    for (auto &item : layers) {
+        auto ref = package::Reference::fromPackageInfo(item.info);
+        if (!ref) {
+            return LINGLONG_ERR(ref);
+        }
+        if (item.info.kind == "app" && apps.count(*ref) == 0) {
+            continue;
+        }
+        auto [it, inserted] = groups.try_emplace(*ref, grouped.size());
+        if (inserted) {
+            grouped.emplace_back();
+        }
+        grouped[it->second].push_back(item);
+    }
+
+    std::vector<LayerView> views;
+    views.reserve(grouped.size());
+    for (auto &view : grouped) {
+        if (orderModules(view)) {
+            views.push_back(std::move(view));
+        }
+    }
+    return views;
+}
+
+utils::error::Result<void> OSTreeRepo::fixExportAllEntries() noexcept
+{
+    LINGLONG_TRACE("fix all exported entries");
+    RepositoryWriteLock writeLock(repoDir);
+    if (!writeLock) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+    auto refreshed = cache->load();
+    if (!refreshed) {
+        return LINGLONG_ERR(refreshed);
+    }
+
+    const auto exportVersion = getEntriesDir() / ".version";
+    auto data = utils::readFile(exportVersion);
+    if (data && data == LINGLONG_EXPORT_VERSION) {
+        LogD("skip export entry, already exported: {} {}", exportVersion, *data);
+        return LINGLONG_OK;
+    }
+
+    const auto layers = queryLayers(LayerQuery::available());
+    auto views = selectDefaultViews(layers);
+    if (!views) {
+        return LINGLONG_ERR(views);
+    }
+    auto exported = exportAllEntries(writeLock, layers, *views);
+    if (!exported) {
+        return LINGLONG_ERR(exported);
+    }
+    return utils::writeFile(exportVersion, LINGLONG_EXPORT_VERSION);
+}
+
+utils::error::Result<void>
+OSTreeRepo::exportAllEntries(const RepositoryWriteLock &writeLock,
+                             const std::vector<LayerItem> &layers,
+                             const std::vector<LayerView> &views) noexcept
 {
     LINGLONG_TRACE("export all entries");
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+
     std::error_code ec;
-    // 创建一个新的entries目录，使用UUID作为名称
-    auto id = QUuid::createUuid().toString(QUuid::Id128);
-    std::filesystem::path entriesDir = repoDir / ("entries_new_" + id).toStdString();
+    const auto id = QUuid::createUuid().toString(QUuid::Id128);
+    const auto entriesDir = repoDir / ("entries_new_" + id).toStdString();
     std::filesystem::create_directory(entriesDir, ec);
     if (ec) {
         return LINGLONG_ERR("create temp share directory", ec);
     }
-    // 导出所有layer到新entries目录
-    auto items = this->cache->queryExistingLayerItem();
-    for (const auto &item : items) {
-        auto ret = exportLayerEntries(entriesDir, item);
-        if (!ret.has_value()) {
-            return ret;
+    auto cleanup = utils::finally::finally([&entriesDir] {
+        std::error_code error;
+        std::filesystem::remove_all(entriesDir, error);
+        if (error) {
+            LogW("failed to clean temporary entries directory {}: {}",
+                 entriesDir.string(),
+                 error.message());
+        }
+    });
+
+    for (const auto &item : layers) {
+        auto signs = exportLayerSignData(entriesDir, item);
+        if (!signs) {
+            return LINGLONG_ERR(signs);
         }
     }
-    // 用新的entries目录替换旧的
-    std::filesystem::path workdir = repoDir;
-    auto existsOldEntries = std::filesystem::exists(workdir / "entries", ec);
+
+    for (const auto &view : views) {
+        for (const auto &layer : view) {
+            auto directory = getLayerDir(layer);
+            if (!directory) {
+                return LINGLONG_ERR(directory);
+            }
+        }
+        const auto &primary = view.front();
+        if (primary.info.kind == "app") {
+            auto wrapper = exportAppBinaries(entriesDir, primary);
+            if (!wrapper) {
+                return LINGLONG_ERR(wrapper);
+            }
+
+            for (const auto &layer : view) {
+                auto exported = exportAppEntries(entriesDir, layer);
+                if (!exported) {
+                    return LINGLONG_ERR(exported);
+                }
+            }
+        }
+    }
+
+    const auto currentEntries = getEntriesDir();
+    const auto existsOldEntries = std::filesystem::exists(currentEntries, ec);
     if (ec) {
         return LINGLONG_ERR("check entries directory", ec);
     }
     if (!existsOldEntries) {
-        std::filesystem::rename(entriesDir, workdir / "entries", ec);
+        std::filesystem::rename(entriesDir, currentEntries, ec);
         if (ec) {
             return LINGLONG_ERR("rename new entries directory", ec);
         }
     } else {
-        auto id = QUuid::createUuid().toString(QUuid::Id128).toStdString();
-        auto oldEntriesDir = workdir / ("entries_old_" + id);
-        std::filesystem::rename(workdir / "entries", oldEntriesDir, ec);
+        const auto oldID = QUuid::createUuid().toString(QUuid::Id128).toStdString();
+        const auto oldEntriesDir = repoDir / ("entries_old_" + oldID);
+        std::filesystem::rename(currentEntries, oldEntriesDir, ec);
         if (ec) {
             return LINGLONG_ERR("rename old share directory", ec);
         }
-        std::filesystem::rename(entriesDir, workdir / "entries", ec);
+        std::filesystem::rename(entriesDir, currentEntries, ec);
         if (ec) {
-            return LINGLONG_ERR("create new share symlink", ec);
+            std::error_code restored;
+            std::filesystem::rename(oldEntriesDir, currentEntries, restored);
+            if (restored) {
+                LogE("failed to restore entries directory: {}", restored.message());
+            }
+            return LINGLONG_ERR("create new share directory", ec);
         }
         std::filesystem::remove_all(oldEntriesDir, ec);
         if (ec) {
             return LINGLONG_ERR("remove old share directory", ec);
         }
     }
-    this->updateSharedInfo();
+
+    updateSharedInfo();
     return LINGLONG_OK;
 }
 
@@ -2813,54 +3928,223 @@ void OSTreeRepo::updateSharedInfo() noexcept
     }
 }
 
-bool OSTreeRepo::isMarkedDeleted(const package::Reference &ref,
-                                 const std::string &module) const noexcept
+std::vector<LayerItem> OSTreeRepo::queryLayers(const LayerQuery &query) const noexcept
 {
-    auto item = this->getLayerItem(ref, module);
-    if (!item) {
-        return false;
+    if (!query.filter()) {
+        return {};
     }
-
-    auto it = this->cache->findMatchingItem(*item);
-    if (!it) {
-        return false;
-    }
-
-    return (*it)->deleted.has_value() && *item->deleted;
+    return cache->queryLayerItem(*query.filter());
 }
 
-utils::error::Result<void> OSTreeRepo::markDeleted(const package::Reference &ref,
-                                                   bool deleted,
-                                                   const std::string &module) noexcept
+LayerView OSTreeRepo::getDefaultView(const package::Reference &ref) const noexcept
 {
-    LINGLONG_TRACE(fmt::format("mark {} to deleted", ref.toString()));
+    auto items = queryLayers(LayerQuery::available().reference(ref));
+    if (!orderModules(items)) {
+        return {};
+    }
+    return items;
+}
 
-    auto item = this->getLayerItem(ref, module);
-    if (!item) {
-        return LINGLONG_ERR(item);
+std::optional<LayerItem> OSTreeRepo::getRefModuleItem(const package::Reference &ref,
+                                                      const std::string &module) const noexcept
+{
+    // Prefer a usable main module over an interrupted checkout, then binary over runtime.
+    const auto priority = [](const LayerItem &item) {
+        return std::pair{ isAvailable(item), moduleName(item) == "binary" };
+    };
+    std::optional<LayerItem> candidate;
+    for (auto &item : queryLayers(moduleCandidates(ref, module).deleted(false))) {
+        if (!candidate || priority(item) > priority(*candidate)) {
+            candidate = std::move(item);
+        }
+    }
+    return candidate;
+}
+
+utils::error::Result<LayerItem> OSTreeRepo::stageLayer(const RepositoryWriteLock &writeLock,
+                                                       LayerItem item) noexcept
+{
+    LINGLONG_TRACE("stage acquired layer");
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
     }
 
-    auto it = this->cache->findMatchingItem(*item);
-    if (!it) {
-        return LINGLONG_ERR(it);
+    auto reference = package::Reference::fromPackageInfo(item.info);
+    if (!reference) {
+        return LINGLONG_ERR(reference);
     }
 
-    auto originalValue = (*it)->deleted;
-    std::optional<bool> deletedOpt = deleted ? std::optional<bool>(true) : std::nullopt;
+    // A fresh pull or import identifies the requested commit. A retained copy must stay
+    // hidden until the whole batch is ready, even when its deployment can be reused.
+    const auto key = moduleKey(item.info.packageInfoV2Module);
+    std::optional<LayerItem> identical;
+    std::vector<LayerItem> superseded;
+    for (auto &old : queryLayers(LayerQuery::all().reference(*reference))) {
+        if (old.commit == item.commit) {
+            if (old.state == LayerState::Removing) {
+                return LINGLONG_ERR(
+                  "identical commit is being removed; finish cleanup before installing");
+            }
+            identical = std::move(old);
+        } else if (old.state == LayerState::CheckingOut && !old.deleted.value_or(false)
+                   && moduleKey(old.info.packageInfoV2Module) == key) {
+            old.deleted = true;
+            old.state = LayerState::Removing;
+            superseded.push_back(std::move(old));
+        }
+    }
+    if (!superseded.empty()) {
+        auto retired = cache->updateLayerItems(superseded);
+        if (!retired) {
+            return LINGLONG_ERR(retired);
+        }
 
-    utils::Transaction transaction;
-    (*it)->deleted = deletedOpt;
-    transaction.addRollBack([iterator = *it, originalValue]() noexcept {
-        iterator->deleted = originalValue;
-    });
-
-    auto result = this->cache->writeToDisk();
-    if (!result) {
-        return LINGLONG_ERR(result);
+        auto committed = cache->commit();
+        if (!committed) {
+            return LINGLONG_ERR(committed);
+        }
     }
 
-    transaction.commit();
+    if (identical) {
+        return std::move(*identical);
+    }
 
+    item.state = LayerState::CheckingOut;
+    item.deleted = false;
+
+    auto added = cache->addLayerItem(item);
+    if (!added) {
+        return LINGLONG_ERR(added);
+    }
+
+    auto committed = cache->commit();
+    if (!committed) {
+        return LINGLONG_ERR(committed);
+    }
+
+    return item;
+}
+
+utils::error::Result<LayerItem> OSTreeRepo::checkoutLayer(const RepositoryWriteLock &writeLock,
+                                                          LayerItem item) noexcept
+{
+    LINGLONG_TRACE("checkout acquired layer");
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot lock repository");
+    }
+
+    if (item.state == LayerState::Removing || !item.state) {
+        return LINGLONG_ERR("layer cannot be installed");
+    }
+    auto dir = prepareLayerDirectory(item);
+    if (!dir) {
+        return LINGLONG_ERR(dir);
+    }
+    return item;
+}
+
+utils::error::Result<void> OSTreeRepo::commitLayers(const RepositoryWriteLock &writeLock,
+                                                    std::vector<LayerItem> items,
+                                                    LayerView *view,
+                                                    AppVersionPolicy appVersionPolicy,
+                                                    bool replaceModuleSet) noexcept
+{
+    LINGLONG_TRACE("commit installed modules");
+    if (!writeLock.owns(repoDir) || items.empty()) {
+        return LINGLONG_ERR("cannot commit an empty or unlocked module batch");
+    }
+    auto ref = package::Reference::fromPackageInfo(items.front().info);
+    if (!ref) {
+        return LINGLONG_ERR(ref);
+    }
+    std::set<std::string> modules;
+    for (const auto &item : items) {
+        if (referenceKey(item) != ref->toString()
+            || !modules.insert(moduleKey(item.info.packageInfoV2Module)).second) {
+            return LINGLONG_ERR("invalid module batch");
+        }
+    }
+    auto previous =
+      queryLayers(LayerQuery::available().id(ref->id).architecture(ref->arch.toString()));
+    const auto version = ref->version.toString();
+    const bool replaceAppVersions =
+      appVersionPolicy == AppVersionPolicy::ReplaceOthers && items.front().info.kind == "app";
+    std::vector<LayerItem> retired;
+    for (auto &old : previous) {
+        const bool sameReference = old.info.version == version && old.info.channel == ref->channel;
+        if (!sameReference && !(replaceAppVersions && old.info.kind == "app")) {
+            continue;
+        }
+        if (sameReference) {
+            if (!replaceModuleSet && !modules.count(moduleKey(old.info.packageInfoV2Module))) {
+                items.push_back(std::move(old));
+                continue;
+            }
+            if (std::any_of(items.begin(), items.end(), [&](const auto &item) {
+                    return item.commit == old.commit;
+                })) {
+                continue;
+            }
+        }
+        old.deleted = true;
+        retired.push_back(std::move(old));
+    }
+    if (findPrimaryModule(items.begin(), items.end()) == items.end()) {
+        return LINGLONG_ERR("installation requires a main module");
+    }
+    auto finished = finishLayers(writeLock, items);
+    if (!finished) {
+        return LINGLONG_ERR(finished);
+    }
+    // Readers of this repository instance must also see a single switch.
+    std::vector<LayerItem> changes = std::move(retired);
+    changes.insert(changes.end(), items.begin(), items.end());
+    auto updated = cache->updateLayerItems(changes);
+    if (!updated) {
+        return LINGLONG_ERR(updated);
+    }
+    auto committed = cache->commit();
+    if (!committed) {
+        return LINGLONG_ERR(committed);
+    }
+    if (view) {
+        orderModules(items);
+        *view = std::move(items);
+    }
+    return LINGLONG_OK;
+}
+
+utils::error::Result<void> OSTreeRepo::finishLayers(const RepositoryWriteLock &writeLock,
+                                                    std::vector<LayerItem> &items) noexcept
+{
+    LINGLONG_TRACE("complete module exports");
+    if (!writeLock.owns(repoDir)) {
+        return LINGLONG_ERR("cannot modify repository without its write lock");
+    }
+    if (std::any_of(items.begin(), items.end(), [](const auto &item) {
+            return !isAvailable(item);
+        })) {
+        std::error_code ec;
+        std::filesystem::create_directories(getEntriesDir(), ec);
+        if (ec) {
+            return LINGLONG_ERR("cannot create entries directory", ec);
+        }
+    }
+    for (auto &item : items) {
+        if (isAvailable(item)) {
+            continue;
+        }
+        auto directory = getLayerDir(item);
+        if (!directory) {
+            return LINGLONG_ERR(directory);
+        }
+        auto exported = exportLayerSignData(getEntriesDir(), item);
+        if (!exported) {
+            return LINGLONG_ERR(exported);
+        }
+        item.state = LayerState::Ready;
+        item.deleted = false;
+    }
     return LINGLONG_OK;
 }
 
@@ -2868,47 +4152,37 @@ utils::error::Result<api::types::v1::RepositoryCacheLayersItem>
 OSTreeRepo::getLayerItem(const package::Reference &ref, std::string module) const noexcept
 {
     LINGLONG_TRACE(fmt::format("get latest layer of {}", ref.toString()));
-    if (module == "runtime") {
-        module = "binary";
-    }
-
-    auto queryItem = [this](const repoCacheQuery &query)
-      -> utils::error::Result<api::types::v1::RepositoryCacheLayersItem> {
-        LINGLONG_TRACE(fmt::format("query item"));
-
-        auto items = this->cache->queryLayerItem(query);
-        auto count = items.size();
-        if (count > 0) {
-            // relay on the cache to ensure the item is the latest one
-            return items.front();
-        }
-        return LINGLONG_ERR(fmt::format("failed to query item {}", query.to_string()));
-    };
-
-    repoCacheQuery query{ .id = ref.id,
-                          .repo = std::nullopt,
-                          .channel = ref.channel,
-                          .version = ref.version.toString(),
-                          .module = std::move(module),
-                          .deleted = std::nullopt,
-                          .architecture = ref.arch.toString() };
-    auto item = queryItem(query);
-    if (item) {
-        return *item;
-    }
-
-    if (query.module != "binary") {
-        return LINGLONG_ERR(item);
-    }
-
-    query.module = "runtime";
-    item = queryItem(query);
+    auto item = getRefModuleItem(ref, module);
     if (!item) {
-        return LINGLONG_ERR(item);
+        return LINGLONG_ERR("failed to query layer " + ref.toString() + "/" + module);
+    }
+    return std::move(*item);
+}
+
+utils::error::Result<LayerItem>
+OSTreeRepo::checkExtraModuleInstall(const package::Reference &ref) const noexcept
+{
+    LINGLONG_TRACE("check extra module installation for " + ref.toString());
+    auto primary = getLayerItem(ref);
+    if (primary && isAvailable(*primary)) {
+        return primary;
     }
 
-    LogD("fallback to runtime layer: {} {}", query.to_string(), item->commit);
-    return *item;
+    // Only look across channels to diagnose a missing exact match.
+    const auto installed = queryLayers(LayerQuery::available()
+                                         .primary()
+                                         .id(ref.id)
+                                         .version(ref.version.toString())
+                                         .architecture(ref.arch.toString()));
+    const auto main = findPrimaryModule(installed.begin(), installed.end());
+    if (main != installed.end() && main->info.channel != ref.channel) {
+        return LINGLONG_ERR(fmt::format("Channel mismatch. The installed main module uses '{}', "
+                                        "but the requested module uses '{}'.",
+                                        main->info.channel,
+                                        ref.channel));
+    }
+    return LINGLONG_ERR("no matched Ready main module found",
+                        utils::error::ErrorCode::AppInstallModuleRequireAppFirst);
 }
 
 std::filesystem::path OSTreeRepo::layerPath(const std::string &commit) const noexcept
@@ -2923,7 +4197,7 @@ auto OSTreeRepo::getLayerDir(const std::string &commit) const noexcept
 
     auto dir = this->layerPath(commit);
     std::error_code ec;
-    if (!std::filesystem::exists(dir, ec)) {
+    if (!std::filesystem::is_directory(dir, ec)) {
         return LINGLONG_ERR(fmt::format("{} doesn't exist", dir));
     }
 
@@ -2949,7 +4223,49 @@ auto OSTreeRepo::getLayerDir(const package::Reference &ref,
         return LINGLONG_ERR(layer);
     }
 
+    if (!isAvailable(*layer)) {
+        return LINGLONG_ERR("layer is not an available candidate");
+    }
     return getLayerDir(*layer);
+}
+
+utils::error::Result<utils::TemporaryDirectory> OSTreeRepo::createTempMergedModuleDir(
+  const package::Reference &ref, const std::vector<std::string> &modules) const noexcept
+{
+    LINGLONG_TRACE("check out modules for export " + ref.toString());
+
+    // Preserve the default view's precedence. ADD_FILES keeps the first file at each path.
+    auto items = getDefaultView(ref);
+    const auto excluded = [&](const auto &item) {
+        return std::find(modules.begin(), modules.end(), moduleName(item)) == modules.end();
+    };
+    items.erase(std::remove_if(items.begin(), items.end(), excluded), items.end());
+    if (items.empty() || items.size() != modules.size()
+        || !isPrimaryModule(moduleName(items.front()))) {
+        return LINGLONG_ERR("invalid or missing modules for export: " + ref.toString());
+    }
+
+    // Stay on the repository filesystem so OSTree can hard-link the objects.
+    auto directory = utils::TemporaryDirectory::create(".export-", repoDir);
+    if (!directory) {
+        return LINGLONG_ERR(directory);
+    }
+    OstreeRepoCheckoutAtOptions options{};
+    options.overwrite_mode = OSTREE_REPO_CHECKOUT_OVERWRITE_ADD_FILES;
+    for (const auto &item : items) {
+        g_autoptr(GError) error = nullptr;
+        if (!ostree_repo_checkout_at(ostreeRepo.get(),
+                                     &options,
+                                     AT_FDCWD,
+                                     directory->path().c_str(),
+                                     item.commit.c_str(),
+                                     nullptr,
+                                     &error)) {
+            return LINGLONG_ERR(
+              fmt::format("checkout module {} for export: {}", moduleName(item), ptr_view(error)));
+        }
+    }
+    return directory;
 }
 
 // get all module list
@@ -2983,325 +4299,12 @@ utils::error::Result<std::vector<std::string>> OSTreeRepo::getRemoteModuleList(
 // get all module list
 std::vector<std::string> OSTreeRepo::getModuleList(const package::Reference &ref) const noexcept
 {
-    repoCacheQuery query{
-        .id = ref.id,
-        .repo = std::nullopt,
-        .channel = ref.channel,
-        .version = ref.version.toString(),
-        .architecture = ref.arch.toString(),
-    };
-    auto layers = this->cache->queryLayerItem(query);
-    // 按module字母从小到大排序，提前排序以保证后面的commits比较
-    std::sort(layers.begin(),
-              layers.end(),
-              [](const api::types::v1::RepositoryCacheLayersItem &lhs,
-                 const api::types::v1::RepositoryCacheLayersItem &rhs) {
-                  return lhs.info.packageInfoV2Module < rhs.info.packageInfoV2Module;
-              });
-
     std::vector<std::string> modules;
-    modules.reserve(layers.size());
-    for (auto &item : layers) {
-        modules.emplace_back(std::move(item.info.packageInfoV2Module));
+    for (const auto &layer : queryLayers(LayerQuery::available().reference(ref))) {
+        modules.push_back(layer.info.packageInfoV2Module);
     }
+    std::sort(modules.begin(), modules.end());
     return modules;
-}
-
-// 获取合并后的layerDir，如果没有找到则返回binary模块的layerDir
-utils::error::Result<package::LayerDir>
-OSTreeRepo::getMergedModuleDir(const package::Reference &ref, bool fallbackLayerDir) const noexcept
-{
-    LINGLONG_TRACE(fmt::format("get merge dir from ref {}", ref.toString()));
-    LogD("getMergedModuleDir: {}", ref.toString());
-    auto layer = this->getLayerItem(ref, "binary");
-    if (!layer) {
-        LogD("no such item {}/binary: {}", ref.toString(), layer.error().message());
-        return LINGLONG_ERR(layer);
-    }
-    return getMergedModuleDir(*layer, fallbackLayerDir);
-}
-
-// 获取合并后的layerDir，如果没有找到则返回binary模块的layerDir
-utils::error::Result<package::LayerDir> OSTreeRepo::getMergedModuleDir(
-  const api::types::v1::RepositoryCacheLayersItem &layer, bool fallbackLayerDir) const noexcept
-{
-    LINGLONG_TRACE("get merge dir from layer " + layer.info.id);
-    auto mergedDir = this->repoDir / "merged";
-    auto items = this->cache->queryMergedItems();
-    // 如果没有merged记录，尝试使用layer
-    if (!items.has_value()) {
-        LogD("not exists merged items");
-        if (fallbackLayerDir) {
-            return getLayerDir(layer);
-        }
-        return LINGLONG_ERR("no merged item found");
-    }
-    // 如果找到layer对应的merge，就返回merge目录，否则回退到layer目录
-    for (const auto &item : items.value()) {
-        if (item.binaryCommit == layer.commit) {
-            auto dir = mergedDir / item.id;
-            std::error_code ec;
-            if (std::filesystem::exists(dir, ec)) {
-                return dir;
-            }
-
-            LogW("not exists merged dir {}", dir);
-        }
-    }
-
-    if (fallbackLayerDir) {
-        return getLayerDir(layer);
-    }
-    return LINGLONG_ERR("merged doesn't exist");
-}
-
-// Select only the requested modules for a build or run context.
-// The returned TempLayerDir owns and removes the directory automatically.
-utils::error::Result<package::TempLayerDir> OSTreeRepo::createTempMergedModuleDir(
-  const package::Reference &ref, const std::vector<std::string> &loadModules) const noexcept
-{
-    LINGLONG_TRACE("merge modules");
-    auto mergedDir = this->repoDir / "merged";
-    if (auto ret = utils::ensureDirectory(mergedDir); !ret) {
-        return LINGLONG_ERR("failed to ensure merged directory", ret);
-    }
-
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    std::vector<std::string> commits;
-    const auto layerItems = this->cache->queryExistingLayerItem();
-
-    // ADD_FILES keeps files from the first checkout. Keep the main module first so its
-    // info.json describes the merged layer.
-    auto orderedModules = loadModules;
-    auto binaryModule = std::find(orderedModules.begin(), orderedModules.end(), "binary");
-    if (binaryModule == orderedModules.end()) {
-        binaryModule = std::find(orderedModules.begin(), orderedModules.end(), "runtime");
-    }
-    if (binaryModule != orderedModules.end()) {
-        std::iter_swap(orderedModules.begin(), binaryModule);
-    }
-
-    for (const auto &module : orderedModules) {
-        const auto layer =
-          std::find_if(layerItems.cbegin(), layerItems.cend(), [&](const auto &item) {
-              const auto arch = item.info.arch.empty() ? std::string{} : item.info.arch.front();
-              return item.info.id == ref.id && item.info.channel == ref.channel
-                && item.info.version == ref.version.toString() && arch == ref.arch.toString()
-                && item.info.packageInfoV2Module == module;
-          });
-        if (layer == layerItems.cend()) {
-            return LINGLONG_ERR("failed to find module " + module + " for " + ref.toString());
-        }
-
-        commits.push_back(layer->commit);
-        hash.addData(QString::fromStdString(layer->commit).toUtf8());
-    }
-    if (commits.empty()) {
-        return LINGLONG_ERR("not found any layer");
-    }
-    // 合并layer，生成临时merged目录
-    const QString mergeID = hash.result().toHex();
-    auto temporaryDirectory =
-      utils::TemporaryDirectory::create("tmp_" + mergeID.toStdString() + "_", mergedDir);
-    if (!temporaryDirectory) {
-        return LINGLONG_ERR("failed to create temporary merged module directory",
-                            temporaryDirectory);
-    }
-    const auto mergeTmp = temporaryDirectory->path();
-    for (const auto &commit : commits) {
-        int root = open("/", O_DIRECTORY);
-        auto _ = utils::finally::finally([root]() {
-            close(root);
-        });
-        g_autoptr(GError) gErr = nullptr;
-        OstreeRepoCheckoutAtOptions opt = {};
-        opt.overwrite_mode = OSTREE_REPO_CHECKOUT_OVERWRITE_ADD_FILES;
-        if (ostree_repo_checkout_at(this->ostreeRepo.get(),
-                                    &opt,
-                                    root,
-                                    mergeTmp.relative_path().c_str(),
-                                    commit.c_str(),
-                                    nullptr,
-                                    &gErr)
-            == FALSE) {
-            return LINGLONG_ERR(
-              fmt::format("ostree_repo_checkout_at {} {}", mergeTmp, ptr_view(gErr)));
-        }
-    }
-
-    return package::TempLayerDir{ std::move(*temporaryDirectory) };
-}
-
-utils::error::Result<void> OSTreeRepo::mergeModules() const noexcept
-{
-    LINGLONG_TRACE("merge modules");
-
-    std::error_code ec;
-    const auto mergedDir = this->repoDir / "merged";
-    auto res = utils::ensureDirectory(mergedDir);
-    if (!res) {
-        return LINGLONG_ERR(res);
-    }
-
-    auto layerItems = this->cache->queryExistingLayerItem();
-    auto mergedItems = this->cache->queryMergedItems();
-    // 对layerItems分组
-    std::map<std::string, std::vector<api::types::v1::RepositoryCacheLayersItem>> layerGroup;
-    for (auto &layer : layerItems) {
-        std::string arch;
-        if (!layer.info.arch.empty()) {
-            arch = layer.info.arch.front();
-        }
-        // Group modules by channel, ID, version, and architecture.
-        const auto groupKey =
-          fmt::format("{}:{}/{}/{}", layer.info.channel, layer.info.id, layer.info.version, arch);
-        layerGroup[groupKey].push_back(layer);
-    }
-
-    // 对同组layer进行合并，生成mergedItem
-    std::vector<api::types::v1::RepositoryCacheMergedItem> newMergedItems;
-    for (auto &it : layerGroup) {
-        auto &layers = it.second;
-        // 只有一个module不需要合并
-        if (layers.size() == 1) {
-            continue;
-        }
-        // 按module字母从小到大排序，提前排序以保证后面的commits比较
-        std::sort(layers.begin(),
-                  layers.end(),
-                  [](api::types::v1::RepositoryCacheLayersItem lhs,
-                     api::types::v1::RepositoryCacheLayersItem rhs) {
-                      return lhs.info.packageInfoV2Module < rhs.info.packageInfoV2Module;
-                  });
-        // ADD_FILES keeps files from the first checkout. Prefer binary metadata, or runtime
-        // metadata for repositories using the legacy runtime-as-binary layout.
-        auto primaryLayer = std::find_if(layers.begin(), layers.end(), [](const auto &layer) {
-            return layer.info.packageInfoV2Module == "binary";
-        });
-        if (primaryLayer == layers.end()) {
-            primaryLayer = std::find_if(layers.begin(), layers.end(), [](const auto &layer) {
-                return layer.info.packageInfoV2Module == "runtime";
-            });
-        }
-        if (primaryLayer != layers.end()) {
-            std::iter_swap(layers.begin(), primaryLayer);
-        }
-        // 查找binary模块的commit id
-        std::string binaryCommit;
-        std::vector<std::string> commits;
-        std::vector<std::string> modules;
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        for (const auto &layer : layers) {
-            commits.push_back(layer.commit);
-            modules.push_back(layer.info.packageInfoV2Module);
-            hash.addData(QString::fromStdString(layer.commit).toUtf8());
-            if (layer.info.packageInfoV2Module == "binary"
-                || layer.info.packageInfoV2Module == "runtime") {
-                binaryCommit = layer.commit;
-            }
-        }
-        if (binaryCommit.empty()) {
-            continue;
-        }
-        auto mergeID = hash.result().toHex().toStdString();
-        // 判断单个merged是否有变动
-        auto mergedChanged = true;
-        if (mergedItems.has_value()) {
-            // 查找已存在的merged记录
-            for (auto &merge : mergedItems.value()) {
-                if (merge.id == mergeID) {
-                    if (merge.commits == commits) {
-                        newMergedItems.push_back(merge);
-                        mergedChanged = false;
-                    }
-                    break;
-                }
-            }
-        }
-        if (!mergedChanged) {
-            continue;
-        }
-        // 创建临时目录
-        auto mergeTmp = mergedDir / ("tmp_" + mergeID);
-        std::filesystem::remove_all(mergeTmp, ec);
-        if (ec) {
-            return LINGLONG_ERR("clean merge tmp dir", ec);
-        }
-        std::filesystem::create_directories(mergeTmp, ec);
-        if (ec) {
-            return LINGLONG_ERR("create merge tmp dir", ec);
-        }
-        // 将所有module文件合并到临时目录
-        for (const auto &layer : layers) {
-            LogD("merge module {} {}", it.first, layer.info.packageInfoV2Module);
-            int root = open("/", O_DIRECTORY);
-            auto _ = utils::finally::finally([root]() {
-                close(root);
-            });
-            g_autoptr(GError) gErr = nullptr;
-            OstreeRepoCheckoutAtOptions opt = {};
-            opt.overwrite_mode = OSTREE_REPO_CHECKOUT_OVERWRITE_ADD_FILES;
-            if (ostree_repo_checkout_at(this->ostreeRepo.get(),
-                                        &opt,
-                                        root,
-                                        mergeTmp.relative_path().c_str(),
-                                        layer.commit.c_str(),
-                                        nullptr,
-                                        &gErr)
-                == FALSE) {
-                return LINGLONG_ERR(
-                  fmt::format("ostree_repo_checkout_at {} {}", layer.commit, ptr_view(gErr)));
-            }
-        }
-        // 将临时目录改名到正式目录，以binary模块的commit为文件名
-        auto mergeOutput = mergedDir / mergeID;
-        std::filesystem::remove_all(mergeOutput, ec);
-        if (ec) {
-            return LINGLONG_ERR("clean merge dir", ec);
-        }
-        std::filesystem::rename(mergeTmp, mergeOutput, ec);
-        if (ec) {
-            return LINGLONG_ERR("rename merge dir", ec);
-        }
-        newMergedItems.push_back({
-          .binaryCommit = binaryCommit,
-          .commits = commits,
-          .id = mergeID,
-          .modules = modules,
-          .name = it.first,
-        });
-    }
-    // 保存merged记录
-    auto ret = this->cache->updateMergedItems(newMergedItems);
-    if (!ret.has_value()) {
-        return LINGLONG_ERR("update merged items", ret);
-    }
-    // 清理merged无效目录
-    auto iter = std::filesystem::directory_iterator(mergedDir, ec);
-    if (ec) {
-        return LINGLONG_ERR("read merge directory", ec);
-    }
-    for (const auto &entry : iter) {
-        auto leak = true;
-        for (const auto &mergedItem : newMergedItems) {
-            if (entry.path().filename() == mergedItem.id) {
-                leak = false;
-            }
-        }
-        if (leak) {
-            std::filesystem::remove_all(entry.path(), ec);
-            if (ec) {
-                LogW("failed to remove unused merged dir {}: {}", entry.path(), ec.message());
-            }
-        }
-    }
-    return LINGLONG_OK;
-}
-
-utils::error::Result<std::vector<api::types::v1::RepositoryCacheLayersItem>>
-OSTreeRepo::listLocalBy(const linglong::repo::repoCacheQuery &query) const noexcept
-{
-    return this->cache->queryLayerItem(query);
 }
 
 QString getOriginRawExec(const QString &execArgs, [[maybe_unused]] const QString &id)
@@ -3603,8 +4606,8 @@ utils::error::Result<void> OSTreeRepo::IniLikeFileRewrite(const QFileInfo &info,
     return LINGLONG_OK;
 }
 
-utils::error::Result<package::ReferenceWithRepo>
-OSTreeRepo::latestRemoteReference(const package::FuzzyReference &fuzzyRef) const noexcept
+utils::error::Result<package::ReferenceWithRepo> OSTreeRepo::resolveRemoteRequirement(
+  const package::FuzzyReference &fuzzyRef, const std::string &module) const noexcept
 {
     LINGLONG_TRACE("get latest reference");
 
@@ -3623,22 +4626,19 @@ OSTreeRepo::latestRemoteReference(const package::FuzzyReference &fuzzyRef) const
         return LINGLONG_ERR(ref);
     }
 
+    const bool isMainModule = module == "binary" || module == "runtime";
+    auto source = candidates->getReferenceRepo(*ref, isMainModule ? "binary" : module);
+    if (!source && isMainModule) {
+        source = candidates->getReferenceRepo(*ref, "runtime");
+    }
+    if (!source) {
+        return LINGLONG_ERR("requested module not found: " + ref->toString() + "/" + module);
+    }
+
     return package::ReferenceWithRepo{
-        .repo = latestPackage->first,
+        .repo = std::move(*source),
         .reference = std::move(ref).value(),
     };
-}
-
-utils::error::Result<package::Reference>
-OSTreeRepo::latestLocalReference(const package::FuzzyReference &fuzzyRef) const noexcept
-{
-    LINGLONG_TRACE("get latest local reference");
-
-    auto ref = this->clearReferenceLocal(fuzzyRef, true);
-    if (!ref) {
-        return LINGLONG_ERR(ref);
-    }
-    return ref;
 }
 
 utils::error::Result<std::vector<std::pair<package::Reference, package::ReferenceWithRepo>>>
@@ -3653,25 +4653,21 @@ OSTreeRepo::upgradableApps() const noexcept
 
     std::vector<std::pair<package::Reference, package::ReferenceWithRepo>> upgradeList;
     for (const auto &pkg : *appPkgs) {
+        auto localRef = package::Reference::fromPackageInfo(pkg);
+        if (!localRef) {
+            LogW("failed to parse local reference: {}", localRef.error());
+            continue;
+        }
         auto fuzzy =
-          package::FuzzyReference::create(pkg.channel,
-                                          pkg.id,
-                                          std::nullopt,
-                                          package::Architecture::currentCPUArchitecture());
+          package::FuzzyReference::create(pkg.channel, pkg.id, std::nullopt, localRef->arch);
         if (!fuzzy) {
             LogW("failed to create fuzzy reference: {}", fuzzy.error());
             continue;
         }
 
-        auto remoteRef = this->latestRemoteReference(*fuzzy);
+        auto remoteRef = this->resolveRemoteRequirement(*fuzzy);
         if (!remoteRef) {
             LogD("Failed to find remote latest reference: {}", remoteRef.error());
-            continue;
-        }
-
-        auto localRef = package::Reference::fromPackageInfo(pkg);
-        if (!localRef) {
-            LogW("failed to parse local reference: {}", localRef.error());
             continue;
         }
 

@@ -11,7 +11,105 @@
 
 #include <sys/mount.h>
 
+#include <array>
+#include <cstdio>
+#include <fstream>
+
+#include <sys/utsname.h>
+
 namespace linglong::utils {
+namespace {
+
+auto filesystemHasOverlay() noexcept -> bool
+{
+    std::ifstream filesystems("/proc/filesystems");
+    if (!filesystems.is_open()) {
+        return false;
+    }
+
+    std::string line;
+    while (std::getline(filesystems, line)) {
+        if (line.find("overlay") != std::string::npos) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+auto modinfoHasOverlay() noexcept -> bool
+{
+    auto modinfo = utils::Cmd("modinfo");
+    if (!modinfo.exists()) {
+        return false;
+    }
+
+    return modinfo.exec({ "overlay" }).has_value();
+}
+
+auto overlayModuleExists() noexcept -> bool
+{
+    struct utsname uts{};
+    if (uname(&uts) != 0) {
+        return false;
+    }
+
+    const auto modulesRoot = std::filesystem::path("/lib/modules") / uts.release;
+    const auto overlayModuleDir = modulesRoot / "kernel" / "fs" / "overlayfs";
+    constexpr std::array<std::string_view, 4> overlayModules{
+        "overlay.ko",
+        "overlay.ko.gz",
+        "overlay.ko.xz",
+        "overlay.ko.zst",
+    };
+
+    std::error_code ec;
+    for (const auto module : overlayModules) {
+        if (std::filesystem::exists(overlayModuleDir / module, ec)) {
+            return true;
+        }
+    }
+
+    for (const auto &index : { "modules.dep", "modules.builtin" }) {
+        std::ifstream modulesIndex(modulesRoot / index);
+        if (!modulesIndex.is_open()) {
+            continue;
+        }
+
+        std::string line;
+        while (std::getline(modulesIndex, line)) {
+            if (line.find("kernel/fs/overlayfs/overlay.ko") != std::string::npos) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+auto kernelVersionSupportsUserNamespaceOverlay() noexcept -> bool
+{
+    struct utsname uts{};
+    if (uname(&uts) != 0) {
+        return false;
+    }
+
+    int major = 0;
+    int minor = 0;
+    if (std::sscanf(uts.release, "%d.%d", &major, &minor) == 2) {
+        return major > 5 || (major == 5 && minor >= 11);
+    }
+
+    return false;
+}
+
+bool canUseKernelOverlay() noexcept
+{
+    return kernelVersionSupportsUserNamespaceOverlay()
+      && (filesystemHasOverlay() || modinfoHasOverlay() || overlayModuleExists());
+}
+
+} // namespace
 
 auto overlayModeToString(OverlayMode mode) noexcept -> std::string_view
 {
@@ -44,6 +142,35 @@ auto overlayModeFromString(std::string_view mode) noexcept -> utils::error::Resu
     return LINGLONG_ERR(fmt::format("invalid overlayfs mode: {}", mode));
 }
 
+auto OverlayFS::resolveMode(OverlayMode mode, const std::string &fuseCommand) noexcept
+  -> error::Result<OverlayMode>
+{
+    LINGLONG_TRACE("resolve overlayfs mode");
+
+    switch (mode) {
+    case OverlayMode::Kernel:
+        if (canUseKernelOverlay()) {
+            return OverlayMode::Kernel;
+        }
+        return LINGLONG_ERR("kernel overlayfs is unavailable");
+    case OverlayMode::FUSE:
+        if (Cmd(fuseCommand).exists()) {
+            return OverlayMode::FUSE;
+        }
+        return LINGLONG_ERR("fuse-overlayfs command is unavailable");
+    case OverlayMode::Auto:
+        if (canUseKernelOverlay()) {
+            return OverlayMode::Kernel;
+        }
+        if (Cmd(fuseCommand).exists()) {
+            return OverlayMode::FUSE;
+        }
+        return LINGLONG_ERR("no available overlayfs implementation");
+    }
+
+    return LINGLONG_ERR("unknown overlayfs mode");
+}
+
 OverlayFS::OverlayFS(std::vector<std::filesystem::path> lowerdirs,
                      std::optional<std::filesystem::path> upperdir,
                      std::optional<std::filesystem::path> workdir,
@@ -72,20 +199,34 @@ bool OverlayFS::mount()
         return false;
     }
 
-    bool success = false;
-    switch (mode_) {
-    case OverlayMode::Kernel:
-        success = mountKernelOverlay();
-        break;
-    case OverlayMode::FUSE:
-        success = mountFUSEOverlay();
-        break;
-    case OverlayMode::Auto:
-        LogW("overlayfs mode must be determined before mount");
+    if (lowerdirs_.empty() || upperdir_.has_value() != workdir_.has_value()) {
+        LogW("invalid overlay directories for {}", merged_.string());
         return false;
     }
 
+    auto backend = mode_;
+    if (backend == OverlayMode::Auto) {
+        auto selected = resolveMode(backend, fuseOverlayfsCommand_);
+        if (!selected) {
+            LogW("cannot select overlayfs backend: {}", selected.error());
+            return false;
+        }
+        backend = *selected;
+    }
+
+    bool success = false;
+    if (backend == OverlayMode::Kernel) {
+        success = mountKernelOverlay();
+        if (!success && mode_ == OverlayMode::Auto && Cmd(fuseOverlayfsCommand_).exists()) {
+            backend = OverlayMode::FUSE;
+        }
+    }
+    if (backend == OverlayMode::FUSE) {
+        success = mountFUSEOverlay();
+    }
+
     if (success) {
+        mode_ = backend;
         mounted_ = true;
         LogD("OverlayFS mounted successfully at {} using mode: {}",
              merged_.string(),
@@ -139,7 +280,8 @@ bool OverlayFS::mountKernelOverlay()
 
     LogD("mounting kernel overlay with options: {}", options);
 
-    if (::mount("none", merged_.c_str(), "overlay", 0, options.c_str()) != 0) {
+    if (::mount("none", merged_.c_str(), "overlay", upperdir_ ? 0 : MS_RDONLY, options.c_str())
+        != 0) {
         LogW("kernel overlay mount failed: {}", common::error::errorString(errno));
         return false;
     }
@@ -149,17 +291,49 @@ bool OverlayFS::mountKernelOverlay()
 
 bool OverlayFS::mountFUSEOverlay()
 {
+    const auto mount = [this](const std::string &options) {
+        return utils::Cmd(fuseOverlayfsCommand_).exec({ "-o", options, merged_.string() });
+    };
+    const auto lower = lowerdirOption();
     std::string options;
     if (upperdir_ && workdir_) {
         options = fmt::format("lowerdir={},upperdir={},workdir={}",
-                              lowerdirOption(),
+                              lower,
                               upperdir_->string(),
                               workdir_->string());
     } else {
-        options = fmt::format("lowerdir={}", lowerdirOption());
+        // fuse-overlayfs >= 0.7 supports read-only mounts with just lowerdir (upstream #133).
+        // Try this first so a successful mount needs no writable layer.
+        auto readOnly = mount("lowerdir=" + lower);
+        if (readOnly) {
+            return true;
+        }
+        LogD("lower-only fuse-overlayfs mount failed, retrying with temporary directories: {}",
+             readOnly.error());
+
+        // Before 0.7 both upperdir and workdir are required. Versions before 1.1.0
+        // also ignore "ro" (upstream #202), so isolate any writes in a disposable upper.
+        auto scratch = TemporaryDirectory::create("overlay-");
+        if (!scratch) {
+            LogW("create temporary overlay directories: {}", scratch.error());
+            return false;
+        }
+        fuseScratch_.emplace(std::move(*scratch));
+        const auto upper = fuseScratch_->path() / "upper";
+        const auto work = fuseScratch_->path() / "work";
+        std::error_code ec;
+        if (!std::filesystem::create_directory(upper, ec)
+            || !std::filesystem::create_directory(work, ec)) {
+            LogW("create temporary overlay directories: {}", ec.message());
+            return false;
+        }
+        options = fmt::format("ro,lowerdir={},upperdir={},workdir={}",
+                              lower,
+                              upper.string(),
+                              work.string());
     }
 
-    auto res = utils::Cmd(fuseOverlayfsCommand_).exec({ "-o", options, merged_.string() });
+    auto res = mount(options);
     if (!res) {
         LogW("fuse-overlayfs mount failed: {}", res.error());
     }

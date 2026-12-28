@@ -5,9 +5,11 @@
 #include <gtest/gtest.h>
 
 #include "common/tempdir.h"
+#include "linglong/utils/cmd.h"
 #include "linglong/utils/overlayfs.h"
 
 #include <filesystem>
+#include <fstream>
 
 namespace fs = std::filesystem;
 
@@ -131,6 +133,82 @@ TEST_F(OverlayFSTest, MultipleLowerDirs)
 
     auto mode = overlay.getMode();
     EXPECT_EQ(mode, linglong::utils::OverlayMode::FUSE) << "Specified mode should be preserved";
+}
+
+using linglong::utils::OverlayFS;
+using linglong::utils::OverlayMode;
+
+TEST(OverlayFSBackendTest, AutoPrefersKernelAndFallsBackToAvailableFuse)
+{
+    auto kernel = OverlayFS::resolveMode(OverlayMode::Kernel);
+    auto fuse = OverlayFS::resolveMode(OverlayMode::FUSE);
+    EXPECT_EQ(fuse.has_value(), linglong::utils::Cmd("fuse-overlayfs").exists());
+
+    auto mode = OverlayFS::resolveMode(OverlayMode::Auto);
+    ASSERT_EQ(mode.has_value(), kernel.has_value() || fuse.has_value());
+    if (mode) {
+        EXPECT_EQ(*mode, kernel ? OverlayMode::Kernel : OverlayMode::FUSE);
+    }
+    EXPECT_FALSE(OverlayFS::resolveMode(static_cast<OverlayMode>(42)));
+}
+
+TEST_F(OverlayFSTest, ReadOnlyModulesUseFirstLowerAndReleaseMount)
+{
+    const auto extra = temp_dir.path() / "extra";
+    fs::create_directory(extra);
+    std::ofstream(lower_dir / "same") << "primary";
+    std::ofstream(extra / "same") << "extra";
+    std::ofstream(extra / "other") << "secondary";
+    {
+        OverlayFS overlay({ lower_dir, extra },
+                          std::nullopt,
+                          std::nullopt,
+                          merged_dir,
+                          OverlayMode::Kernel);
+        if (!overlay.mount()) {
+            GTEST_SKIP() << "Read-only kernel overlay unavailable";
+        }
+        std::string contents;
+        std::ifstream(merged_dir / "same") >> contents;
+        EXPECT_EQ(contents, "primary");
+        EXPECT_TRUE(fs::exists(merged_dir / "other"));
+        EXPECT_FALSE(std::ofstream(merged_dir / "new").is_open());
+    }
+    EXPECT_TRUE(fs::is_empty(merged_dir));
+    EXPECT_TRUE(fs::exists(extra / "other"));
+}
+
+TEST_F(OverlayFSTest, FuseModuleMountIsolatesWritesAndReleasesScratchSpace)
+{
+    const auto extra = temp_dir.path() / "extra";
+    fs::create_directory(extra);
+    std::ofstream(lower_dir / "same") << "primary";
+    std::ofstream(extra / "same") << "extra";
+    std::ofstream(extra / "other") << "secondary";
+    {
+        OverlayFS overlay({ lower_dir, extra },
+                          std::nullopt,
+                          std::nullopt,
+                          merged_dir,
+                          OverlayMode::FUSE);
+        if (!overlay.mount()) {
+            GTEST_SKIP() << "FUSE overlay unavailable";
+        }
+        std::string contents;
+        std::ifstream(merged_dir / "same") >> contents;
+        EXPECT_EQ(contents, "primary");
+        EXPECT_TRUE(fs::exists(merged_dir / "other"));
+        // fuse-overlayfs 0.3 ignores ro. Its temporary upper must isolate any writes.
+        std::ofstream(merged_dir / "new") << "temporary";
+        std::ofstream(merged_dir / "same") << "changed";
+    }
+    EXPECT_TRUE(fs::is_empty(merged_dir));
+    for (const auto &dir : { lower_dir, extra }) {
+        EXPECT_FALSE(fs::exists(dir / "new"));
+        std::string contents;
+        std::ifstream(dir / "same") >> contents;
+        EXPECT_EQ(contents, dir == lower_dir ? "primary" : "extra");
+    }
 }
 
 } // namespace

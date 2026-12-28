@@ -158,7 +158,6 @@ TEST_F(ContainerCfgBuilderTest, OverlayModeSetsRoot)
 {
     ContainerCfgBuilder builder;
     builder.setAppId("org.deepin.demo")
-      .setBasePath(baseDir.path())
       .setBundlePath(bundleDir.path())
       .enableOverlayMode(baseDir.path() / "merged", true);
 

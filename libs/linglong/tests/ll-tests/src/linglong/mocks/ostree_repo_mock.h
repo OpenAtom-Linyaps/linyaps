@@ -7,6 +7,7 @@
 #include "linglong/api/types/v1/RepoConfigV2.hpp"
 #include "linglong/repo/client_factory.h"
 #include "linglong/repo/ostree_repo.h"
+#include "linglong/repo/repository_write_lock.h"
 #include "linglong/utils/error/error.h"
 
 #include <filesystem>
@@ -17,19 +18,12 @@ using namespace linglong;
 class MockOstreeRepo : public repo::OSTreeRepo
 {
 public:
-    MockOstreeRepo(const std::filesystem::path &path, api::types::v1::RepoConfigV2 cfg) noexcept
-        : OSTreeRepo(path, cfg)
+    explicit MockOstreeRepo(const std::filesystem::path &path) noexcept
+        : OSTreeRepo(path)
     {
     }
 
     using OSTreeRepo::exportDir;
-
-    utils::error::Result<void>
-    exportLayerEntries(const std::filesystem::path &destination,
-                       const api::types::v1::RepositoryCacheLayersItem &item)
-    {
-        return this->OSTreeRepo::exportLayerEntries(destination, item);
-    }
 
     utils::error::Result<void>
     exportAppEntries(const std::filesystem::path &destination,
@@ -59,15 +53,20 @@ public:
         return this->OSTreeRepo::unexportLayerSignData(destination, item);
     }
 
-    utils::error::Result<void> unexportAppEntries(
-      const std::filesystem::path &destination, const std::vector<std::filesystem::path> &layerDirs)
+    utils::error::Result<void> unexportAppEntries(const std::filesystem::path &destination,
+                                                  const std::vector<repo::LayerItem> &items)
     {
-        return this->OSTreeRepo::unexportAppEntries(destination, layerDirs);
+        return this->OSTreeRepo::unexportAppEntries(destination, items);
     }
 
-    utils::error::Result<void> initCache(bool create = false)
+    utils::error::Result<void> loadCache()
     {
-        return this->OSTreeRepo::initCache(create);
+        LINGLONG_TRACE("load test repository cache");
+        repo::RepositoryWriteLock lock(this->getRepoDir());
+        if (!lock) {
+            return LINGLONG_ERR("cannot lock test repository");
+        }
+        return this->OSTreeRepo::loadCache();
     }
 
     // mock getOverlayShareDir

@@ -15,6 +15,10 @@ ll\-cli - 如意玲珑命令行工具，用于管理应用程序和运行时
 
 ll-cli 是一个包管理器前端，用于管理如意玲珑应用的安装、卸载、查看、启动、关闭、调试、更新等操作。它提供了完整的应用程序生命周期管理功能。
 
+定位单个已安装组件时，`run`、`info`、`content`、`inspect dir --type layer`、`analyze depends`、`upgrade` 和 `uninstall` 只在指定渠道或版本时才按相应字段筛选。若只有一个匹配项，即使它来自非 `main` 渠道，命令也会使用它。若匹配到多个不同的引用，命令会列出完整引用并停止。请复制其中一个引用重试，例如 `ll-cli info main:org.deepin.runtime.dtk/23.1.0/x86_64`。
+
+安装、补装模块和解析依赖时，未指定渠道则只匹配 `main`。
+
 ## GLOBAL OPTIONS
 
 **-h, --help**

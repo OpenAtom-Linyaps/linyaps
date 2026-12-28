@@ -7,12 +7,20 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "../../common/tempdir.h"
+#include "linglong/adaptors/package_manager/package_manager1.h"
 #include "linglong/api/types/v1/Generators.hpp"
 #include "linglong/common/serialize/json.h"
+#include "linglong/package_manager/package_manager.h"
 #include "linglong/package_manager/package_task.h"
+#include "linglong/repo/ostree_repo.h"
+#include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 
 #include <QCoreApplication>
+#include <QDBusMetaType>
+#include <QDBusPendingCall>
+#include <QDBusServer>
 #include <QObject>
 #include <QPointer>
 #include <QVariantMap>
@@ -442,6 +450,168 @@ TEST(TaskQueue, joinTask)
     }
 
     EXPECT_EQ(called, 1);
+}
+
+class SerializedAccessRepo : public linglong::repo::OSTreeRepo
+{
+public:
+    explicit SerializedAccessRepo(const std::filesystem::path &root)
+        : OSTreeRepo(root)
+    {
+    }
+
+    using OSTreeRepo::createNew;
+    std::function<void()> onList;
+    mutable std::promise<std::string> searchedURL;
+    std::thread::id mainThread{ std::this_thread::get_id() };
+
+    linglong::utils::error::Result<void> reloadCache() noexcept override
+    {
+        EXPECT_NE(std::this_thread::get_id(), mainThread);
+        return OSTreeRepo::reloadCache();
+    }
+
+    linglong::utils::error::Result<std::vector<linglong::api::types::v1::PackageInfoV2>>
+    listLocalApps() const noexcept override
+    {
+        EXPECT_NE(std::this_thread::get_id(), mainThread);
+        onList();
+        return std::vector<linglong::api::types::v1::PackageInfoV2>{};
+    }
+
+    linglong::utils::error::Result<std::vector<linglong::api::types::v1::PackageInfoV2>>
+    searchRemote(std::string, const linglong::api::types::v1::Repo &remote) const noexcept override
+    {
+        searchedURL.set_value(remote.url);
+        return std::vector<linglong::api::types::v1::PackageInfoV2>{};
+    }
+};
+
+TEST(PackageManagerQueue, ConfigurationWaitsForRepositoryTaskAndSearchUsesCopiedConfiguration)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    TempDir directory;
+    auto owner = std::make_unique<SerializedAccessRepo>(directory.path());
+    auto *repository = owner.get();
+    linglong::api::types::v1::RepoConfigV2 config{
+        .defaultRepo = "stable",
+        .repos = { { .name = "stable", .priority = 0, .url = "https://old.example/repo" } },
+        .version = 2
+    };
+    ASSERT_TRUE(repository->createNew(config));
+    auto searched = repository->searchedURL.get_future();
+    std::promise<void> started;
+    auto startedFuture = started.get_future();
+    std::promise<void> release;
+    auto released = release.get_future();
+    std::atomic_bool didRelease{ false };
+    repository->onList = [&] {
+        started.set_value();
+        released.wait();
+    };
+    PackageManager manager(std::move(owner), nullptr, nullptr);
+    manager.initDaemonMode(true);
+    auto releaseOnExit = linglong::utils::finally::finally([&] {
+        if (!didRelease.exchange(true)) {
+            release.set_value();
+        }
+    });
+
+    new linglong::adaptors::package_manger::PackageManager1(&manager);
+    QDBusServer server(QString::fromStdString("unix:path=" + (directory.path() / "bus").string()));
+    ASSERT_TRUE(server.isConnected());
+    std::vector<QDBusConnection> connections;
+    QObject::connect(&server, &QDBusServer::newConnection, [&](const QDBusConnection &connection) {
+        connections.push_back(connection);
+        EXPECT_TRUE(connections.back().registerObject("/org/deepin/linglong/PackageManager1",
+                                                      &manager,
+                                                      QDBusConnection::ExportAdaptors));
+    });
+    auto client = QDBusConnection::connectToPeer(server.address(), "pm-serialized-test");
+    ASSERT_TRUE(client.isConnected());
+    auto disconnect = linglong::utils::finally::finally([] {
+        QDBusConnection::disconnectFromPeer("pm-serialized-test");
+    });
+    auto call = [&](const QString &path,
+                    const QString &interface,
+                    const QString &method,
+                    const QVariantList &arguments) {
+        auto message = QDBusMessage::createMethodCall({}, path, interface, method);
+        message.setArguments(arguments);
+        return client.asyncCall(message, 3000);
+    };
+    const QString path = "/org/deepin/linglong/PackageManager1";
+    const QString interface = "org.deepin.linglong.PackageManager1";
+    auto update =
+      call(path,
+           interface,
+           "Update",
+           { linglong::common::serialize::toQVariantMap(
+             linglong::api::types::v1::PackageManager1UpdateParameters{ .depsOnly = false,
+                                                                        .packages = {} }) });
+    ASSERT_TRUE(processEventsUntil(
+      [&] {
+          return update.isFinished();
+      },
+      std::chrono::seconds(3)));
+    ASSERT_NE(update.reply().type(), QDBusMessage::ErrorMessage)
+      << update.reply().errorMessage().toStdString();
+    const auto updateResult = qdbus_cast<QVariantMap>(update.reply().arguments().front());
+    const auto updatePath = updateResult.value("taskObjectPath").toString();
+    ASSERT_FALSE(updatePath.isEmpty());
+    auto startUpdate = call(updatePath, "org.deepin.linglong.Task1", "Start", {});
+    ASSERT_TRUE(processEventsUntil(
+      [&] {
+          return startedFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+      },
+      std::chrono::seconds(3)));
+
+    auto search =
+      call(path,
+           interface,
+           "Search",
+           { QVariantMap{ { "id", "example" }, { "repos", QStringList{ "stable" } } } });
+    ASSERT_TRUE(processEventsUntil(
+      [&] {
+          return search.isFinished();
+      },
+      std::chrono::seconds(3)));
+    ASSERT_NE(search.reply().type(), QDBusMessage::ErrorMessage)
+      << search.reply().errorMessage().toStdString();
+    const auto searchResult = qdbus_cast<QVariantMap>(search.reply().arguments().front());
+    const auto searchPath = searchResult.value("taskObjectPath").toString();
+    ASSERT_FALSE(searchPath.isEmpty());
+
+    auto changed = config;
+    changed.repos.front().url = "https://new.example/repo";
+    auto setConfig = call(path,
+                          interface,
+                          "SetConfiguration",
+                          { linglong::common::serialize::toQVariantMap(changed) });
+    QCoreApplication::processEvents();
+    EXPECT_FALSE(setConfig.isFinished());
+    EXPECT_EQ(manager.getConfiguration(), linglong::common::serialize::toQVariantMap(config));
+
+    auto startSearch = call(searchPath, "org.deepin.linglong.Task1", "Start", {});
+    ASSERT_TRUE(processEventsUntil(
+      [&] {
+          return searched.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+      },
+      std::chrono::seconds(3)));
+    EXPECT_EQ(searched.get(), config.repos.front().url);
+    EXPECT_FALSE(setConfig.isFinished());
+    if (!didRelease.exchange(true)) {
+        release.set_value();
+    }
+    ASSERT_TRUE(processEventsUntil(
+      [&] {
+          return setConfig.isFinished();
+      },
+      std::chrono::seconds(3)));
+    EXPECT_NE(setConfig.reply().type(), QDBusMessage::ErrorMessage)
+      << setConfig.reply().errorMessage().toStdString();
+    EXPECT_EQ(manager.getConfiguration(), linglong::common::serialize::toQVariantMap(changed));
 }
 
 } // namespace

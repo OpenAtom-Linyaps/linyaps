@@ -509,6 +509,20 @@ TEST(ProjectLock, LockedDependencyPreservesExplicitArchitecture)
     EXPECT_EQ(reference->toString(), base.resolved.reference);
 }
 
+TEST(ProjectLock, LockedDependencyRequiresDeclaredChannelOrMain)
+{
+    LockedDependency base{ "org.test.Base/1.0",
+                           { { "binary" }, "beta:org.test.Base/1.0.0" },
+                           "base" };
+    EXPECT_FALSE(lockedDependencyReference(base));
+    base.requested = "beta:org.test.Base/1.0";
+    EXPECT_TRUE(lockedDependencyReference(base));
+    base.resolved.reference = "main:org.test.Base/1.0.0";
+    EXPECT_FALSE(lockedDependencyReference(base));
+    base.requested = "org.test.Base/1.0";
+    EXPECT_TRUE(lockedDependencyReference(base));
+}
+
 TEST(ProjectLock, LockedDependencyRequiresAnExactReference)
 {
     for (const auto &reference : { "org.test.Base/1.0.0",

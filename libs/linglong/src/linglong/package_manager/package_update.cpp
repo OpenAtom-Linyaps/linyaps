@@ -13,19 +13,9 @@
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 
+#include <unordered_set>
+
 namespace linglong::service {
-
-namespace {
-
-bool containsRef(const PackageUpdateAction::RefsToInstall &refs,
-                 const package::Reference &ref) noexcept
-{
-    return std::any_of(refs.begin(), refs.end(), [&ref](const auto &item) {
-        return item.first.reference == ref;
-    });
-}
-
-} // namespace
 
 std::shared_ptr<PackageUpdateAction>
 PackageUpdateAction::create(std::vector<api::types::v1::PackageManager1Package> toUpgrade,
@@ -62,29 +52,6 @@ utils::error::Result<void> PackageUpdateAction::prepare()
         return LINGLONG_OK;
     }
 
-    // check if the app is already installed
-    auto apps = repo.listLocalApps();
-    if (!apps) {
-        return LINGLONG_ERR(apps.error());
-    }
-
-    if (!toUpgrade.empty()) {
-        for (const auto &ref : toUpgrade) {
-            auto it = std::find_if(apps->begin(), apps->end(), [&ref](const auto &app) {
-                return app.id == ref.id && app.channel == ref.channel;
-            });
-            if (it != apps->end()) {
-                appsToUpgrade.emplace_back(*it);
-            }
-        }
-    } else {
-        appsToUpgrade = std::move(apps).value();
-    }
-
-    if (appsToUpgrade.empty()) {
-        return LINGLONG_ERR("No apps to upgrade", utils::error::ErrorCode::AppUpgradeLocalNotFound);
-    }
-
     prepared = true;
     setTaskName(fmt::format("update apps"));
     return LINGLONG_OK;
@@ -98,6 +65,48 @@ utils::error::Result<void> PackageUpdateAction::doAction(PackageTask &task)
 
     if (!prepared) {
         return LINGLONG_ERR("action not prepared");
+    }
+
+    if (toUpgrade.empty()) {
+        auto apps = repo.listLocalApps();
+        if (!apps) {
+            return LINGLONG_ERR(apps);
+        }
+        appsToUpgrade = std::move(*apps);
+    } else {
+        std::unordered_set<package::Reference> seen;
+        for (const auto &request : toUpgrade) {
+            // Recheck the current app at execution time. A queued request may be stale.
+            auto current = pm.findCurrentAppRef(request.id, request.arch);
+            if (!current) {
+                return LINGLONG_ERR(current);
+            }
+            if (!*current) {
+                return LINGLONG_ERR("application is not installed: " + request.id,
+                                    utils::error::ErrorCode::AppUpgradeLocalNotFound);
+            }
+
+            const auto &ref = **current;
+            if ((request.channel && *request.channel != ref.channel)
+                || (request.version && *request.version != ref.version.toString())) {
+                return LINGLONG_ERR(ref.toString(),
+                                    utils::error::ErrorCode::AppUpgradeTargetMismatch);
+            }
+            if (!seen.insert(ref).second) {
+                continue;
+            }
+
+            auto view = repo.getDefaultView(ref);
+            if (view.empty()) {
+                return LINGLONG_ERR("missing application main module: " + ref.toString(),
+                                    utils::error::ErrorCode::AppUpgradeLocalNotFound);
+            }
+            appsToUpgrade.push_back(std::move(view.front().info));
+        }
+    }
+
+    if (appsToUpgrade.empty()) {
+        return LINGLONG_ERR("No apps to upgrade", utils::error::ErrorCode::AppUpgradeLocalNotFound);
     }
 
     auto res = update(task);
@@ -201,39 +210,47 @@ utils::error::Result<void> PackageUpdateAction::updateApp(Task &task,
         return LINGLONG_ERR(localRef);
     }
 
-    RefsToInstall refsToInstall;
-
+    std::optional<RefToInstall> appToInstall;
     if (!depsOnly) {
         auto fuzzyRef =
-          package::FuzzyReference::create(app.channel, app.id, std::nullopt, std::nullopt);
+          package::FuzzyReference::create(app.channel, app.id, std::nullopt, localRef->arch);
         if (!fuzzyRef) {
             return LINGLONG_ERR(fuzzyRef);
         }
 
         std::optional<package::Reference> local{ *localRef };
-        auto res = gatherRefsToUpdate(refsToInstall, *fuzzyRef, local);
+        auto res = gatherRefToUpdate(*fuzzyRef, local);
         if (!res) {
             return LINGLONG_ERR(res);
         }
+        appToInstall = std::move(*res);
     }
 
     std::optional<api::types::v1::PackageInfoV2> newAppInfo;
-    if (!refsToInstall.empty()) {
-        auto info = refsToInstall.front().second.front().second.getPackageInfo();
+    if (appToInstall) {
+        auto info = getInstallPackageInfo(*appToInstall);
         if (!info) {
             return LINGLONG_ERR(info);
         }
         newAppInfo = std::move(info).value();
     }
 
-    auto res = gatherAppDepsToUpgrade(refsToInstall, newAppInfo ? newAppInfo.value() : app);
+    RefsToInstall refsToInstall;
+    auto res =
+      gatherAppDepsToUpgrade(refsToInstall, newAppInfo ? newAppInfo.value() : app, localRef->arch);
     if (!res) {
         return LINGLONG_ERR(res);
     }
 
-    for (const auto &[refRepo, modules] : refsToInstall) {
-        for (const auto &[module, meta] : modules) {
-            auto stat = repo.getRefStatistics(meta);
+    std::optional<package::Reference> targetRef;
+    if (appToInstall) {
+        targetRef = appToInstall->ref;
+        refsToInstall.push_back(std::move(*appToInstall));
+    }
+
+    for (const auto &group : refsToInstall) {
+        for (const auto &item : group.modulesToDownload) {
+            auto stat = repo.getRefStatistics(item.meta);
             if (!stat) {
                 LogW("failed to get stat {}", stat.error());
                 continue;
@@ -246,114 +263,58 @@ utils::error::Result<void> PackageUpdateAction::updateApp(Task &task,
 
     LogD("update total size {}, need download size {}", taskTotalSize, taskNeededSize);
 
-    utils::Transaction transaction;
-    if (newAppInfo) {
-        // uninstall target ref if failed
-        transaction.addRollBack([this, &ref = refsToInstall.front().first.reference]() noexcept {
-            auto res = pm.tryUninstallRef(ref);
-            if (!res) {
-                LogW("failed to roll back updated {}: {}", ref.toString(), res.error());
-            }
-        });
-    }
-    for (const auto &[refRepo, modules] : refsToInstall) {
-        for (const auto &[module, meta] : modules) {
-            const auto message =
-              fmt::format("Updating {}/{}", refRepo.reference.toString(), module);
-            setTaskMessage(message);
-            task.updateStateMessage(message);
-            auto res = pm.installRefModule(task, refRepo, module);
-            if (!res) {
-                return LINGLONG_ERR(res);
-            }
-            repositoryChanged = true;
+    for (const auto &group : refsToInstall) {
+        const auto message = fmt::format("Updating {}", group.ref.toString());
+        setTaskMessage(message);
+        task.updateStateMessage(message);
+
+        auto installed = pm.installRef(task, group.ref, group.modules, group.sources());
+        if (!installed) {
+            return LINGLONG_ERR(installed);
         }
+        repositoryChanged = true;
+
+        runPostInstallHooks(group.ref, group.modules);
     }
 
-    if (!refsToInstall.empty()) {
-        auto merged = repo.mergeModules();
-        if (!merged) {
-            LogE("failed to merge modules: {}", merged.error());
+    if (targetRef) {
+        auto cleaned = pm.cleanupOtherAppVersions(*targetRef);
+        if (!cleaned) {
+            LogW("failed to find old versions of {}: {}", targetRef->toString(), cleaned.error());
         }
-
-        if (!depsOnly && newAppInfo) {
-            auto res = postUpdateApp(task, *localRef, refsToInstall.front().first);
-            if (!res) {
-                return LINGLONG_ERR(res);
-            }
-        }
-
-        for (const auto &item : refsToInstall) {
-            const auto &refRepo = item.first;
-            auto hooks = pm.executePostInstallHooks(refRepo.reference);
-            if (!hooks) {
-                LogW("failed to execute post-install hooks for {}: {}",
-                     refRepo.reference.toString(),
-                     hooks.error());
-            }
-        }
-    }
-
-    transaction.commit();
-
-    return LINGLONG_OK;
-}
-
-utils::error::Result<void>
-PackageUpdateAction::postUpdateApp([[maybe_unused]] Task &task,
-                                   const package::Reference &localRef,
-                                   const package::ReferenceWithRepo &remoteRef)
-{
-    LINGLONG_TRACE("post update app");
-
-    auto res = pm.switchAppVersion(localRef, remoteRef.reference, true);
-    if (!res) {
-        return LINGLONG_ERR(res);
     }
 
     return LINGLONG_OK;
 }
 
-utils::error::Result<void>
-PackageUpdateAction::gatherRefsToUpdate(RefsToInstall &refsToInstall,
-                                        const package::FuzzyReference &fuzzyRef,
-                                        std::optional<package::Reference> &local,
-                                        bool installIfMissing)
+utils::error::Result<std::optional<Action::RefToInstall>>
+PackageUpdateAction::gatherRefToUpdate(const package::FuzzyReference &fuzzyRef,
+                                       std::optional<package::Reference> &local,
+                                       bool installIfMissing)
 {
-    LINGLONG_TRACE("gather refs to update");
-
-    LogD("needToUpgrade {}", fuzzyRef.toString());
+    LINGLONG_TRACE("gather reference to update");
 
     auto res = pm.needToUpgrade(fuzzyRef, local, installIfMissing);
     if (!res) {
         return LINGLONG_ERR(res);
     }
-
-    if (res->has_value()) {
-        const auto &[remoteRef, modules] = res->value();
-        if (containsRef(refsToInstall, remoteRef.reference)) {
-            return LINGLONG_OK;
-        }
-
-        std::vector<std::pair<std::string, repo::RefMetaData>> modulePairs;
-        // fetch package info only once for the same ref
-        bool fetchPackageInfo = true;
-        for (const auto &module : modules) {
-            auto meta = repo.fetchRefMetaData(remoteRef, module, fetchPackageInfo);
-            if (!meta) {
-                return LINGLONG_ERR(meta);
-            }
-            modulePairs.emplace_back(module, std::move(meta).value());
-            fetchPackageInfo = false;
-        }
-        refsToInstall.emplace_back(remoteRef, std::move(modulePairs));
+    if (!res->has_value()) {
+        return std::nullopt;
     }
 
-    return LINGLONG_OK;
+    const auto &plan = res->value();
+    auto group = gatherRefToInstall(plan.reference, plan.modules, plan.sources, true);
+    if (!group) {
+        return LINGLONG_ERR(group);
+    }
+
+    return std::optional<RefToInstall>{ std::move(*group) };
 }
 
-utils::error::Result<void> PackageUpdateAction::gatherExtensionsToUpdate(
-  RefsToInstall &refsToInstall, const api::types::v1::PackageInfoV2 &info)
+utils::error::Result<void>
+PackageUpdateAction::gatherExtensionsToUpdate(RefsToInstall &refsToInstall,
+                                              const api::types::v1::PackageInfoV2 &info,
+                                              const package::Architecture &arch)
 {
     LINGLONG_TRACE("gather extensions to upgrade info");
 
@@ -367,10 +328,12 @@ utils::error::Result<void> PackageUpdateAction::gatherExtensionsToUpdate(
         if (!ext->shouldEnable(name)) {
             continue;
         }
-        auto res = gatherDepsToUpdate(refsToInstall,
-                                      fmt::format("{}/{}", name, extension.version),
-                                      info.channel,
-                                      true);
+        auto ref =
+          package::FuzzyReference::create(extension.channel, name, extension.version, arch);
+        if (!ref) {
+            return LINGLONG_ERR(ref);
+        }
+        auto res = gatherDepsToUpdate(refsToInstall, std::move(*ref), true);
         if (!res) {
             return LINGLONG_ERR(res);
         }
@@ -380,84 +343,75 @@ utils::error::Result<void> PackageUpdateAction::gatherExtensionsToUpdate(
 }
 
 utils::error::Result<void> PackageUpdateAction::gatherDepsToUpdate(RefsToInstall &refsToInstall,
-                                                                   const std::string &refStr,
-                                                                   const std::string &channel,
+                                                                   package::FuzzyReference fuzzyRef,
                                                                    bool isExtension)
 {
     LINGLONG_TRACE("gather to upgrade info from deps");
 
-    auto fuzzyRef = package::FuzzyReference::parse(refStr);
-    if (!fuzzyRef) {
-        return LINGLONG_ERR(fuzzyRef);
-    }
-
-    if (!channel.empty() && !fuzzyRef->channel) {
-        fuzzyRef->channel = channel;
-    }
-
     std::optional<package::Reference> local;
-    RefsToInstall tmp;
-    auto res = gatherRefsToUpdate(tmp, *fuzzyRef, local, !isExtension);
-    if (!res) {
-        return LINGLONG_ERR(res);
+    auto toUpdate = gatherRefToUpdate(fuzzyRef, local, !isExtension);
+    if (!toUpdate) {
+        return LINGLONG_ERR(toUpdate);
     }
 
+    api::types::v1::PackageInfoV2 info;
+    package::Architecture dependencyArch;
     if (!isExtension) {
-        api::types::v1::PackageInfoV2 info;
-        if (!tmp.empty()) {
-            auto res = tmp.front().second.front().second.getPackageInfo();
-            if (!res) {
-                return LINGLONG_ERR(res);
+        if (toUpdate->has_value()) {
+            auto parsed = getInstallPackageInfo(**toUpdate);
+            if (!parsed) {
+                return LINGLONG_ERR(parsed);
             }
-            info = std::move(res).value();
-        } else {
-            if (local) {
-                auto layer = repo.getLayerItem(*local);
-                if (!layer) {
-                    return LINGLONG_ERR(layer);
-                }
-
-                info = layer->info;
+            info = std::move(*parsed);
+            dependencyArch = (*toUpdate)->ref.arch;
+        } else if (local) {
+            const auto view = repo.getDefaultView(*local);
+            if (view.empty()) {
+                return LINGLONG_ERR("no primary module in the default view: " + local->toString());
             }
-        }
 
-        auto res = gatherExtensionsToUpdate(tmp, info);
-        if (!res) {
-            return LINGLONG_ERR(res);
+            info = view.front().info;
+            dependencyArch = local->arch;
         }
     }
 
-    for (auto &item : tmp) {
-        if (!containsRef(refsToInstall, item.first.reference)) {
-            refsToInstall.emplace_back(std::move(item));
+    if (toUpdate->has_value()) {
+        auto &group = **toUpdate;
+        if (std::none_of(refsToInstall.begin(), refsToInstall.end(), [&](const auto &existing) {
+                return existing.ref == group.ref;
+            })) {
+            refsToInstall.push_back(std::move(group));
         }
     }
+
+    if (!isExtension && info.extensions) {
+        return gatherExtensionsToUpdate(refsToInstall, info, dependencyArch);
+    }
+
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> PackageUpdateAction::gatherAppDepsToUpgrade(
-  RefsToInstall &refsToInstall, const api::types::v1::PackageInfoV2 &info)
+utils::error::Result<void>
+PackageUpdateAction::gatherAppDepsToUpgrade(RefsToInstall &refsToInstall,
+                                            const api::types::v1::PackageInfoV2 &info,
+                                            const package::Architecture &arch)
 {
     LINGLONG_TRACE("gather app deps to upgrade info");
 
-    auto res = gatherDepsToUpdate(refsToInstall, info.base, info.channel);
-    if (!res) {
-        return LINGLONG_ERR(res);
-    }
-
-    if (info.runtime) {
-        res = gatherDepsToUpdate(refsToInstall, *info.runtime, info.channel);
+    for (const auto *dependency : { &info.base, info.runtime ? &*info.runtime : nullptr }) {
+        if (!dependency) {
+            continue;
+        }
+        auto ref = package::FuzzyReference::parse(*dependency);
+        if (!ref) {
+            return LINGLONG_ERR(ref);
+        }
+        auto res = gatherDepsToUpdate(refsToInstall, ref->withFallbackArch(arch));
         if (!res) {
             return LINGLONG_ERR(res);
         }
     }
-
-    res = gatherExtensionsToUpdate(refsToInstall, info);
-    if (!res) {
-        return LINGLONG_ERR(res);
-    }
-
-    return LINGLONG_OK;
+    return gatherExtensionsToUpdate(refsToInstall, info, arch);
 }
 
 } // namespace linglong::service

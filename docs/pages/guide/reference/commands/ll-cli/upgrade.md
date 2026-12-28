@@ -15,6 +15,10 @@ ll\-cli\-upgrade - 升级应用程序或运行时
 
 `ll-cli upgrade` 命令可以更新玲珑应用。该命令用于将已安装的应用程序或运行时升级到远程仓库中的最新版本。
 
+更新仅从组件已安装的渠道获取新版本。例如，已安装 `beta:org.example.App` 时，`ll-cli upgrade org.example.App` 只查找 `beta` 渠道。要切换回主渠道，请执行 `ll-cli install main:org.example.App` 并确认切换。
+
+依赖按各自声明的渠道解析，未指定渠道时只匹配 `main`。
+
 ## OPTIONS
 
 **-h, --help**

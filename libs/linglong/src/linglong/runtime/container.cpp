@@ -10,8 +10,8 @@
 #include "linglong/common/dir.h"
 #include "linglong/common/error.h"
 #include "linglong/common/socket.h"
+#include "linglong/oci-cfg-generators/container_cfg_builder.h"
 #include "linglong/runtime/container_builder.h"
-#include "linglong/runtime/overlayfs_driver.h"
 #include "linglong/runtime/run_context.h"
 #include "linglong/utils/bash_command_helper.h"
 #include "linglong/utils/file.h"
@@ -140,6 +140,11 @@ auto ContainerContext::create(RunContext &context, CreateOptions options)
 {
     LINGLONG_TRACE("create container context");
 
+    auto mode = utils::overlayModeFromString(context.getConfig().overlayfs.value_or("auto"));
+    if (!mode) {
+        return LINGLONG_ERR(mode);
+    }
+
     auto containerID = context.getContainerId();
     auto bundleDir = makeBundleDir(containerID, options.bundleSuffix);
     if (!bundleDir) {
@@ -161,6 +166,7 @@ auto ContainerContext::create(RunContext &context, CreateOptions options)
     auto ret = std::make_unique<ContainerContext>(constract_passkey{},
                                                   std::move(containerID),
                                                   std::move(bundleDir).value(),
+                                                  *mode,
                                                   std::move(options.appCache));
     return ret;
 }
@@ -168,48 +174,166 @@ auto ContainerContext::create(RunContext &context, CreateOptions options)
 ContainerContext::ContainerContext([[maybe_unused]] constract_passkey key,
                                    std::string containerID,
                                    std::filesystem::path bundleDir,
+                                   utils::OverlayMode mode,
                                    std::optional<std::filesystem::path> appCache)
     : containerID(std::move(containerID))
     , bundleDir(std::move(bundleDir))
     , appCache(std::move(appCache))
+    , overlayMode(mode)
 {
 }
 
-auto ContainerContext::setupOverlayFS(RunContext &context, bool persistent)
-  -> utils::error::Result<void>
+utils::error::Result<void>
+ContainerContext::setupLayerMounts(const RunContext &context,
+                                   const LayerMountOptions &options,
+                                   generator::ContainerCfgBuilder &builder)
 {
-    LINGLONG_TRACE("setup container context overlayfs");
+    LINGLONG_TRACE("setup layer mounts");
 
-    auto parsedMode = OverlayFSDriver::modeFromString(*context.getConfig().overlayfs);
-    if (!parsedMode) {
-        return LINGLONG_ERR("invalid overlayfs mode", parsedMode);
-    }
-
-    auto driver = OverlayFSDriver::create(*parsedMode);
-    if (!this->appCache) {
-        return LINGLONG_ERR("app cache is empty");
-    }
-
-    const auto &baseLayer = context.getBaseLayer();
-    if (!baseLayer) {
+    const auto &base = context.getBaseLayer();
+    if (!base) {
         return LINGLONG_ERR("base layer not found");
     }
 
-    auto overlayInternal = *this->appCache / "overlay";
-    auto overlayFS = driver->createOverlayFS({ baseLayer->getLayerDir()->filesDirPath() },
-                                             overlayInternal,
-                                             this->bundleDir,
-                                             persistent);
-    if (!overlayFS) {
-        return LINGLONG_ERR("create overlayfs", overlayFS);
+    const bool build = options.mode == ContainerMode::Build;
+    if (build) {
+        builder.setBasePath(options.basePath, false);
+        const auto &runtime =
+          options.runtimePath ? options.runtimePath : context.getRuntimeOutput();
+        if (runtime) {
+            builder.setRuntimePath(*runtime, false);
+        }
+    } else {
+        auto mounted = mountRootfs(base->getFilesDirs(), options.mode == ContainerMode::Init);
+        if (!mounted) {
+            return LINGLONG_ERR(mounted);
+        }
+        builder.enableOverlayMode(bundleDir / "rootfs", options.mode == ContainerMode::Run);
+
+        if (const auto &runtime = context.getRuntimeLayer()) {
+            auto path = mountModules(runtime->getFilesDirs());
+            if (!path) {
+                return LINGLONG_ERR(path);
+            }
+            builder.setRuntimePath(*path);
+        }
     }
 
-    if (!(*overlayFS)->mount()) {
-        return LINGLONG_ERR("mount overlayfs");
+    if (build && context.getAppOutput()) {
+        builder.setAppPath(*context.getAppOutput(), false);
+    } else if (const auto &app = context.getAppLayer()) {
+        auto path = mountModules(app->getFilesDirs());
+        if (!path) {
+            return LINGLONG_ERR(path);
+        }
+        builder.setAppPath(*path);
     }
 
-    this->overlayFS = std::move(*overlayFS);
+    std::vector<ocppi::runtime::config::types::Mount> extensions;
+    auto addExtension =
+      [&](const std::string &id, const std::filesystem::path &path, bool readOnly) {
+          std::vector<std::string> flags{ "rbind" };
+          if (readOnly) {
+              flags.emplace_back("ro");
+          }
+          extensions.push_back({
+            .destination = generator::ContainerCfgBuilder::extensionMountPoint(id),
+            .options = std::move(flags),
+            .source = path,
+            .type = "bind",
+          });
+      };
 
+    const bool buildExtension = build && context.getExtensionOutput();
+    if (buildExtension) {
+        addExtension(context.getTargetID(), *context.getExtensionOutput(), false);
+    }
+    for (const auto &ext : context.getExtensionLayers()) {
+        const auto &id = ext.getReference().id;
+        if (buildExtension && id == context.getTargetID()) {
+            continue;
+        }
+        auto path = mountModules(ext.getFilesDirs());
+        if (!path) {
+            return LINGLONG_ERR(path);
+        }
+        addExtension(id, *path, true);
+    }
+    if (!extensions.empty()) {
+        builder.setExtensionMounts(std::move(extensions));
+    }
+
+    return LINGLONG_OK;
+}
+
+utils::error::Result<std::filesystem::path>
+ContainerContext::mountModules(const std::vector<std::filesystem::path> &paths)
+{
+    LINGLONG_TRACE("mount container modules");
+    if (paths.empty()) {
+        return LINGLONG_ERR("empty module view");
+    }
+    if (paths.size() == 1) {
+        return paths.front();
+    }
+
+    auto mountPoint = bundleDir / fmt::format("modules-{}", overlays.size());
+    auto created = utils::ensureDirectory(mountPoint);
+    if (!created) {
+        return LINGLONG_ERR(created);
+    }
+    auto mounted = mountOverlay(paths, mountPoint);
+    if (!mounted) {
+        return LINGLONG_ERR(mounted);
+    }
+    return mountPoint;
+}
+
+utils::error::Result<void>
+ContainerContext::mountRootfs(std::vector<std::filesystem::path> lowerdirs, bool persistent)
+{
+    LINGLONG_TRACE("mount container rootfs");
+    if (!appCache) {
+        return LINGLONG_ERR("app cache is empty");
+    }
+
+    auto writableDir = *appCache / "overlay";
+    if (!persistent) {
+        // Keep the init container's changes above all Base modules, and isolate run-time writes.
+        lowerdirs.insert(lowerdirs.begin(), writableDir / "upperdir");
+        writableDir = bundleDir / "overlay";
+    }
+    return mountOverlay(std::move(lowerdirs), bundleDir / "rootfs", writableDir);
+}
+
+utils::error::Result<void>
+ContainerContext::mountOverlay(std::vector<std::filesystem::path> lowerdirs,
+                               const std::filesystem::path &mountPoint,
+                               const std::optional<std::filesystem::path> &writableDir)
+{
+    LINGLONG_TRACE("mount overlay at " + mountPoint.string());
+    std::optional<std::filesystem::path> upper;
+    std::optional<std::filesystem::path> work;
+    if (writableDir) {
+        upper = *writableDir / "upperdir";
+        work = *writableDir / "workdir";
+        for (const auto &dir : { *upper, *work }) {
+            auto created = utils::ensureDirectory(dir);
+            if (!created) {
+                return LINGLONG_ERR(created);
+            }
+        }
+    }
+
+    auto overlay = std::make_unique<utils::OverlayFS>(std::move(lowerdirs),
+                                                      std::move(upper),
+                                                      std::move(work),
+                                                      mountPoint,
+                                                      overlayMode);
+    if (!overlay->mount()) {
+        return LINGLONG_ERR("failed to mount overlay at " + mountPoint.string());
+    }
+    overlays.push_back(std::move(overlay));
     return LINGLONG_OK;
 }
 
@@ -265,8 +389,8 @@ auto ContainerContext::genLdConf(const std::string &ldConf, bool overlayEnabled)
 
 ContainerContext::~ContainerContext()
 {
-    if (this->overlayFS) {
-        this->overlayFS->unmount();
+    while (!overlays.empty()) {
+        overlays.pop_back();
     }
 
     if (getenv("LINGLONG_DEBUG") == nullptr && !this->bundleDir.empty()) {

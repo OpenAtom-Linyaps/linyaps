@@ -305,7 +305,7 @@ msgstr "Gå in i namnrymden där programmet körs"
 
 #: ../apps/ll-cli/src/main.cpp:234
 msgid "Specify the application running instance(you can get it by ps command)"
-msgstr "Ange programmets körande instans (den kan hämtas med kommandot ps)"
+msgstr "Ange programmets körande instans (den visas av kommandot ps)"
 
 #: ../apps/ll-cli/src/main.cpp:238
 msgid "Specify working directory"
@@ -357,7 +357,7 @@ msgstr ""
 "ll-cli install org.deepin.demo\n"
 "# installera program med ett Linyaps-lagerpaket\n"
 "ll-cli install ./demo_0.0.0.1_x86_64_binary.layer\n"
-"# installera program med ett Linyaps-uab-paket\n"
+"# installera program med ett Linyaps-UAB-paket\n"
 "ll-cli install ./demo_x86_64_0.0.0.1_main.uab\n"
 "# installera angiven modul för program-ID\n"
 "ll-cli install org.deepin.demo --module=binary\n"
@@ -444,8 +444,8 @@ msgid ""
 "Search the applications/runtimes containing the specified text from the "
 "remote repository"
 msgstr ""
-"Sök i fjärrförrådet efter program och körmiljöer som innehåller den angivna "
-"texten"
+"Sök i fjärrförrådet efter program och körmiljöer vars namn innehåller den "
+"angivna texten"
 
 #: ../apps/ll-cli/src/main.cpp:374
 msgid ""
@@ -707,7 +707,7 @@ msgstr "Visa felsökningsinformation. Upprepa för att aktivera anropsspårning"
 
 #: ../apps/ll-cli/src/main.cpp:615
 msgid "Don't output progress information"
-msgstr "Visa inte förloppsinformation"
+msgstr "Visa ingen förloppsinformation"
 
 #. groups for subcommands
 #: ../apps/ll-cli/src/main.cpp:635
@@ -855,8 +855,8 @@ msgid ""
 "linyaps builder CLI \n"
 "A CLI program to build linyaps application\n"
 msgstr ""
-"linyaps byggverktyg för kommandoraden \\nEtt kommandoradsprogram för att "
-"bygga Linyaps-program\\n"
+"Linyaps byggverktyg för kommandoraden\n"
+"Ett kommandoradsprogram för att bygga Linyaps-program\n"
 
 #: ../apps/ll-builder/src/main.cpp:481
 msgid "Usage: ll-builder [OPTIONS] [SUBCOMMAND]"

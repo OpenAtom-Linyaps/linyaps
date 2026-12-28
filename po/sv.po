@@ -31,7 +31,7 @@ msgstr "Felsökningsläget är aktiverat. Anslut från en annan terminal med:"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:471
 msgid "Generated gdb attach script:"
-msgstr "Genererat gdb-anslutningsskript:"
+msgstr "Genererat skript för anslutning med gdb:"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:1949
 #, c++-format
@@ -233,11 +233,11 @@ msgstr ""
 
 #: ../apps/ll-cli/src/main.cpp:149
 msgid "Enable PipeWire socket mount inside the sandbox"
-msgstr "Aktivera montering av PipeWire-socketen i sandlådan"
+msgstr "Aktivera montering av PipeWire-sockeln i sandlådan"
 
 #: ../apps/ll-cli/src/main.cpp:154
 msgid "Enable AT SPI socket mount inside the sandbox"
-msgstr "Aktivera montering av AT-SPI-socketen i sandlådan"
+msgstr "Aktivera montering av AT-SPI-sockeln i sandlådan"
 
 #: ../apps/ll-cli/src/main.cpp:156
 msgid "Run context json string"
@@ -534,7 +534,7 @@ msgstr ""
 
 #: ../apps/ll-cli/src/main.cpp:445
 msgid "Show installed module sizes and repository real size"
-msgstr "Visa installerade modulstorlekar och förrådets verkliga storlek"
+msgstr "Visa storleken på installerade moduler och förrådets faktiska storlek"
 
 #: ../apps/ll-cli/src/main.cpp:447
 msgid ""
@@ -568,7 +568,7 @@ msgstr "Analysera installerade program"
 
 #: ../apps/ll-cli/src/main.cpp:472
 msgid "Usage: ll-cli analyze SUBCOMMAND [OPTIONS]"
-msgstr "Användning: ll-cli analyze DELKOMMANDO [ALTERNATIV]"
+msgstr "Användning: ll-cli analyze SUBCOMMAND [ALTERNATIV]"
 
 #: ../apps/ll-cli/src/main.cpp:478
 msgid "Display installed application dependency tree"
@@ -630,7 +630,7 @@ msgstr "Visa information om det installerade programmet"
 
 #: ../apps/ll-cli/src/main.cpp:543
 msgid "Usage: ll-cli inspect SUBCOMMAND [OPTIONS]"
-msgstr "Användning: ll-cli inspect DELKOMMANDO [ALTERNATIV]"
+msgstr "Användning: ll-cli inspect SUBCOMMAND [ALTERNATIV]"
 
 #: ../apps/ll-cli/src/main.cpp:550
 msgid ""
@@ -674,7 +674,7 @@ msgstr "Visa all hjälp"
 
 #: ../apps/ll-cli/src/main.cpp:587
 msgid "Usage: ll-cli [OPTIONS] [SUBCOMMAND]"
-msgstr "Användning: ll-cli [ALTERNATIV] [DELKOMMANDO]"
+msgstr "Användning: ll-cli [ALTERNATIV] [SUBCOMMAND]"
 
 #: ../apps/ll-cli/src/main.cpp:588
 msgid ""
@@ -860,7 +860,7 @@ msgstr ""
 
 #: ../apps/ll-builder/src/main.cpp:481
 msgid "Usage: ll-builder [OPTIONS] [SUBCOMMAND]"
-msgstr "Användning: ll-builder [ALTERNATIV] [DELKOMMANDO]"
+msgstr "Användning: ll-builder [ALTERNATIV] [SUBCOMMAND]"
 
 #: ../apps/ll-builder/src/main.cpp:483
 msgid ""
@@ -899,8 +899,7 @@ msgstr "Sökväg till linglong.yaml"
 #: ../apps/ll-builder/src/main.cpp:526
 msgid ""
 "Enter the container to execute command instead of building applications"
-msgstr ""
-"Gå in i containern för att köra kommandon i stället för att bygga program"
+msgstr "Sökväg till linglong.yaml"
 
 #: ../apps/ll-builder/src/main.cpp:529
 msgid ""
@@ -945,7 +944,7 @@ msgstr "Bygg i en isolerad nätverksmiljö"
 #. add builder run
 #: ../apps/ll-builder/src/main.cpp:559
 msgid "Run built linyaps app"
-msgstr "Kör byggt Linyaps-program"
+msgstr "Kör det byggda Linyaps-programmet"
 
 #: ../apps/ll-builder/src/main.cpp:560
 msgid "Usage: ll-builder run [OPTIONS] [COMMAND...]"
@@ -1090,7 +1089,7 @@ msgstr "Målkatalog"
 #. add builder clean
 #: ../apps/ll-builder/src/main.cpp:695
 msgid "Clean build artifacts"
-msgstr "Rensa byggartefakter"
+msgstr "Rensa byggfiler"
 
 #: ../apps/ll-builder/src/main.cpp:696
 msgid "Usage: ll-builder clean"
@@ -1152,7 +1151,7 @@ msgstr "Användning: "
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:50
 msgid "Display or modify information of the repository currently using"
-msgstr "Visa eller ändra information om det aktiva förrådet"
+msgstr "Visa eller ändra information om förrådet som används"
 
 #: ../libs/linglong/src/linglong/common/cli/repo.cpp:55
 msgid "Add a new repository"

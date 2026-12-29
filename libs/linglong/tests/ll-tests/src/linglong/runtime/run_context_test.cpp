@@ -1964,11 +1964,40 @@ TEST_F(RunContextTest, FillContextCfgAppliesPermissionsEnvironmentAndDisplayHint
     utils::EnvironmentVariableGuard xauthEnv("XAUTHORITY", xauth.string());
     utils::EnvironmentVariableGuard waylandEnv("WAYLAND_DISPLAY", wayland.string());
 
+    std::filesystem::create_directories(tempDir->path() / "base");
+    std::filesystem::create_directories(tempDir->path() / "bundle");
     generator::ContainerCfgBuilder builder;
-    builder.setAppId("org.example.runnable");
-    builder.setBundlePath(tempDir->path() / "bundle");
+    builder.setAppId("org.example.runnable")
+      .setBasePath(tempDir->path() / "base")
+      .setBundlePath(tempDir->path() / "bundle")
+      .bindDefault()
+      .disablePatch();
     auto filled = context.fillContextCfg(builder, tempDir->path() / "bundle");
     EXPECT_TRUE(filled.has_value()) << filled.error().message();
+
+    auto built = builder.build();
+    ASSERT_TRUE(built.has_value()) << built.error().message();
+    const auto &mounts = builder.getConfig().mounts;
+    ASSERT_TRUE(mounts);
+    auto findMount = [&mounts](std::string_view destination) {
+        return std::find_if(mounts->begin(), mounts->end(), [destination](const auto &mount) {
+            return mount.destination == destination;
+        });
+    };
+
+    auto data = findMount("/data");
+    ASSERT_NE(data, mounts->end());
+    ASSERT_TRUE(data->options);
+    EXPECT_EQ(*data->options, (std::vector<std::string>{ "rbind" }));
+    EXPECT_THAT(data->source, ::testing::Optional(std::string{ "/host/data" }));
+
+    auto config = findMount("/etc/config");
+    ASSERT_NE(config, mounts->end());
+    ASSERT_TRUE(config->options);
+    EXPECT_EQ(*config->options, (std::vector<std::string>{ "rbind", "ro" }));
+    EXPECT_THAT(config->source,
+                ::testing::Optional(
+                  (tempDir->path() / "bundle" / "rootfs" / "usr" / "share" / "config").string()));
 
     auto unresolved = runtime::RunContext(*repo).fillContextCfg(builder, tempDir->path());
     EXPECT_FALSE(unresolved.has_value());

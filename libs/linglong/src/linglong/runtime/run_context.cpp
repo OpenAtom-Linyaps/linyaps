@@ -1050,7 +1050,11 @@ utils::error::Result<void> RunContext::fillExtraAppMounts(generator::ContainerCf
                   applicationMounts.push_back(ocppi::runtime::config::types::Mount{
                     .destination = bind.destination,
                     .gidMappings = {},
-                    .options = { { "rbind" } },
+                    // The source lives in the application layer, which is mounted read-only.
+                    // Keep the destination read-only as well; this also avoids an ll-box
+                    // remount fallback that fails on a lower-only overlay with no
+                    // nosuid/nodev/noexec flags.
+                    .options = { { "rbind", "ro" } },
                     .source = bundlePath / "rootfs"
                       / (source.is_absolute() ? source.relative_path() : source),
                     .type = "bind",

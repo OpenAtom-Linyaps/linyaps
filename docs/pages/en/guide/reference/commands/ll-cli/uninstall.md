@@ -15,6 +15,8 @@ ll\-cli\-uninstall - Uninstall applications or runtimes
 
 The `ll-cli uninstall` command removes installed Linyaps applications. Base and Runtime packages are protected from uninstallation by default; use `ll-cli prune` to remove unused Base and Runtime packages.
 
+By default, `ll-cli uninstall` removes only dependencies that become unused when you uninstall an application. Run `ll-cli prune` to remove unused dependencies across the repository.
+
 ## OPTIONS
 
 **-h, --help**

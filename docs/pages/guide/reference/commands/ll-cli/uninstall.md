@@ -15,6 +15,8 @@ ll\-cli\-uninstall - 卸载应用程序或运行时
 
 `ll-cli uninstall` 命令可以卸载已安装的玲珑应用。Base 和 Runtime 默认受卸载保护，未使用的 Base 和 Runtime 应使用 `ll-cli prune` 清理。
 
+默认只清理因卸载应用而不再需要的依赖。要清理整个仓库中未使用的依赖，请运行 `ll-cli prune`。
+
 ## OPTIONS
 
 **-h, --help**

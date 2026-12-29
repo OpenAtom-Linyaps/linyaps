@@ -102,6 +102,19 @@ selectDefaultApps(const std::vector<LayerItem> &layers) noexcept;
                                       const package::FuzzyReference &requirement) noexcept;
 [[nodiscard]] std::string describeRequirement(const package::FuzzyReference &requirement);
 
+// Supply available primary layers (Ready and not deleted), ordered newest first.
+// Requirement defaults an omitted channel to main. Target accepts any channel if omitted.
+// An omitted architecture defaults to the host. Use withFallbackArch() to inherit the
+// application's architecture before calling.
+[[nodiscard]] utils::error::Result<package::Reference>
+resolveLocalFromLayers(const std::vector<LayerItem> &layers,
+                       const package::FuzzyReference &request,
+                       LocalResolvePolicy policy = LocalResolvePolicy::Target) noexcept;
+[[nodiscard]] utils::error::Result<package::Reference>
+resolveLocalFromLayers(const std::vector<const LayerItem *> &layers,
+                       const package::FuzzyReference &request,
+                       LocalResolvePolicy policy = LocalResolvePolicy::Target) noexcept;
+
 class OSTreeRepo : public QObject
 
 {

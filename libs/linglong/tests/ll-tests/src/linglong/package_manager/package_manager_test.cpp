@@ -996,7 +996,7 @@ TEST_F(PackageManagerTest, Uninstall_WhenUninstallingNonAppModule_Completes)
     }
     ASSERT_TRUE(repo->importLayerDirs(sources));
     ASSERT_EQ(repo->queryLayers(repo::LayerQuery::all().reference(ref)).size(), 2);
-    EXPECT_CALL(*repo, prune()).WillOnce(Return(ok()));
+    EXPECT_CALL(*repo, prune()).Times(0);
 
     auto result = pm->Uninstall(taskPlaceholder, ref, "binary", false);
 
@@ -1090,6 +1090,200 @@ TEST_F(PackageManagerTest, InstalledDependencyOnlySatisfiesItsOwnChannel)
     ASSERT_FALSE(unqualified);
     EXPECT_THAT(unqualified.error().message(), HasSubstr("not available on main"));
     EXPECT_EQ(lookups, 1);
+}
+
+TEST_F(PackageManagerTest, UninstallOnlyPrunesDependenciesThatLostTheirLastUser)
+{
+    const auto workspace = tempDir->path() / "layer-sources";
+    auto base = importLayer(*repo, workspace, "org.example.base", "1.0.0", "base", "binary");
+    auto exclusive =
+      importLayer(*repo, workspace, "org.example.exclusive", "1.0.0", "extension", "binary");
+    auto shared =
+      importLayer(*repo, workspace, "org.example.shared", "1.0.0", "extension", "binary");
+    ASSERT_TRUE(base && exclusive && shared);
+    const v1::ExtensionDefine sharedExt{ .channel = "stable",
+                                         .directory = "/opt/shared",
+                                         .name = shared->reference.id };
+    const v1::ExtensionDefine exclusiveExt{ .channel = "stable",
+                                            .directory = "/opt/exclusive",
+                                            .name = exclusive->reference.id };
+    auto runtime = importLayer(*repo,
+                               workspace,
+                               "org.example.runtime",
+                               "1.0.0",
+                               "runtime",
+                               "binary",
+                               std::nullopt,
+                               std::nullopt,
+                               "stable",
+                               hostArch(),
+                               { sharedExt, exclusiveExt });
+    // This runtime and its extension survive incremental cleanup until explicit prune.
+    auto standalone = importLayer(*repo,
+                                  workspace,
+                                  "org.example.standalone",
+                                  "1.0.0",
+                                  "runtime",
+                                  "binary",
+                                  std::nullopt,
+                                  std::nullopt,
+                                  "stable",
+                                  hostArch(),
+                                  { exclusiveExt });
+    ASSERT_TRUE(runtime && standalone);
+    auto app = importLayer(*repo,
+                           workspace,
+                           "org.example.app",
+                           "1.0.0",
+                           "app",
+                           "binary",
+                           base->reference.toString(),
+                           runtime->reference.toString());
+    auto other = importLayer(*repo,
+                             workspace,
+                             "org.example.other",
+                             "1.0.0",
+                             "app",
+                             "binary",
+                             base->reference.toString(),
+                             std::nullopt,
+                             "stable",
+                             hostArch(),
+                             { sharedExt });
+    ASSERT_TRUE(app && other);
+
+    EXPECT_CALL(*repo, prune()).Times(0);
+    service::PackageTask task({});
+    auto result = pm->Uninstall(task, app->reference, "binary");
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_TRUE(repo->getDefaultView(app->reference).empty());
+    EXPECT_TRUE(repo->getDefaultView(runtime->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(exclusive->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(other->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(base->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(standalone->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(shared->reference).empty());
+
+    ASSERT_TRUE(pm->pruneUnused());
+    EXPECT_TRUE(repo->getDefaultView(standalone->reference).empty());
+    EXPECT_TRUE(repo->getDefaultView(exclusive->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(shared->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(base->reference).empty());
+}
+
+TEST_F(PackageManagerTest, IncrementalPruneChecksRuntimeAndExtensionUsageIndependently)
+{
+    const auto workspace = tempDir->path() / "layer-sources";
+    auto busy = importLayer(*repo, workspace, "org.example.busy", "1.0.0", "extension", "binary");
+    auto idle = importLayer(*repo, workspace, "org.example.idle", "1.0.0", "extension", "binary");
+    ASSERT_TRUE(busy && idle);
+    auto runtime = importLayer(
+      *repo,
+      workspace,
+      "org.example.runtime",
+      "1.0.0",
+      "runtime",
+      "binary",
+      std::nullopt,
+      std::nullopt,
+      "stable",
+      hostArch(),
+      { { .channel = "stable", .directory = "/opt/busy", .name = busy->reference.id },
+        { .channel = "stable", .directory = "/opt/idle", .name = idle->reference.id } });
+    ASSERT_TRUE(runtime);
+    static_cast<TestPackageManager *>(pm)->containers = {
+        { .extensions = std::vector<std::string>{ busy->reference.toString() },
+          .runtime = runtime->reference.toString() }
+    };
+
+    ASSERT_TRUE(
+      pm->pruneUnusedDependencies({ runtime->reference, busy->reference, idle->reference }));
+    for (const auto &ref : { runtime->reference, busy->reference }) {
+        EXPECT_EQ(repo->queryLayers(repo::LayerQuery::all().reference(ref).deleted(true)).size(),
+                  1);
+    }
+    EXPECT_TRUE(repo->queryLayers(repo::LayerQuery::all().reference(idle->reference)).empty());
+}
+
+TEST_F(PackageManagerTest, UninstallWithoutAutoPruneKeepsExclusiveDependencies)
+{
+    const auto workspace = tempDir->path() / "layer-sources";
+    auto base = importLayer(*repo, workspace, "org.example.base", "1.0.0", "base", "binary");
+    ASSERT_TRUE(base);
+    auto app = importLayer(*repo,
+                           workspace,
+                           "org.example.app",
+                           "1.0.0",
+                           "app",
+                           "binary",
+                           base->reference.toString());
+    ASSERT_TRUE(app);
+    EXPECT_CALL(*repo, prune()).Times(0);
+    service::PackageTask task({});
+    ASSERT_TRUE(pm->Uninstall(task, app->reference, "binary", true));
+    EXPECT_FALSE(repo->getDefaultView(base->reference).empty());
+}
+
+TEST_F(PackageManagerTest, IncrementalPruneContinuesAfterAnIncompatibleBase)
+{
+    const auto workspace = tempDir->path() / "layer-sources";
+    auto base = importLayer(*repo, workspace, "org.example.base", "1.0.0", "base", "binary");
+    auto runtime =
+      importLayer(*repo, workspace, "org.example.runtime", "1.0.0", "runtime", "binary");
+    auto unused = importLayer(*repo, workspace, "org.example.unused", "1.0.0", "runtime", "binary");
+    ASSERT_TRUE(base && runtime && unused);
+    auto app = importLayer(*repo,
+                           workspace,
+                           "org.example.app",
+                           "1.0.0",
+                           "app",
+                           "binary",
+                           "stable:org.example.base/2.0.0",
+                           runtime->reference.toString());
+    ASSERT_TRUE(app);
+
+    // The missing version is in scope. Still check the same app's runtime and other candidates.
+    auto result =
+      pm->pruneUnusedDependencies({ base->reference, runtime->reference, unused->reference });
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_FALSE(repo->getDefaultView(runtime->reference).empty());
+    EXPECT_TRUE(repo->getDefaultView(base->reference).empty());
+    EXPECT_TRUE(repo->getDefaultView(unused->reference).empty());
+}
+
+TEST_F(PackageManagerTest, DependencyOnlyUpgradePrunesOnlyPreviouslyResolvedVersion)
+{
+    const auto workspace = tempDir->path() / "layer-sources";
+    auto old = importLayer(*repo, workspace, "org.example.runtime", "1.0.0", "runtime", "binary");
+    auto unrelated = importLayer(*repo,
+                                 workspace,
+                                 "org.example.runtime",
+                                 "1.0.0",
+                                 "runtime",
+                                 "binary",
+                                 std::nullopt,
+                                 std::nullopt,
+                                 "other");
+    auto app = importLayer(*repo,
+                           workspace,
+                           "org.example.app",
+                           "1.0.0",
+                           "app",
+                           "binary",
+                           std::nullopt,
+                           "stable:org.example.runtime");
+    ASSERT_TRUE(old && unrelated && app);
+    const auto candidates = pm->snapshotDependencies();
+    ASSERT_THAT(candidates, testing::UnorderedElementsAre(old->reference));
+    auto current =
+      importLayer(*repo, workspace, "org.example.runtime", "2.0.0", "runtime", "binary");
+    ASSERT_TRUE(current);
+
+    EXPECT_CALL(*repo, prune()).Times(0);
+    ASSERT_TRUE(pm->pruneUnusedDependencies(candidates));
+    EXPECT_TRUE(repo->getDefaultView(old->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(current->reference).empty());
+    EXPECT_FALSE(repo->getDefaultView(unrelated->reference).empty());
 }
 
 TEST_F(PackageManagerTest, Prune_ReservesAppBaseAndRuntimeDependencies)

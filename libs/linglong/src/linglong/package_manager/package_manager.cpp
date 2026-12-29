@@ -18,9 +18,9 @@
 #include "linglong/common/error.h"
 #include "linglong/common/serialize/json.h"
 #include "linglong/common/strings.h"
-#include "linglong/extension/extension.h"
 #include "linglong/package/architecture.h"
 #include "linglong/package/reference.h"
+#include "linglong/package_manager/dependency_snapshot.h"
 #include "linglong/package_manager/layer_installation.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/package_manager/package_update.h"
@@ -57,7 +57,6 @@
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 #include <fcntl.h>
@@ -924,7 +923,7 @@ utils::error::Result<void> PackageManager::Uninstall(PackageTask &taskContext,
                             fmt::format("Uninstalling {}", ref.toString()));
 
     std::vector<std::string> removedModules{ module };
-    bool mayHaveUnusedDependencies = false;
+    DependencySet previousDependencies;
     const auto mainModule = module == "binary" || module == "runtime";
 
     {
@@ -949,8 +948,8 @@ utils::error::Result<void> PackageManager::Uninstall(PackageTask &taskContext,
             }
         }
 
-        if (item->info.kind == "app" && mainModule) {
-            mayHaveUnusedDependencies = true;
+        if (!noAutoPrune && mainModule && item->info.kind == "app" && repo::isAvailable(*item)) {
+            previousDependencies = snapshotDependencies();
         }
 
         auto res = uninstallRefLocked(ref, removedModules, *running);
@@ -962,9 +961,11 @@ utils::error::Result<void> PackageManager::Uninstall(PackageTask &taskContext,
         }
     }
 
-    auto pruneRet = mayHaveUnusedDependencies && !noAutoPrune ? pruneUnused() : this->repo->prune();
-    if (!pruneRet) {
-        LogE("failed to prune after uninstalling {}: {}", ref.toString(), pruneRet.error());
+    if (!previousDependencies.empty()) {
+        auto pruneRet = pruneUnusedDependencies(previousDependencies);
+        if (!pruneRet) {
+            LogE("failed to prune after uninstalling {}: {}", ref.toString(), pruneRet.error());
+        }
     }
 
     taskContext.updateState(linglong::api::types::v1::State::Succeed,
@@ -1469,63 +1470,10 @@ PackageManager::Prune(std::vector<api::types::v1::PackageInfoV2> &removed) noexc
 
     const auto keepApps = repo::selectDefaultApps(layerItems);
 
-    struct PruneTarget
-    {
-        int references{ 0 };
-        std::vector<LayerItem> layers;
-    };
-
-    std::unordered_map<package::Reference, PruneTarget> target;
+    std::unordered_map<package::Reference, repo::LayerView> target;
     std::vector<LayerItem> reserved;
 
-    auto touchTarget = [&target](const package::Reference &ref) {
-        auto it = target.try_emplace(ref).first;
-        it->second.references += 1;
-    };
-
-    auto scanExtensionsByInfo = [&touchTarget, this](const api::types::v1::PackageInfoV2 &info,
-                                                     const package::Architecture &arch) {
-        if (info.extensions) {
-            for (const auto &extension : *info.extensions) {
-                std::string name = extension.name;
-                auto ext = extension::ExtensionFactory::makeExtension(name);
-                if (!ext->shouldEnable(name)) {
-                    continue;
-                }
-
-                auto fuzzyRef =
-                  package::FuzzyReference::create(extension.channel, name, extension.version, arch);
-                if (!fuzzyRef) {
-                    LogW("{}", fuzzyRef.error());
-                    continue;
-                }
-                auto ref = repo->resolveLocal(*fuzzyRef, repo::LocalResolvePolicy::Requirement);
-                if (ref) {
-                    touchTarget(*ref);
-                }
-            }
-        }
-    };
-
-    std::unordered_set<package::Reference> extensionOwners;
-    auto scanDependency = [this, &touchTarget, &extensionOwners](
-                            const std::string &dependency,
-                            const package::Architecture &arch) {
-        auto fuzzy = package::FuzzyReference::parse(dependency);
-        if (!fuzzy) {
-            LogW("{}", fuzzy.error());
-            return;
-        }
-        auto ref =
-          repo->resolveLocal(fuzzy->withFallbackArch(arch), repo::LocalResolvePolicy::Requirement);
-        if (!ref) {
-            LogW("{}", ref.error());
-            return;
-        }
-        touchTarget(*ref);
-        extensionOwners.insert(*ref);
-    };
-
+    const auto dependencies = DependencySnapshot::dependenciesOf(layerItems, keepApps);
     for (const auto &layerItem : layerItems) {
         // Deferred removals can still be in use regardless of their layer state.
         const bool deleted = layerItem.deleted.value_or(false);
@@ -1548,43 +1496,17 @@ PackageManager::Prune(std::vector<api::types::v1::PackageInfoV2> &removed) noexc
             continue;
         }
 
-        auto it = target.try_emplace(*ref).first;
-        it->second.layers.emplace_back(layerItem);
-
-        if (info.kind != "app" || !repo::isPrimaryModule(info.packageInfoV2Module)) {
-            continue;
-        }
-
-        if (keepApps.count(*ref) == 0) {
-            continue;
-        }
-        it->second.references += 1;
-
-        if (info.runtime) {
-            scanDependency(*info.runtime, ref->arch);
-        }
-        scanDependency(info.base, ref->arch);
-        scanExtensionsByInfo(info, ref->arch);
+        target[*ref].push_back(layerItem);
     }
 
-    // A shared base or runtime needs one extension scan from the same snapshot.
-    for (const auto &ref : extensionOwners) {
-        const auto &layers = target.at(ref).layers;
-        const auto primary = repo::findPrimaryModule(layers.begin(), layers.end());
-        if (primary != layers.end()) {
-            scanExtensionsByInfo(primary->info, ref.arch);
-        }
-    }
-
-    for (const auto &[ref, pruneTarget] : target) {
-        const auto mainLayer =
-          repo::findPrimaryModule(pruneTarget.layers.begin(), pruneTarget.layers.end());
-        if (mainLayer == pruneTarget.layers.end()) {
+    for (const auto &[ref, layers] : target) {
+        const auto mainLayer = repo::findPrimaryModule(layers.begin(), layers.end());
+        if (mainLayer == layers.end()) {
             continue;
         }
-        if (pruneTarget.references != 0) {
+        if (keepApps.count(ref) || dependencies.count(ref)) {
             // all modules should be handled
-            for (const auto &layer : pruneTarget.layers) {
+            for (const auto &layer : layers) {
                 reserveLayer(layer, reserved);
             }
             continue;
@@ -1606,6 +1528,41 @@ PackageManager::Prune(std::vector<api::types::v1::PackageInfoV2> &removed) noexc
     if (!pruneRet) {
         return LINGLONG_ERR(pruneRet);
     }
+    return LINGLONG_OK;
+}
+
+PackageManager::DependencySet PackageManager::snapshotDependencies() const
+{
+    return DependencySnapshot::dependenciesOf(
+      repo->queryLayers(repo::LayerQuery::available().primary()));
+}
+
+utils::error::Result<void>
+PackageManager::pruneUnusedDependencies(const DependencySet &candidates) noexcept
+{
+    LINGLONG_TRACE("prune dependencies no longer in use");
+    if (candidates.empty()) {
+        return LINGLONG_OK;
+    }
+
+    const auto unused = DependencySnapshot::unusedDependencies(
+      repo->queryLayers(repo::LayerQuery::available().primary()),
+      candidates);
+    if (unused.empty()) {
+        return LINGLONG_OK;
+    }
+
+    auto running = lockRunningContainers();
+    if (!running) {
+        return LINGLONG_ERR(running);
+    }
+    for (const auto &ref : unused) {
+        auto removed = uninstallRefLocked(ref, std::nullopt, *running);
+        if (!removed) {
+            LogW("failed to remove unused dependency {}: {}", ref.toString(), removed.error());
+        }
+    }
+    // Object collection walks the entire repository. Leave it to periodic or explicit cleanup.
     return LINGLONG_OK;
 }
 

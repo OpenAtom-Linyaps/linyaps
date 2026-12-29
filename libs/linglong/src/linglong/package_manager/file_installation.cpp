@@ -126,12 +126,14 @@ utils::error::Result<void> FileInstallationAction::prepareInstall(
         }
     }
 
+    bool replacesApp = false;
     if (isApp) {
         auto current = pm.findCurrentAppRef(targetRef->id, targetRef->arch.toString());
         if (!current) {
             return LINGLONG_ERR(current);
         }
 
+        replacesApp = current->has_value() || overwrite;
         auto policy = extraModulesOnly ? checkAppExtraModuleInstallPolicy(*targetRef, *current)
                                        : checkAppInstallPolicy(task, *targetRef, *current, true);
         if (!policy) {
@@ -178,6 +180,9 @@ utils::error::Result<void> FileInstallationAction::prepareInstall(
     task.updateProgress(10);
     if (task.isTaskDone()) {
         return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
+    }
+    if (!extraModulesOnly && (!isApp || replacesApp || needsDependencyInstall(dependencies))) {
+        snapshotDependenciesOnce();
     }
     return LINGLONG_OK;
 }
@@ -239,16 +244,8 @@ utils::error::Result<void> FileInstallationAction::postInstall(PackageTask &task
         if (!cleaned) {
             LogW("failed to find old versions of {}: {}", newRef.toString(), cleaned.error());
         }
-
-        if (cleaned && *cleaned) {
-            auto pruneRet = options.noAutoPrune.value_or(false) ? repo.prune() : pm.pruneUnused();
-            if (!pruneRet) {
-                LogE("failed to prune after installing {}: {}",
-                     newRef.toString(),
-                     pruneRet.error());
-            }
-        }
     }
+    pruneUnusedDependencies();
 
     task.updateState(linglong::api::types::v1::State::Succeed,
                      "install " + format + " successfully");

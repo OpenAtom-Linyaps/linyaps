@@ -64,7 +64,6 @@ private:
 
     std::vector<api::types::v1::PackageManager1Package> toUpgrade;
     bool depsOnly;
-    bool noAutoPrune;
 
     bool prepared = false;
     std::vector<api::types::v1::PackageInfoV2> appsToUpgrade;

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace linglong::service {
@@ -103,12 +104,16 @@ protected:
     getInstallPackageInfo(const RefToInstall &group);
     void runPostInstallHooks(const package::Reference &ref,
                              const std::vector<std::string> &modules);
+    static bool needsDependencyInstall(const std::vector<RefToInstall> &dependencies);
+    void snapshotDependenciesOnce();
+    void pruneUnusedDependencies();
 
     PackageManager &pm;
     repo::OSTreeRepo &repo;
     api::types::v1::CommonOptions options;
 
 private:
+    std::optional<std::unordered_set<package::Reference>> previousDependencies;
     mutable std::mutex taskTextMutex;
     std::string taskName;
     std::string taskMessage;

@@ -1618,6 +1618,90 @@ TEST(OSTreeRepoTest, RemoteRequirementUsesSameDefaultsForLookupValidationAndDisp
     }
 }
 
+TEST(OSTreeRepoTest, LocalLayerResolutionSharesRequirementAndTargetRules)
+{
+    const auto host = package::Architecture::currentCPUArchitecture();
+    const auto other =
+      package::Architecture::parse(host.toString() == "arm64" ? "x86_64" : "arm64").value();
+    auto makeLayer = [](std::string channel, std::string version, const std::string &arch) {
+        return repo::LayerItem{
+            .info = api::types::v1::PackageInfoV2{ .arch = { arch },
+                                                   .channel = std::move(channel),
+                                                   .id = "org.example.resolve",
+                                                   .kind = "runtime",
+                                                   .packageInfoV2Module = "binary",
+                                                   .version = std::move(version) },
+            .state = repo::LayerState::Ready,
+        };
+    };
+
+    const auto older = makeLayer("main", "1.2.3", host.toString());
+    const auto newer = makeLayer("main", "1.2.4", host.toString());
+    const auto beta = makeLayer("beta", "3.0.0", host.toString());
+    const auto foreign = makeLayer("main", "2.0.0", other.toString());
+    const auto invalid = makeLayer("main", "", host.toString());
+    const std::vector<repo::LayerItem> layers{ beta, foreign, newer, older };
+    const std::vector<const repo::LayerItem *> indexed{ &beta, &foreign, &newer, &older };
+
+    const auto requirement = package::FuzzyReference::parse("org.example.resolve/1.2").value();
+    auto resolved =
+      repo::resolveLocalFromLayers(layers, requirement, repo::LocalResolvePolicy::Requirement);
+    ASSERT_TRUE(resolved) << resolved.error().message();
+    EXPECT_EQ(resolved->version.toString(), "1.2.4");
+    auto indexedResult =
+      repo::resolveLocalFromLayers(indexed, requirement, repo::LocalResolvePolicy::Requirement);
+    ASSERT_TRUE(indexedResult) << indexedResult.error().message();
+    EXPECT_EQ(*indexedResult, *resolved);
+
+    auto target =
+      repo::resolveLocalFromLayers(layers, requirement, repo::LocalResolvePolicy::Target);
+    ASSERT_FALSE(target);
+    EXPECT_EQ(target.error().code(),
+              static_cast<int>(utils::error::ErrorCode::LayerCompatibilityError));
+
+    const auto channelFuzzy =
+      package::FuzzyReference::parse("org.example.resolve/3.0.0").value().withFallbackArch(host);
+    auto betaTarget =
+      repo::resolveLocalFromLayers(layers, channelFuzzy, repo::LocalResolvePolicy::Target);
+    ASSERT_TRUE(betaTarget) << betaTarget.error().message();
+    EXPECT_EQ(betaTarget->channel, "beta");
+    const std::vector<repo::LayerItem> betaOnly{ beta };
+    auto mainRequirement =
+      repo::resolveLocalFromLayers(betaOnly, channelFuzzy, repo::LocalResolvePolicy::Requirement);
+    ASSERT_FALSE(mainRequirement);
+    EXPECT_EQ(mainRequirement.error().code(),
+              static_cast<int>(utils::error::ErrorCode::AppNotFoundFromLocal));
+
+    const auto archFuzzy =
+      package::FuzzyReference::parse("org.example.resolve/2.0.0").value().withFallbackArch(other);
+    const std::vector<repo::LayerItem> foreignOnly{ foreign };
+    auto otherArch =
+      repo::resolveLocalFromLayers(foreignOnly, archFuzzy, repo::LocalResolvePolicy::Requirement);
+    ASSERT_TRUE(otherArch) << otherArch.error().message();
+    EXPECT_EQ(otherArch->arch.toString(), other.toString());
+    auto hostFallback = repo::resolveLocalFromLayers(
+      foreignOnly,
+      package::FuzzyReference::parse("org.example.resolve/2.0.0").value(),
+      repo::LocalResolvePolicy::Requirement);
+    ASSERT_FALSE(hostFallback);
+    EXPECT_EQ(hostFallback.error().code(),
+              static_cast<int>(utils::error::ErrorCode::AppNotFoundFromLocal));
+
+    const std::vector<repo::LayerItem> invalidLayers{ invalid, older };
+    auto invalidResolution = repo::resolveLocalFromLayers(invalidLayers,
+                                                          requirement,
+                                                          repo::LocalResolvePolicy::Requirement);
+    ASSERT_FALSE(invalidResolution);
+    EXPECT_THAT(invalidResolution.error().message(), testing::HasSubstr("parse"));
+    const std::vector<const repo::LayerItem *> invalidIndex{ &invalid, &older };
+    auto indexedError = repo::resolveLocalFromLayers(invalidIndex,
+                                                     requirement,
+                                                     repo::LocalResolvePolicy::Requirement);
+    ASSERT_FALSE(indexedError);
+    EXPECT_EQ(indexedError.error().code(), invalidResolution.error().code());
+    EXPECT_EQ(indexedError.error().message(), invalidResolution.error().message());
+}
+
 TEST(OSTreeRepoTest, matchRemoteByPriority_SpecifiedRepo)
 {
     TempDir tempDir;

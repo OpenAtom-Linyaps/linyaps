@@ -9,6 +9,7 @@
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/repo/ostree_repo.h"
+#include "linglong/utils/log/log.h"
 
 #include <algorithm>
 
@@ -222,6 +223,32 @@ Action::getInstallPackageInfo(const RefToInstall &group)
     }
 
     return primary->info;
+}
+
+bool Action::needsDependencyInstall(const std::vector<RefToInstall> &dependencies)
+{
+    return std::any_of(dependencies.begin(), dependencies.end(), [](const auto &dependency) {
+        return dependency.needsInstall();
+    });
+}
+
+void Action::snapshotDependenciesOnce()
+{
+    // Even an empty snapshot is the baseline for the entire update batch.
+    if (!previousDependencies && !options.noAutoPrune.value_or(false)) {
+        previousDependencies = pm.snapshotDependencies();
+    }
+}
+
+void Action::pruneUnusedDependencies()
+{
+    if (!previousDependencies || previousDependencies->empty()) {
+        return;
+    }
+    auto result = pm.pruneUnusedDependencies(*previousDependencies);
+    if (!result) {
+        LogE("failed to prune dependencies after {}: {}", getTaskName(), result.error());
+    }
 }
 
 void Action::runPostInstallHooks(const package::Reference &ref,

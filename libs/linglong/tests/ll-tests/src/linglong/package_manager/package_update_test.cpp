@@ -165,7 +165,10 @@ public:
                 (const package::Reference &ref),
                 (override, noexcept));
 
-    MOCK_METHOD(utils::error::Result<void>, pruneUnused, (), (override, noexcept));
+    MOCK_METHOD(utils::error::Result<void>,
+                pruneUnusedDependencies,
+                (const DependencySet &),
+                (override, noexcept));
 
     MOCK_METHOD(utils::error::Result<void>,
                 executePostInstallHooks,
@@ -254,6 +257,7 @@ protected:
         pm = std::make_unique<MockPackageManager>(std::move(repoOwner),
                                                   std::move(containerBuilderOwner),
                                                   nullptr);
+        EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(testing::AnyNumber());
         EXPECT_CALL(*repo, getLayerItem(_, _))
           .Times(testing::AnyNumber())
           .WillRepeatedly([](auto &&...) -> utils::error::Result<repo::LayerItem> {
@@ -566,7 +570,11 @@ TEST_F(PackageUpdateActionTest, UpgradeUsesBaselineFromLocalAppList)
     auto action = service::PackageUpdateAction::create({}, false, false, *pm, *repo);
     EXPECT_CALL(*repo, listLocalApps())
       .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ previous }));
-    EXPECT_CALL(*repo, queryLayers(_)).Times(0);
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+      .WillOnce(Return(repo::LayerView{
+        { .info = previous, .state = repo::LayerState::Ready },
+        { .info = testdata::baseV100, .state = repo::LayerState::Ready },
+      }));
     ASSERT_TRUE(action->prepare());
 
     EXPECT_CALL(*pm, needToUpgrade(_, _, false))
@@ -589,7 +597,10 @@ TEST_F(PackageUpdateActionTest, UpgradeUsesBaselineFromLocalAppList)
     EXPECT_CALL(*repo, prepareModules(_, _, testing::ElementsAre("binary", "develop"), _, _, _))
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, publishRef(newRef, testing::_)).WillOnce(Return(utils::error::Result<void>{}));
-    EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm,
+                pruneUnusedDependencies(testing::UnorderedElementsAre(
+                  package::Reference::fromPackageInfo(testdata::baseV100).value())))
+      .WillOnce(Return(utils::error::Result<void>{}));
     service::PackageTask task({});
     EXPECT_TRUE(action->doAction(task));
 }
@@ -618,6 +629,13 @@ TEST_F(PackageUpdateActionTest, Update)
     auto runtimeRef = package::Reference::fromPackageInfo(testdata::runtimeV100);
     ASSERT_TRUE(runtimeRef.has_value());
 
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+      .WillOnce(Return(repo::LayerView{
+        { .info = testdata::idV100, .state = repo::LayerState::Ready },
+        { .info = testdata::id2V100, .state = repo::LayerState::Ready },
+        { .info = testdata::baseV100, .state = repo::LayerState::Ready },
+        { .info = testdata::runtimeV100, .state = repo::LayerState::Ready },
+      }));
     EXPECT_CALL(*pm, needToUpgrade(_, _, false))
       // id1: app has no updates
       .WillOnce(Return(std::nullopt))
@@ -686,9 +704,13 @@ TEST_F(PackageUpdateActionTest, Update)
       .InSequence(installation)
       .WillOnce(Return(utils::error::Result<void>{}));
 
-    EXPECT_CALL(*pm, pruneUnused()).WillOnce([]() -> utils::error::Result<void> {
-        return LINGLONG_OK;
-    });
+    EXPECT_CALL(*pm,
+                pruneUnusedDependencies(testing::UnorderedElementsAre(
+                  package::Reference::fromPackageInfo(testdata::baseV100).value(),
+                  *runtimeRef)))
+      .WillOnce([](const auto &) -> utils::error::Result<void> {
+          return LINGLONG_OK;
+      });
 
     EXPECT_CALL(
       *pm,
@@ -700,8 +722,48 @@ TEST_F(PackageUpdateActionTest, Update)
     ASSERT_TRUE(res.has_value());
 }
 
+TEST_F(PackageUpdateActionTest, BatchKeepsTheFirstSnapshotEvenWhenNoDependenciesWereInstalled)
+{
+    auto first = testdata::idV100;
+    auto second = testdata::id2V100;
+    first.runtime.reset();
+    second.runtime.reset();
+    auto otherBase = testdata::baseV100;
+    otherBase.id = "other";
+    second.base = otherBase.id;
+    EXPECT_CALL(*repo, listLocalApps())
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ first, second }));
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+      .WillOnce(Return(repo::LayerView{
+        { .info = first, .state = repo::LayerState::Ready },
+        { .info = second, .state = repo::LayerState::Ready },
+      }));
+    EXPECT_CALL(*repo, getRefStatistics(_)).Times(2).WillRepeatedly([](const auto &) {
+        return utils::error::Result<repo::RefStatistics>{ repo::RefStatistics{} };
+    });
+
+    testing::InSequence sequence;
+    for (const auto &base : { testdata::baseV100, otherBase }) {
+        const auto ref = package::Reference::fromPackageInfo(base).value();
+        EXPECT_CALL(*pm, needToUpgrade(_, _, true))
+          .WillOnce(Return(makeUpgradePlan({ .reference = ref }, { "binary" })));
+        EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
+          .WillOnce(Return(repo::RefMetaData{ base.id, nlohmann::json(base).dump() }));
+        EXPECT_CALL(*repo, prepareModules(_, ref, _, _, _, _))
+          .WillOnce(Return(utils::error::Result<void>{}));
+        EXPECT_CALL(*pm, publishRef(ref, _)).WillOnce(Return(utils::error::Result<void>{}));
+    }
+
+    auto action = service::PackageUpdateAction::create({}, true, false, *pm, *repo);
+    service::PackageTask task({});
+    ASSERT_TRUE(action->prepare());
+    ASSERT_TRUE(action->doAction(task));
+}
+
 TEST_F(PackageUpdateActionTest, SkipPruneWhenNothingChanged)
 {
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
     EXPECT_CALL(*pm, cleanupOtherAppVersions(_)).Times(0);
 
     auto action =
@@ -737,7 +799,7 @@ TEST_F(PackageUpdateActionTest, SkipPruneWhenNothingChanged)
       .WillOnce(Return(repo::LayerView{ { .info = testdata::baseV100 } }));
     EXPECT_CALL(*repo, getDefaultView(*runtimeRef))
       .WillOnce(Return(repo::LayerView{ { .info = testdata::runtimeV100 } }));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     EXPECT_CALL(*repo, prune()).Times(0);
 
     service::PackageTask task({});
@@ -747,10 +809,11 @@ TEST_F(PackageUpdateActionTest, SkipPruneWhenNothingChanged)
 
 TEST_F(PackageUpdateActionTest, DoesNotCleanOtherVersionsWithoutAnApplicationUpdate)
 {
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
     EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
     EXPECT_CALL(*pm, publishRef(_, _)).Times(0);
     EXPECT_CALL(*pm, cleanupOtherAppVersions(_)).Times(0);
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     EXPECT_CALL(*repo, prune()).Times(0);
 
     for (const bool depsOnly : { false, true }) {
@@ -764,7 +827,7 @@ TEST_F(PackageUpdateActionTest, DoesNotCleanOtherVersionsWithoutAnApplicationUpd
     }
 }
 
-TEST_F(PackageUpdateActionTest, PruneRepositoryWhenAutoPruneDisabled)
+TEST_F(PackageUpdateActionTest, SkipDependencyAndObjectPruningWhenAutoPruneDisabled)
 {
     auto action =
       service::PackageUpdateAction::create(std::vector<api::types::v1::PackageManager1Package>(),
@@ -773,6 +836,7 @@ TEST_F(PackageUpdateActionTest, PruneRepositoryWhenAutoPruneDisabled)
                                            *pm,
                                            *repo);
 
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
     EXPECT_CALL(*repo, listLocalApps())
       .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ testdata::id2V100 }));
 
@@ -810,8 +874,8 @@ TEST_F(PackageUpdateActionTest, PruneRepositoryWhenAutoPruneDisabled)
       *pm,
       publishRef(package::Reference::fromPackageInfo(testdata::id2V110).value(), testing::_))
       .WillOnce(Return(utils::error::Result<void>{}));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
-    EXPECT_CALL(*repo, prune()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
+    EXPECT_CALL(*repo, prune()).Times(0);
 
     service::PackageTask task({});
     res = action->doAction(task);
@@ -820,6 +884,14 @@ TEST_F(PackageUpdateActionTest, PruneRepositoryWhenAutoPruneDisabled)
 
 TEST_F(PackageUpdateActionTest, InstallChangedDependencyAndPruneUnusedWhenAppUpdated)
 {
+    // Switching the updated app to a new base can also displace the version used
+    // by an application outside the update request.
+    auto previousBase = testdata::baseV100;
+    previousBase.id = "previous-base";
+    auto previous = testdata::id2V100;
+    previous.base = previousBase.id;
+    auto other = testdata::idV100;
+    other.base = testdata::baseV100.id;
     for (const bool activationSucceeds : { true, false }) {
         SCOPED_TRACE(activationSucceeds);
         auto action = service::PackageUpdateAction::create(
@@ -830,8 +902,15 @@ TEST_F(PackageUpdateActionTest, InstallChangedDependencyAndPruneUnusedWhenAppUpd
           *repo);
 
         EXPECT_CALL(*repo, listLocalApps())
-          .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ testdata::id2V100 }));
+          .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ previous }));
 
+        EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+          .WillOnce(Return(repo::LayerView{
+            { .info = testdata::baseV100, .state = repo::LayerState::Ready },
+            { .info = previousBase, .state = repo::LayerState::Ready },
+            { .info = previous, .state = repo::LayerState::Ready },
+            { .info = other, .state = repo::LayerState::Ready },
+          }));
         auto res = action->prepare();
         ASSERT_TRUE(res.has_value());
 
@@ -887,18 +966,20 @@ TEST_F(PackageUpdateActionTest, InstallChangedDependencyAndPruneUnusedWhenAppUpd
               }
               return LINGLONG_OK;
           });
-        EXPECT_CALL(
-          *pm,
-          publishRef(package::Reference::fromPackageInfo(testdata::id2V110).value(), testing::_))
-          .Times(activationSucceeds ? 1 : 0)
-          .WillRepeatedly([](auto &&...) {
-              return utils::error::Result<void>{};
-          });
-        EXPECT_CALL(*pm, pruneUnused())
-          .Times(activationSucceeds ? 1 : 0)
-          .WillRepeatedly([](auto &&...) {
-              return utils::error::Result<void>{};
-          });
+        const auto target = package::Reference::fromPackageInfo(testdata::id2V110).value();
+        if (activationSucceeds) {
+            testing::InSequence sequence;
+            EXPECT_CALL(*pm, publishRef(target, testing::_))
+              .WillOnce(Return(utils::error::Result<void>{}));
+            EXPECT_CALL(*pm,
+                        pruneUnusedDependencies(testing::UnorderedElementsAre(
+                          package::Reference::fromPackageInfo(previousBase).value(),
+                          package::Reference::fromPackageInfo(testdata::baseV100).value())))
+              .WillOnce(Return(utils::error::Result<void>{}));
+        } else {
+            EXPECT_CALL(*pm, publishRef(target, testing::_)).Times(0);
+            EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
+        }
         EXPECT_CALL(*repo, prune()).Times(0);
 
         service::PackageTask task({});
@@ -909,6 +990,7 @@ TEST_F(PackageUpdateActionTest, InstallChangedDependencyAndPruneUnusedWhenAppUpd
 
 TEST_F(PackageUpdateActionTest, SendMessageWhenAppUpdateFails)
 {
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
     LINGLONG_TRACE("send update failure message");
 
     auto action =
@@ -933,7 +1015,7 @@ TEST_F(PackageUpdateActionTest, SendMessageWhenAppUpdateFails)
           EXPECT_TRUE(task.monitorsDownloads());
           return LINGLONG_ERR("update error");
       });
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     EXPECT_CALL(task, sendMessage(HasSubstr("failed to update app id1: update error")));
 

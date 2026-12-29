@@ -226,6 +226,7 @@ RefInstallationAction::createInstallPlan(package::Reference targetRef, bool isAp
     // A version or channel switch still has to replace the current app if the target is Ready.
     repo::LayerView installed;
     if (defaultRef && *defaultRef != plan.targetRef) {
+        plan.replacesApp = true;
         for (const auto &item : repo.getDefaultView(*defaultRef)) {
             const auto &module = item.info.packageInfoV2Module;
             if (std::find(requestedModules.begin(), requestedModules.end(), module)
@@ -300,6 +301,12 @@ utils::error::Result<RefInstallationAction::InstallPlan> RefInstallationAction::
         }
     }
 
+    // A new app alone cannot displace dependencies selected by existing apps.
+    if (!installingExtraModulesOnly
+        && (!plan.isApp || plan.replacesApp || needsDependencyInstall(plan.refs))) {
+        snapshotDependenciesOnce();
+    }
+
     // Prepare dependencies before the target, including targets with only local work.
     plan.refs.push_back(std::move(*target));
     plan.modules.clear();
@@ -355,17 +362,8 @@ utils::error::Result<void> RefInstallationAction::postInstall(Task &task, const 
                  plan.targetRef.toString(),
                  cleaned.error());
         }
-
-        if (cleaned && *cleaned) {
-            auto pruneRet =
-              options.noAutoPrune.value_or(false) ? this->repo.prune() : pm.pruneUnused();
-            if (!pruneRet) {
-                LogE("failed to prune after installing {}: {}",
-                     plan.targetRef.toString(),
-                     pruneRet.error());
-            }
-        }
     }
+    pruneUnusedDependencies();
 
     task.updateState(linglong::api::types::v1::State::Succeed,
                      fmt::format("Install {} success", plan.targetRef.toString()));

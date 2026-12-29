@@ -543,15 +543,39 @@ class CommandSteps:
         expect_failure(["uninstall", "org.no.such.app"], "is not installed")
 
         # 直接卸 base/runtime：AppUninstallBaseOrRuntime，提示指向 prune
-        # ⚠️ 别加 --force：实测会把 base 真的卸掉，后面的用例全废。
-        expect_failure(["uninstall", "org.deepin.base"],
+        # ⚠️ 必须用【唯一】的完整引用。镜像里可能同时装着两个 base 版本
+        #    （如 23.1.0.3 与 25.2.2.6）；从仓库状态库重构后，uninstall 会
+        #    先做唯一性检查，裸 ID 会报 "Multiple installed references match"
+        #    （AmbiguousReference），那是错误码映射测试，不是本用例要测的
+        #    AppUninstallBaseOrRuntime。这里从 list --json 里取当前已装 base
+        #    的 channel/id/version/arch，保证目标唯一。
+        r = self._ll_cli("list", "--type=base", "--json", check=False, timeout=120)
+        if r.returncode != 0:
+            raise AssertionError(
+                f"ll-cli list --type=base --json 失败: rc={r.returncode} "
+                f"{(r.stderr or '')[:200]}")
+        try:
+            bases = json.loads(r.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise AssertionError(
+                f"ll-cli list --type=base --json 输出不是合法 JSON: {exc}")
+        bases = [item for item in bases if isinstance(item, dict)
+                 and item.get("kind") == "base" and item.get("module") in ("binary", "runtime")]
+        if not bases:
+            raise AssertionError("当前没有已安装的 base，无法覆盖 base 卸载分支")
+        # 取版本最高的一个，行为与用户手头最新的 base 一致；列表本身已按 id 排序，
+        # 但版本先后不能依赖输出顺序。
+        base = max(bases, key=lambda item: tuple(int(n) for n in item["version"].split(".")))
+        exact_base = f"{base['channel']}:{base['id']}/{base['version']}/{base['arch'][0]}"
+        expect_failure(["uninstall", exact_base],
                        "cannot be uninstalled", "prune")
 
         # 升级没装的应用：handleUpgradeError 的默认分支
         expect_failure(["upgrade", "org.no.such.app"], "is not installed")
 
-        # content 传 base：Cli::content 里只允许 app
-        expect_failure(["content", "org.deepin.base"],
+        # content 传 base：Cli::content 里只允许 app（同样用唯一引用，避免
+        # 因为存在多个 base 版本而走到别的解析分支）
+        expect_failure(["content", exact_base],
                        "Only supports viewing app content")
 
         # info 不存在的应用：Cli::info 的"找不到"分支

@@ -31,7 +31,7 @@ msgstr "Felsökningsläget är aktiverat. Anslut från en annan terminal med:"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:471
 msgid "Generated gdb attach script:"
-msgstr "Genererat skript för anslutning med gdb:"
+msgstr "Genererat anslutningsskript för gdb:"
 
 #: ../libs/linglong/src/linglong/cli/cli.cpp:1949
 #, c++-format
@@ -249,7 +249,7 @@ msgstr "Kör programmet i privilegierat läge"
 
 #: ../apps/ll-cli/src/main.cpp:161
 msgid "Add capabilities to the application"
-msgstr "Lägg till behörigheter för programmet"
+msgstr "Lägg till funktioner (capabilities) för programmet"
 
 #: ../apps/ll-cli/src/main.cpp:165
 msgid "CDI spec directory"
@@ -911,7 +911,7 @@ msgstr ""
 
 #: ../apps/ll-builder/src/main.cpp:534
 msgid "Build full develop packages, runtime requires"
-msgstr "Bygg fullständiga utvecklingspaket. Körmiljö krävs"
+msgstr "Bygg fullständiga utvecklingspaket som krävs av körmiljön"
 
 #: ../apps/ll-builder/src/main.cpp:538
 msgid "Skip fetch sources"

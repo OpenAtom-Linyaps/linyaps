@@ -1,8 +1,9 @@
 name: release publish
 
 on:
-  pull_request:
+  pull_request_target:
     types: [labeled, closed]
+    branches: ['master', 'release/**']
 
 permissions: {}
 
@@ -24,10 +25,21 @@ jobs:
       minor: ${{ steps.release.outputs.minor }}
       patch: ${{ steps.release.outputs.patch }}
     steps:
-      - uses: actions/checkout@v6
+      - name: Checkout trusted release tooling
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .trusted
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pull request target data
+        uses: actions/checkout@v6
         with:
           ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.event.pull_request.head.sha }}
+          path: .target
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Determine release version
         id: release
@@ -64,20 +76,7 @@ jobs:
           PATCH: ${{ steps.release.outputs.patch }}
         run: |
           set -euo pipefail
-          CMAKE_VERSION="$(sed -n '/project(/,/)/p' CMakeLists.txt \
-            | sed -n 's/^[[:space:]]*VERSION[[:space:]]\+\([0-9.]\+\).*/\1/p' \
-            | head -n 1)"
-          RELEASE_FLAG="$(sed -n '/set(LINGLONG_RELEASE/,/)/p' CMakeLists.txt \
-            | sed -n 's/^[[:space:]]*\(ON\|OFF\)$/\1/p' \
-            | head -n 1)"
-          if [[ "$CMAKE_VERSION" != "$VERSION" ]]; then
-            echo "CMake version ${CMAKE_VERSION:-missing} does not match ${VERSION}." >&2
-            exit 1
-          fi
-          if [[ "$RELEASE_FLAG" != "ON" ]]; then
-            echo "LINGLONG_RELEASE must be ON." >&2
-            exit 1
-          fi
+          bash .trusted/tools/check-release-version.sh "$VERSION" .target/CMakeLists.txt
 
           check_absent_ref() {
             local kind="$1"
@@ -86,7 +85,7 @@ jobs:
             local stderr_file
             stderr_file="$(mktemp)"
             set +e
-            git ls-remote --exit-code "$kind" origin "$ref" \
+            git -C .trusted ls-remote --exit-code "$kind" origin "$ref" \
               >/dev/null 2>"$stderr_file"
             local status=$?
             set -e
@@ -132,8 +131,8 @@ jobs:
             ' "$file"
           }
 
-          ZH_NOTES="$(extract_section docs/pages/guide/start/release_note.md "$ZH_HEADING")"
-          EN_NOTES="$(extract_section docs/pages/en/guide/start/release_note.md "$EN_HEADING")"
+          ZH_NOTES="$(extract_section .target/docs/pages/guide/start/release_note.md "$ZH_HEADING")"
+          EN_NOTES="$(extract_section .target/docs/pages/en/guide/start/release_note.md "$EN_HEADING")"
           if [[ -z "$ZH_NOTES" || -z "$EN_NOTES" ]]; then
             echo "Required release note section is missing." >&2
             exit 1
@@ -148,9 +147,11 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - name: Checkout merged release target
+        uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
+          path: .target
           fetch-depth: 1
 
       - name: Extract release notes
@@ -184,12 +185,13 @@ jobs:
             ' "$file"
           }
 
-          ZH_NOTES="$(extract_section docs/pages/guide/start/release_note.md "$ZH_HEADING")"
-          EN_NOTES="$(extract_section docs/pages/en/guide/start/release_note.md "$EN_HEADING")"
+          ZH_NOTES="$(extract_section .target/docs/pages/guide/start/release_note.md "$ZH_HEADING")"
+          EN_NOTES="$(extract_section .target/docs/pages/en/guide/start/release_note.md "$EN_HEADING")"
           printf '%s\n\n---\n\n%s\n' "$ZH_NOTES" "$EN_NOTES" > /tmp/release-notes.md
 
       - name: Create release branch and tag
         shell: bash
+        working-directory: .target
         env:
           VERSION: ${{ needs.validate.outputs.version }}
           MAJOR: ${{ needs.validate.outputs.major }}

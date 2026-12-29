@@ -1,0 +1,44 @@
+name: release audit
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to audit
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  audit:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout trusted release tooling
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .trusted
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout release tag data
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+          path: .tag
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Audit release version
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          printf 'Auditing release tag: %s\n' "$TAG"
+          bash .trusted/tools/check-release-version.sh "$TAG" .tag/CMakeLists.txt

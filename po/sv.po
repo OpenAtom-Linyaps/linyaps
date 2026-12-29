@@ -899,7 +899,8 @@ msgstr "Sökväg till linglong.yaml"
 #: ../apps/ll-builder/src/main.cpp:526
 msgid ""
 "Enter the container to execute command instead of building applications"
-msgstr "Sökväg till linglong.yaml"
+msgstr ""
+"Gå in i containern för att köra kommandot i stället för att bygga program"
 
 #: ../apps/ll-builder/src/main.cpp:529
 msgid ""

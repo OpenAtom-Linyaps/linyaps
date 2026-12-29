@@ -21,6 +21,8 @@ ll\-cli\-install - 安装应用程序或运行时
 
 补装模块也默认使用 `main`。如果已安装的应用来自 `beta`，请使用 `ll-cli install beta:org.example.App --module=develop`。补装模块不会切换应用渠道。
 
+默认只清理因本次安装或替换而不再需要的依赖。要清理整个仓库中未使用的依赖，请运行 `ll-cli prune`。
+
 ## OPTIONS
 
 **-h, --help**
@@ -42,7 +44,7 @@ ll\-cli\-install - 安装应用程序或运行时
 : 自动对所有问题回答是
 
 **--no-auto-prune**
-: 安装或替换应用后不自动清理未使用的依赖
+: 安装后不自动清理未使用的依赖
 
 ## POSITIONAL ARGUMENTS
 

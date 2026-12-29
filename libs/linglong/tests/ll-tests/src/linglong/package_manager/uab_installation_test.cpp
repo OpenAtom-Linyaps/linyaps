@@ -313,7 +313,10 @@ public:
                 executePostInstallHooks,
                 (const package::Reference &ref, const std::string &module),
                 (override, noexcept));
-    MOCK_METHOD(utils::error::Result<void>, pruneUnused, (), (override, noexcept));
+    MOCK_METHOD(utils::error::Result<void>,
+                pruneUnusedDependencies,
+                (const DependencySet &),
+                (override, noexcept));
     MOCK_METHOD(utils::error::Result<std::optional<package::ReferenceWithRepo>>,
                 needToInstall,
                 (const std::string &ref, const package::Architecture &),
@@ -428,12 +431,13 @@ TEST_F(UabInstallationTest, InstallsNewApplication)
     auto targetRef = package::Reference::fromPackageInfo(target.info).value();
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(std::vector<repo::LayerItem>{}));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
 
     ASSERT_TRUE(prepareInstall({ target }));
 
     EXPECT_CALL(*pm, publishRef(targetRef, testing::_))
       .WillOnce(Return(utils::error::Result<void>{}));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     ASSERT_TRUE(installPreparedLayers());
     EXPECT_TRUE(postInstall());
 }
@@ -670,7 +674,7 @@ TEST_F(UabInstallationTest, SameActiveReferenceAllowsNewExtraModules)
 
     EXPECT_CALL(*pm, publishRef(targetRef, testing::_))
       .WillOnce(Return(utils::error::Result<void>{}));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     ASSERT_TRUE(installPreparedLayers());
     EXPECT_TRUE(postInstall());
 }
@@ -691,6 +695,9 @@ TEST_F(UabInstallationTest, RejectsDowngradeFromActiveVersion)
 TEST_F(UabInstallationTest, ForcedDowngradeSwitchesAndPrunesPreviousVersion)
 {
     auto current = layer("2.0.0");
+    auto base = create_layer("org.example.base", "1.0.0", "main", "base").info;
+    base.packageInfoV2Module = "binary";
+    current.info.base = base.id;
     auto currentRef = package::Reference::fromPackageInfo(current.info).value();
     auto target = layer();
     auto targetRef = package::Reference::fromPackageInfo(target.info).value();
@@ -698,6 +705,9 @@ TEST_F(UabInstallationTest, ForcedDowngradeSwitchesAndPrunesPreviousVersion)
       .WillOnce(Return(std::vector<repo::LayerItem>{
         { .info = current.info, .state = repo::LayerState::Ready } }));
 
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+      .WillOnce(Return(repo::LayerView{ { .info = current.info, .state = repo::LayerState::Ready },
+                                        { .info = base, .state = repo::LayerState::Ready } }));
     ASSERT_TRUE(prepareInstall({ target }, { .force = true, .skipInteraction = true }));
 
     testing::InSequence sequence;
@@ -707,7 +717,37 @@ TEST_F(UabInstallationTest, ForcedDowngradeSwitchesAndPrunesPreviousVersion)
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, cleanupOtherAppVersions(targetRef))
       .WillOnce(Return(utils::error::Result<bool>{ true }));
-    EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm,
+                pruneUnusedDependencies(
+                  testing::UnorderedElementsAre(package::Reference::fromPackageInfo(base).value())))
+      .WillOnce(Return(utils::error::Result<void>{}));
+    ASSERT_TRUE(installPreparedLayers());
+    EXPECT_TRUE(postInstall());
+}
+
+TEST_F(UabInstallationTest, SameVersionOverwriteChecksPreviousDependenciesWithoutRetiredVersions)
+{
+    auto current = layer();
+    auto base = create_layer("org.example.oldbase", "1.0.0", "main", "base").info;
+    base.packageInfoV2Module = "binary";
+    current.info.base = base.id;
+    const auto target = package::Reference::fromPackageInfo(current.info).value();
+    expectReadyPrimary(current.info);
+    EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
+      .WillOnce(
+        Return(repo::LayerView{ { .info = current.info, .state = repo::LayerState::Ready } }));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+      .WillOnce(Return(repo::LayerView{ { .info = current.info, .state = repo::LayerState::Ready },
+                                        { .info = base, .state = repo::LayerState::Ready } }));
+    ASSERT_TRUE(prepareInstall({ layer() }, { .force = true, .skipInteraction = true }));
+
+    EXPECT_CALL(*pm, publishRef(target, _)).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, cleanupOtherAppVersions(target))
+      .WillOnce(Return(utils::error::Result<bool>{ false }));
+    EXPECT_CALL(*pm,
+                pruneUnusedDependencies(
+                  testing::UnorderedElementsAre(package::Reference::fromPackageInfo(base).value())))
+      .WillOnce(Return(utils::error::Result<void>{}));
     ASSERT_TRUE(installPreparedLayers());
     EXPECT_TRUE(postInstall());
 }
@@ -722,6 +762,7 @@ TEST_F(UabInstallationTest, OldVersionLookupFailureDoesNotFailInstallation)
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(std::vector<repo::LayerItem>{
         { .info = current.info, .state = repo::LayerState::Ready } }));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(1);
     ASSERT_TRUE(prepareInstall({ target }));
 
     testing::InSequence sequence;
@@ -730,7 +771,7 @@ TEST_F(UabInstallationTest, OldVersionLookupFailureDoesNotFailInstallation)
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, cleanupOtherAppVersions(targetRef))
       .WillOnce(Return(LINGLONG_ERR("old version lookup failed")));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     ASSERT_TRUE(installPreparedLayers());
     ASSERT_TRUE(postInstall());
@@ -745,6 +786,7 @@ TEST_F(UabInstallationTest, CleansUpOtherVersionsWithoutAnActivePredecessor)
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(std::vector<repo::LayerItem>{
         { .info = current.info, .state = repo::LayerState::Ready } }));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(1);
     ASSERT_TRUE(prepareInstall({ target }));
 
     testing::InSequence sequence;
@@ -753,7 +795,7 @@ TEST_F(UabInstallationTest, CleansUpOtherVersionsWithoutAnActivePredecessor)
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, cleanupOtherAppVersions(targetRef))
       .WillOnce(Return(utils::error::Result<bool>{ true }));
-    EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     ASSERT_TRUE(installPreparedLayers());
     ASSERT_TRUE(postInstall());
@@ -776,6 +818,7 @@ TEST_F(UabInstallationTest, VersionSwitchFromReadyFallbackRequiresConfirmation)
             EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
               .WillOnce(Return(std::vector<repo::LayerItem>{
                 { .info = current.info, .state = repo::LayerState::Ready } }));
+            EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(accept ? 1 : 0);
             int requests = 0;
             auto connection = QObject::connect(
               &task,
@@ -812,6 +855,7 @@ TEST_F(UabInstallationTest, SwitchingChannelsPromptsOnceRegardlessOfVersion)
         EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
           .WillOnce(Return(std::vector<repo::LayerItem>{
             { .info = current.info, .state = repo::LayerState::Ready } }));
+        EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(1);
         int prompts = 0;
         auto connection = QObject::connect(
           &task,
@@ -866,11 +910,15 @@ TEST_F(UabInstallationTest, FirstLocalLayerCanBeAnExtraModule)
     ASSERT_TRUE(prepareInstall({ layer("2.0.0", "app", "doc") }));
 }
 
-TEST_F(UabInstallationTest, NonApplicationsDoNotCompareOtherInstalledVersions)
+TEST_F(UabInstallationTest, StandaloneInstallLeavesPreviouslyUnusedVersionsAlone)
 {
-    EXPECT_CALL(*repo, queryLayers(_)).Times(0);
+    auto unused = layer("0.9.0", "runtime");
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+      .Times(4)
+      .WillRepeatedly(
+        Return(repo::LayerView{ { .info = unused.info, .state = repo::LayerState::Ready } }));
     EXPECT_CALL(*pm, uninstallRef(_)).Times(0);
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     for (const auto &kind : { "runtime", "base" }) {
         for (const auto &version : { "1.0.0", "2.0.0" }) {
             SCOPED_TRACE(std::string(kind) + "/" + version);
@@ -884,6 +932,34 @@ TEST_F(UabInstallationTest, NonApplicationsDoNotCompareOtherInstalledVersions)
             ASSERT_TRUE(installPreparedLayers());
             EXPECT_TRUE(postInstall());
         }
+    }
+}
+
+TEST_F(UabInstallationTest, StandaloneBaseInstallRespectsNoAutoPrune)
+{
+    const auto old = layer("1.0.0", "base");
+    const auto next = layer("2.0.0", "base");
+    auto app = layer();
+    app.info.id = "app";
+    app.info.base = old.info.id;
+    const auto ref = package::Reference::fromPackageInfo(old.info).value();
+    for (bool disabled : { false, true }) {
+        SCOPED_TRACE(disabled);
+        task.setState(api::types::v1::State::Processing);
+        if (disabled) {
+            EXPECT_CALL(*repo, queryLayers(_)).Times(0);
+            EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
+        } else {
+            EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+              .WillOnce(
+                Return(repo::LayerView{ { .info = old.info, .state = repo::LayerState::Ready },
+                                        { .info = app.info, .state = repo::LayerState::Ready } }));
+            EXPECT_CALL(*pm, pruneUnusedDependencies(testing::UnorderedElementsAre(ref)))
+              .WillOnce(Return(utils::error::Result<void>{}));
+        }
+        ASSERT_TRUE(prepareInstall({ next }, { .noAutoPrune = disabled }));
+        ASSERT_TRUE(installPreparedLayers());
+        ASSERT_TRUE(postInstall());
     }
 }
 
@@ -959,6 +1035,8 @@ TEST_F(UabInstallationTest, ForcedOverwriteRequiresOneConfirmation)
                     repo::LayerItem{ .info = develop.info, .state = repo::LayerState::Ready }));
             }
 
+            EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+              .Times(!extraModulesOnly && accept ? 1 : 0);
             int requests = 0;
             auto connection = QObject::connect(
               &task,
@@ -1058,7 +1136,7 @@ TEST_F(UabInstallationTest, ActivationFailureIsReportedDuringInstallation)
     LINGLONG_TRACE("test activation failure during uab installation");
 
     EXPECT_CALL(*pm, executePostInstallHooks(_, _)).Times(0);
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     for (const auto &kind : { "app", "runtime" }) {
         SCOPED_TRACE(kind);
         auto target = layer("1.0.0", kind);
@@ -1096,7 +1174,7 @@ TEST_F(UabInstallationTest, DependencyFailurePreventsVersionSwitch)
       .WillOnce(Return(LINGLONG_ERR("dependency installation failed")));
     EXPECT_CALL(*pm, uninstallRef(_)).Times(0);
     EXPECT_CALL(*pm, executePostInstallHooks(_, _)).Times(0);
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     auto result = installPreparedLayers({ target });
     ASSERT_FALSE(result);
@@ -1152,12 +1230,14 @@ TEST_F(UabInstallationTest, DependenciesArePlannedOnceAndHooksRunAfterActivation
     auto base = baseDependency();
 
     testing::InSequence sequence;
+    EXPECT_CALL(*repo, queryLayers(test::availableLayers())).Times(1);
     EXPECT_CALL(*pm, needToInstall("base", _))
       .WillOnce(Return(std::optional<package::ReferenceWithRepo>{ base }));
     EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", false))
       .WillOnce(Return(repo::RefMetaData("base-commit")));
     EXPECT_CALL(*pm, needToInstall("main:base/1.0.0", _))
       .WillOnce(Return(std::optional<package::ReferenceWithRepo>{ base }));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(1);
     EXPECT_CALL(*repo, prepareModules(_, base.reference, testing::ElementsAre("binary"), _, _, _))
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, publishRef(base.reference, testing::_))
@@ -1230,6 +1310,8 @@ TEST_F(UabInstallationTest, DependencyPreparationFailureDoesNotStartInstallation
 
 TEST_F(UabInstallationTest, InstalledDependenciesAreSkipped)
 {
+    EXPECT_CALL(*repo, queryLayers(test::availableLayers())).Times(1);
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
     auto target = layer();
     target.info.base = "base";
     target.info.runtime = "runtime";
@@ -1249,6 +1331,8 @@ TEST_F(UabInstallationTest, InstalledDependenciesAreSkipped)
 
 TEST_F(UabInstallationTest, ReadyDependencyModulesRunHooksWithoutFetchingMetadata)
 {
+    EXPECT_CALL(*repo, queryLayers(test::availableLayers())).Times(1);
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
     auto target = layer();
     target.info.base = "base";
     auto targetRef = package::Reference::fromPackageInfo(target.info).value();
@@ -1346,7 +1430,7 @@ TEST_F(UabInstallationTest, PostInstallDoesNotRepeatActivationHooks)
     EXPECT_CALL(*pm, executePostInstallHooks(_, _)).Times(0);
     EXPECT_CALL(*pm, uninstallRef(_)).Times(0);
     EXPECT_CALL(*pm, publishRef(_, testing::_)).Times(0);
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     for (const auto &kind : { "app", "runtime" }) {
         SCOPED_TRACE(kind);
         task.setState(api::types::v1::State::Processing);

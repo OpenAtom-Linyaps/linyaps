@@ -34,10 +34,9 @@ PackageUpdateAction::PackageUpdateAction(
   bool noAutoPrune,
   PackageManager &pm,
   repo::OSTreeRepo &repo)
-    : Action(pm, repo, api::types::v1::CommonOptions{})
+    : Action(pm, repo, api::types::v1::CommonOptions{ .noAutoPrune = noAutoPrune })
     , toUpgrade(std::move(toUpgrade))
     , depsOnly(depsOnly)
-    , noAutoPrune(noAutoPrune)
     , taskTotalSize(0)
     , taskNeededSize(0)
     , taskFetchedSize(0)
@@ -181,10 +180,7 @@ utils::error::Result<void> PackageUpdateAction::postUpdate([[maybe_unused]] Task
     LINGLONG_TRACE("package update postUpdate");
 
     if (repositoryChanged) {
-        auto pruneRet = noAutoPrune ? repo.prune() : pm.pruneUnused();
-        if (!pruneRet) {
-            LogE("failed to prune after update: {}", pruneRet.error());
-        }
+        pruneUnusedDependencies();
     }
 
     return LINGLONG_OK;
@@ -263,6 +259,9 @@ utils::error::Result<void> PackageUpdateAction::updateApp(Task &task,
 
     LogD("update total size {}, need download size {}", taskTotalSize, taskNeededSize);
 
+    if (!refsToInstall.empty()) {
+        snapshotDependenciesOnce();
+    }
     for (const auto &group : refsToInstall) {
         const auto message = fmt::format("Updating {}", group.ref.toString());
         setTaskMessage(message);

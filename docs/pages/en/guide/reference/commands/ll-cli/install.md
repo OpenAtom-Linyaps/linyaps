@@ -21,6 +21,8 @@ Installing the same application from another channel asks you to confirm the swi
 
 Adding a module also defaults to `main`. For an application installed from `beta`, use `ll-cli install beta:org.example.App --module=develop`. Adding a module never switches channels.
 
+By default, `ll-cli install` removes only dependencies that become unused as a result of this installation or replacement. Run `ll-cli prune` to remove unused dependencies across the repository.
+
 ## OPTIONS
 
 **-h, --help**
@@ -42,7 +44,7 @@ Adding a module also defaults to `main`. For an application installed from `beta
 : Automatically answer yes to all questions
 
 **--no-auto-prune**
-: Do not automatically remove unused dependencies after installing or replacing an application
+: Do not automatically remove unused dependencies after installation
 
 ## POSITIONAL ARGUMENTS
 

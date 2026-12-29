@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <unordered_set>
 
 namespace linglong::service {
 
@@ -85,6 +86,13 @@ public
                  repo::LayerView *view = nullptr) noexcept;
     // Scan installed application dependencies and remove unreferenced packages.
     virtual utils::error::Result<void> pruneUnused() noexcept;
+
+    using DependencySet = std::unordered_set<package::Reference>;
+    // Capture references in use before the first change to the repository.
+    [[nodiscard]] DependencySet snapshotDependencies() const;
+    // Automatic cleanup only considers dependencies from the pre-change snapshot.
+    virtual utils::error::Result<void>
+    pruneUnusedDependencies(const DependencySet &candidates) noexcept;
     utils::error::Result<void>
     executeInstallHooks(const std::filesystem::path &packageFile) noexcept;
     virtual utils::error::Result<void> executePostInstallHooks(const package::Reference &ref,

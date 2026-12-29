@@ -19,6 +19,8 @@ Updates stay on each installed component's channel. If you installed `beta:org.e
 
 Each dependency uses its declared channel. An omitted channel matches only `main`.
 
+By default, `ll-cli upgrade` removes only dependencies that become unused when you upgrade an application. Run `ll-cli prune` to remove unused dependencies across the repository.
+
 ## OPTIONS
 
 **-h, --help**

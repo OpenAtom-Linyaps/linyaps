@@ -18,6 +18,15 @@ inline auto availableLayers()
     });
 }
 
+inline auto dependencyLayers()
+{
+    return testing::AllOf(availableLayers(), testing::Truly([](const repo::LayerQuery &query) {
+                              const auto &filter = query.filter();
+                              return filter && !filter->id && !filter->kind
+                                && filter->modules == std::set<std::string>{ "binary", "runtime" };
+                          }));
+}
+
 inline auto deletedLayers()
 {
     return testing::Truly([](const repo::LayerQuery &query) {

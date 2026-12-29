@@ -66,7 +66,10 @@ public:
                 (const std::string &refStr, const package::Architecture &),
                 (override));
 
-    MOCK_METHOD(utils::error::Result<void>, pruneUnused, (), (override, noexcept));
+    MOCK_METHOD(utils::error::Result<void>,
+                pruneUnusedDependencies,
+                (const DependencySet &),
+                (override, noexcept));
 
     MOCK_METHOD(utils::error::Result<void>,
                 executePostInstallHooks,
@@ -421,6 +424,7 @@ TEST_F(RefInstallationTest, InstallApp)
 
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(std::vector<api::types::v1::RepositoryCacheLayersItem>{}));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
 
     EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
       .WillOnce(Return(repo::RefMetaData{ "rev123", nlohmann::json(info).dump() }));
@@ -441,7 +445,7 @@ TEST_F(RefInstallationTest, InstallApp)
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, executePostInstallHooks(_, "binary"))
       .WillOnce(Return(utils::error::Result<void>{}));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     service::PackageTask task({});
     ASSERT_TRUE(action->prepare());
     ASSERT_TRUE(action->doAction(task));
@@ -669,7 +673,7 @@ TEST_F(RefInstallationTest, InstallExtraOnlyUsesMainChannelWhenUnspecified)
 
     EXPECT_CALL(*pm, publishRef(localRef, testing::_))
       .WillOnce(Return(utils::error::Result<void>{}));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     service::PackageTask task({});
     ASSERT_TRUE(action->prepare());
@@ -719,6 +723,7 @@ TEST_F(RefInstallationTest, InstallMultipleModules)
 
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(std::vector<api::types::v1::RepositoryCacheLayersItem>{}));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
 
     EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
       .WillOnce(Return(repo::RefMetaData{ "rev123", nlohmann::json(infoBinary).dump() }));
@@ -747,7 +752,7 @@ TEST_F(RefInstallationTest, InstallMultipleModules)
     EXPECT_CALL(*pm,
                 publishRef(package::Reference::fromPackageInfo(infoBinary).value(), testing::_))
       .WillOnce(Return(utils::error::Result<void>{}));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     service::PackageTask task({});
     ASSERT_TRUE(action->prepare());
@@ -986,6 +991,7 @@ TEST_F(RefInstallationTest, InstallationKeepsEachModulesSelectedRemoteThroughPre
       .WillOnce(Return(LINGLONG_ERR("not installed")));
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(std::vector<repo::LayerItem>{}));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
     EXPECT_CALL(*repo, matchRemoteByPriority(mainChannel, _))
       .WillOnce(Return(std::move(candidates)));
     EXPECT_CALL(*repo,
@@ -1068,18 +1074,32 @@ TEST_F(RefInstallationTest, GroupedDependenciesRunHooksAfterEachSuccessfulPublic
           .WillOnce(Return(std::move(remote)));
         EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
           .WillOnce(Return(std::vector<repo::LayerItem>{}));
+        // Installing this app can change the base selected by an existing app.
+        auto consumer =
+          readyView(package::Reference::parse("main:consumer/1.0.0/x86_64").value(), { "binary" })
+            .front();
+        consumer.info.base = "base";
+        const auto previous = package::Reference::parse("main:base/0.9.0/x86_64").value();
+        auto oldBase = readyView(previous, { "binary" }).front();
+        oldBase.info.kind = "base";
+        if (dependencyReady) {
+            EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
+        } else {
+            EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+              .WillOnce(Return(repo::LayerView{ consumer, oldBase }));
+        }
         EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
           .WillOnce(Return(repo::RefMetaData{ "app", nlohmann::json(info).dump() }));
         EXPECT_CALL(*pm, needToInstall("base", _))
           .WillOnce(Return(std::optional<package::ReferenceWithRepo>{ dependency }));
         EXPECT_CALL(*pm, needToInstall("main:base/1.0.0", appRef.arch))
           .WillOnce(Return(std::optional<package::ReferenceWithRepo>{ dependency }));
-        EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", false))
-          .Times(dependencyMissing ? 1 : 0)
-          .WillRepeatedly([](auto &&...) {
-              return utils::error::Result<repo::RefMetaData>{ repo::RefMetaData{ "dependency",
-                                                                                 {} } };
-          });
+        if (dependencyMissing) {
+            EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", false))
+              .WillOnce(Return(repo::RefMetaData{ "dependency", {} }));
+        } else {
+            EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", false)).Times(0);
+        }
         EXPECT_CALL(*repo, getLayerItem(appRef, "binary"))
           .Times(testing::AnyNumber())
           .WillRepeatedly([](const auto &, const auto &) -> utils::error::Result<repo::LayerItem> {
@@ -1138,38 +1158,46 @@ TEST_F(RefInstallationTest, GroupedDependenciesRunHooksAfterEachSuccessfulPublic
             });
         EXPECT_CALL(*pm, executePostInstallHooks(dependency.reference, "binary"))
           .Times(publicationSucceeds ? 1 : 0)
-          .InSequence(installAndHooks)
-          .WillRepeatedly([](const auto &, const auto &) {
-              return utils::error::Result<void>{};
-          });
+          .InSequence(installAndHooks);
 
-        EXPECT_CALL(*repo, prepareModules(_, appRef, testing::ElementsAre("binary"), _, _, _))
-          .Times(publicationSucceeds ? 1 : 0)
-          .InSequence(installAndHooks)
-          .WillRepeatedly([targetPreparationSucceeds](auto &&...) -> utils::error::Result<void> {
-              LINGLONG_TRACE("prepare target application");
-              if (!targetPreparationSucceeds) {
-                  return LINGLONG_ERR("target preparation failed");
-              }
-              return LINGLONG_OK;
-          });
-        EXPECT_CALL(*pm, publishRef(appRef, testing::_))
-          .Times(publicationSucceeds && targetPreparationSucceeds ? 1 : 0)
-          .InSequence(installAndHooks)
-          .WillRepeatedly([targetPublicationSucceeds](auto &&...) -> utils::error::Result<void> {
-              LINGLONG_TRACE("publish target application");
-              if (!targetPublicationSucceeds) {
-                  return LINGLONG_ERR("target publication failed");
-              }
-              return LINGLONG_OK;
-          });
+        if (publicationSucceeds) {
+            EXPECT_CALL(*repo, prepareModules(_, appRef, testing::ElementsAre("binary"), _, _, _))
+              .InSequence(installAndHooks)
+              .WillOnce([targetPreparationSucceeds](auto &&...) -> utils::error::Result<void> {
+                  LINGLONG_TRACE("prepare target application");
+                  if (!targetPreparationSucceeds) {
+                      return LINGLONG_ERR("target preparation failed");
+                  }
+                  return LINGLONG_OK;
+              });
+        } else {
+            EXPECT_CALL(*repo, prepareModules(_, appRef, _, _, _, _)).Times(0);
+        }
+        if (publicationSucceeds && targetPreparationSucceeds) {
+            EXPECT_CALL(*pm, publishRef(appRef, testing::_))
+              .InSequence(installAndHooks)
+              .WillOnce([targetPublicationSucceeds](auto &&...) -> utils::error::Result<void> {
+                  LINGLONG_TRACE("publish target application");
+                  if (!targetPublicationSucceeds) {
+                      return LINGLONG_ERR("target publication failed");
+                  }
+                  return LINGLONG_OK;
+              });
+        } else {
+            EXPECT_CALL(*pm, publishRef(appRef, testing::_)).Times(0);
+        }
+        const bool installedTarget =
+          publicationSucceeds && targetPreparationSucceeds && targetPublicationSucceeds;
         EXPECT_CALL(*pm, executePostInstallHooks(appRef, "binary"))
-          .Times(publicationSucceeds && targetPreparationSucceeds && targetPublicationSucceeds ? 1
-                                                                                               : 0)
-          .InSequence(installAndHooks)
-          .WillRepeatedly([](auto &&...) {
-              return utils::error::Result<void>{};
-          });
+          .Times(installedTarget ? 1 : 0)
+          .InSequence(installAndHooks);
+        if (installedTarget && !dependencyReady) {
+            EXPECT_CALL(*pm, pruneUnusedDependencies(testing::UnorderedElementsAre(previous)))
+              .InSequence(installAndHooks)
+              .WillOnce(Return(utils::error::Result<void>{}));
+        } else {
+            EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
+        }
         auto action =
           service::RefInstallationAction::create(fuzzy, { "binary" }, *pm, *repo, {}, std::nullopt);
         service::PackageTask task({});
@@ -1216,6 +1244,7 @@ TEST_F(RefInstallationTest, OldVersionLookupFailureDoesNotFailInstallation)
       });
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(readyView(previous, { "binary" })));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(1);
     EXPECT_CALL(*repo, getDefaultView(previous))
       .WillOnce(Return(readyView(previous, { "binary" })));
     EXPECT_CALL(*repo, matchRemoteByPriority(_, _)).Times(0);
@@ -1232,7 +1261,7 @@ TEST_F(RefInstallationTest, OldVersionLookupFailureDoesNotFailInstallation)
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, cleanupOtherAppVersions(target))
       .WillOnce(Return(LINGLONG_ERR("old version lookup failed")));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     auto action = service::RefInstallationAction::create(
       package::FuzzyReference::parse(target.toString()).value(),
@@ -1288,6 +1317,7 @@ TEST_F(RefInstallationTest, InstallDowngrade)
 
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(readyView(localRef, { "binary" })));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
 
     EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
       .WillOnce(Return(repo::RefMetaData{ "rev123", nlohmann::json(info).dump() }));
@@ -1307,8 +1337,8 @@ TEST_F(RefInstallationTest, InstallDowngrade)
     EXPECT_CALL(*pm, publishRef(_, testing::_)).WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, cleanupOtherAppVersions(_))
       .WillOnce(Return(utils::error::Result<bool>{ true }));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
-    EXPECT_CALL(*repo, prune()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
+    EXPECT_CALL(*repo, prune()).Times(0);
 
     service::PackageTask task({});
     ASSERT_TRUE(action->prepare());
@@ -1388,6 +1418,7 @@ TEST_F(RefInstallationTest, ForcedDowngradeToReadyModulesStillSwitchesVersion)
                                       { .info = target, .state = repo::LayerState::Ready } }));
     EXPECT_CALL(*repo, getDefaultView(current))
       .WillOnce(Return(readyView(current, { "binary", "develop" })));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(1);
     EXPECT_CALL(*repo, fetchRefMetaData(_, _, _)).Times(0);
     EXPECT_CALL(*repo, getLayerItem(destination, "binary"))
       .Times(testing::AnyNumber())
@@ -1422,7 +1453,7 @@ TEST_F(RefInstallationTest, ForcedDowngradeToReadyModulesStillSwitchesVersion)
     EXPECT_CALL(*pm, cleanupOtherAppVersions(destination))
       .InSequence(publication)
       .WillOnce(Return(utils::error::Result<bool>{ true }));
-    EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     auto action = service::RefInstallationAction::create(fuzzy,
                                                          { "binary" },
                                                          *pm,
@@ -1449,6 +1480,7 @@ TEST_F(RefInstallationTest, FailedLocalPublicationDoesNotUninstallTheOldVersion)
       });
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(readyView(current, { "binary" })));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(1);
     EXPECT_CALL(*repo, getDefaultView(current)).WillOnce(Return(readyView(current, { "binary" })));
     EXPECT_CALL(*repo, matchRemoteByPriority(_, _)).Times(0);
     EXPECT_CALL(*repo, prepareModules(_, target, _, testing::IsEmpty(), _, _))
@@ -1509,6 +1541,12 @@ TEST_F(RefInstallationTest, LocalReadyTargetFetchesMissingInheritedModulesFromIt
       .WillOnce(Return(
         std::vector<repo::LayerItem>{ { .info = previous, .state = repo::LayerState::Ready },
                                       { .info = binary, .state = repo::LayerState::Ready } }));
+    auto base = binary;
+    base.kind = "base";
+    base.id = previous.base;
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+      .WillOnce(Return(repo::LayerView{ { .info = previous, .state = repo::LayerState::Ready },
+                                        { .info = base, .state = repo::LayerState::Ready } }));
     EXPECT_CALL(*repo, getDefaultView(current))
       .InSequence(resolution)
       .WillOnce(Return(readyView(current, { "binary", "develop" })));
@@ -1558,7 +1596,10 @@ TEST_F(RefInstallationTest, LocalReadyTargetFetchesMissingInheritedModulesFromIt
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, cleanupOtherAppVersions(_))
       .WillOnce(Return(utils::error::Result<bool>{ true }));
-    EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm,
+                pruneUnusedDependencies(
+                  testing::UnorderedElementsAre(package::Reference::fromPackageInfo(base).value())))
+      .WillOnce(Return(utils::error::Result<void>{}));
 
     auto action = service::RefInstallationAction::create(fuzzy,
                                                          { "binary" },
@@ -1606,6 +1647,7 @@ TEST_F(RefInstallationTest, InheritedModulesAreFilteredBeforeRemoteLookup)
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(
         std::vector<repo::LayerItem>{ { .info = previous, .state = repo::LayerState::Ready } }));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).WillOnce(Return(repo::LayerView{}));
     testing::Sequence filtering;
     EXPECT_CALL(*repo, getDefaultView(current))
       .InSequence(filtering)
@@ -1652,7 +1694,7 @@ TEST_F(RefInstallationTest, InheritedModulesAreFilteredBeforeRemoteLookup)
     EXPECT_CALL(*pm, publishRef(target, testing::_)).WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, cleanupOtherAppVersions(_))
       .WillOnce(Return(utils::error::Result<bool>{ true }));
-    EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     auto action = service::RefInstallationAction::create(fuzzy,
                                                          { "binary", "locale" },
@@ -1714,6 +1756,7 @@ TEST_F(RefInstallationTest, InstallDowngradeKeepsInstalledModules)
 
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(readyView(localRef, { "binary", "develop" })));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(1);
 
     EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
       .WillOnce(Return(repo::RefMetaData{ "rev123", nlohmann::json(infoBinary).dump() }));
@@ -1736,7 +1779,7 @@ TEST_F(RefInstallationTest, InstallDowngradeKeepsInstalledModules)
     EXPECT_CALL(*pm, publishRef(_, testing::_)).WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, cleanupOtherAppVersions(_))
       .WillOnce(Return(utils::error::Result<bool>{ true }));
-    EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     service::PackageTask task({});
     ASSERT_TRUE(action->prepare());
@@ -1781,6 +1824,7 @@ TEST_F(RefInstallationTest, InstallDowngradeDeduplicatesRuntimeFallback)
 
     EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
       .WillOnce(Return(readyView(localRef, { "runtime" })));
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(1);
 
     EXPECT_CALL(*repo, fetchRefMetaData(_, "runtime", true))
       .WillOnce(Return(repo::RefMetaData{ "rev123", nlohmann::json(infoRuntime).dump() }));
@@ -1800,7 +1844,7 @@ TEST_F(RefInstallationTest, InstallDowngradeDeduplicatesRuntimeFallback)
     EXPECT_CALL(*pm, publishRef(_, testing::_)).WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, cleanupOtherAppVersions(_))
       .WillOnce(Return(utils::error::Result<bool>{ true }));
-    EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     service::PackageTask task({});
     ASSERT_TRUE(action->prepare());
@@ -1862,6 +1906,7 @@ TEST_F(RefInstallationTest, RetryCompletesModulesAndExportWithoutReplacingItself
           }
           return layers;
       });
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
     EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
       .Times(1)
       .WillRepeatedly([&](const auto &, const auto &, bool) {
@@ -1920,7 +1965,7 @@ TEST_F(RefInstallationTest, RetryCompletesModulesAndExportWithoutReplacingItself
           return LINGLONG_OK;
       });
     EXPECT_CALL(*pm, publishRef(ref, testing::_)).WillOnce(Return(utils::error::Result<void>{}));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
     EXPECT_CALL(*pm, executePostInstallHooks(ref, "binary"))
       .WillOnce(Return(utils::error::Result<void>{}));
     EXPECT_CALL(*pm, executePostInstallHooks(ref, "develop"))
@@ -1970,6 +2015,7 @@ TEST_F(RefInstallationTest, ReadyModuleIsAlreadyInstalledAfterPublicationFailure
           return repo::isAvailable(item) ? std::vector<repo::LayerItem>{ item }
                                          : std::vector<repo::LayerItem>{};
       });
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
     EXPECT_CALL(*repo, getLayerItem(ref, "binary"))
       .WillRepeatedly([&](auto &&...) -> utils::error::Result<repo::LayerItem> {
           return item;
@@ -2048,6 +2094,7 @@ TEST_F(RefInstallationTest, VersionSwitchFromReadyFallbackInheritsDefaultModules
               return LINGLONG_ERR("not installed");
           });
         EXPECT_CALL(*repo, queryLayers(test::availableLayers())).WillOnce(Return(readyItems));
+        EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(1);
         EXPECT_CALL(*repo, getDefaultView(current)).WillOnce(Return(defaultView));
         EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", true))
           .WillOnce(Return(repo::RefMetaData{ "binary", nlohmann::json(info).dump() }));
@@ -2071,7 +2118,7 @@ TEST_F(RefInstallationTest, VersionSwitchFromReadyFallbackInheritsDefaultModules
           .WillOnce(Return(utils::error::Result<void>{}));
         EXPECT_CALL(*pm, cleanupOtherAppVersions(target))
           .WillOnce(Return(utils::error::Result<bool>{ true }));
-        EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+        EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
         auto action = service::RefInstallationAction::create(fuzzy,
                                                              { "binary" },
@@ -2462,7 +2509,7 @@ TEST_F(RefInstallationTest, ExtraModulesRejectVersionsOutsideTheDefaultSelection
             EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
             EXPECT_CALL(*pm, uninstallRef(_)).Times(0);
             EXPECT_CALL(*pm, executePostInstallHooks(_, _)).Times(0);
-            EXPECT_CALL(*pm, pruneUnused()).Times(0);
+            EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
             auto action = service::RefInstallationAction::create(fuzzy,
                                                                  { "develop" },
@@ -2683,6 +2730,7 @@ TEST_F(RefInstallationTest, MixedModuleRequestKeepsReadyModulesWithoutRemoteMeta
           .WillOnce(Return(
             std::vector<repo::LayerItem>{ { .info = binary, .state = repo::LayerState::Ready } }));
         EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", _)).Times(0);
+        EXPECT_CALL(*repo, queryLayers(test::dependencyLayers())).Times(0);
 
         EXPECT_CALL(*pm, needToInstall("base", _)).WillOnce(Return(std::nullopt));
         EXPECT_CALL(*repo, prepareModules(_, _, testing::ElementsAre("binary", "develop"), _, _, _))
@@ -2693,7 +2741,7 @@ TEST_F(RefInstallationTest, MixedModuleRequestKeepsReadyModulesWithoutRemoteMeta
           .WillOnce(Return(utils::error::Result<void>{}));
         EXPECT_CALL(*pm, executePostInstallHooks(ref, "develop"))
           .WillOnce(Return(utils::error::Result<void>{}));
-        EXPECT_CALL(*pm, pruneUnused()).Times(0);
+        EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
         auto action = service::RefInstallationAction::create(fuzzy,
                                                              { "binary", "develop" },
@@ -2747,6 +2795,8 @@ TEST_F(RefInstallationTest, ReadyLocalVersionDoesNotFilterModulesOfAnotherTarget
         EXPECT_CALL(*repo, queryLayers(test::availableLayers()))
           .WillOnce(Return(std::vector<repo::LayerItem>{
             { .info = previous, .state = repo::LayerState::Ready } }));
+        EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+          .WillOnce(Return(repo::LayerView{}));
         EXPECT_CALL(*repo, getLayerItem(current, _)).Times(0);
         EXPECT_CALL(*repo, getLayerItem(target, "binary"))
           .Times(testing::AnyNumber())
@@ -2766,7 +2816,7 @@ TEST_F(RefInstallationTest, ReadyLocalVersionDoesNotFilterModulesOfAnotherTarget
           .WillOnce(Return(utils::error::Result<void>{}));
         EXPECT_CALL(*pm, cleanupOtherAppVersions(_))
           .WillOnce(Return(utils::error::Result<bool>{ true }));
-        EXPECT_CALL(*pm, pruneUnused()).WillOnce(Return(utils::error::Result<void>{}));
+        EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
         auto action = service::RefInstallationAction::create(fuzzy,
                                                              { "binary" },
@@ -2780,7 +2830,7 @@ TEST_F(RefInstallationTest, ReadyLocalVersionDoesNotFilterModulesOfAnotherTarget
     }
 }
 
-TEST_F(RefInstallationTest, NonAppVersionInstallationDoesNotPrepareAppPublication)
+TEST_F(RefInstallationTest, StandaloneRuntimeInstallTracksPreviouslySelectedVersion)
 {
     LINGLONG_TRACE("install a non-app version without publication or version replacement");
     const auto fuzzy = package::FuzzyReference::parse("main:id").value();
@@ -2805,7 +2855,13 @@ TEST_F(RefInstallationTest, NonAppVersionInstallationDoesNotPrepareAppPublicatio
           LINGLONG_TRACE("query unavailable test module");
           return LINGLONG_ERR("not installed");
       });
-    EXPECT_CALL(*repo, queryLayers(_)).Times(0);
+    auto app =
+      readyView(package::Reference::parse("main:app/1.0.0/x86_64").value(), { "binary" }).front();
+    app.info.runtime = current.id;
+    auto runtime = readyView(current, { "binary" }).front();
+    runtime.info.kind = "runtime";
+    EXPECT_CALL(*repo, queryLayers(test::dependencyLayers()))
+      .WillOnce(Return(repo::LayerView{ app, runtime }));
     EXPECT_CALL(*repo, getModuleList(_)).Times(0);
     EXPECT_CALL(*repo, fetchRefMetaData(_, "binary", false))
       .WillOnce(Return(repo::RefMetaData{ "binary", nlohmann::json(info).dump() }));
@@ -2816,7 +2872,9 @@ TEST_F(RefInstallationTest, NonAppVersionInstallationDoesNotPrepareAppPublicatio
     EXPECT_CALL(*pm, uninstallRef(_)).Times(0);
     EXPECT_CALL(*pm, executePostInstallHooks(target, "binary"))
       .WillOnce(Return(utils::error::Result<void>{}));
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, cleanupOtherAppVersions(_)).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(testing::UnorderedElementsAre(current)))
+      .WillOnce(Return(utils::error::Result<void>{}));
 
     auto action =
       service::RefInstallationAction::create(fuzzy, { "binary" }, *pm, *repo, {}, std::nullopt);
@@ -2859,7 +2917,7 @@ TEST_F(RefInstallationTest, DependencyMetadataFailureStopsBeforeInstallingModule
     EXPECT_CALL(*repo, prepareModules(_, _, _, _, _, _)).Times(0);
     EXPECT_CALL(*pm, uninstallRef(_)).Times(0);
     EXPECT_CALL(*pm, executePostInstallHooks(_, _)).Times(0);
-    EXPECT_CALL(*pm, pruneUnused()).Times(0);
+    EXPECT_CALL(*pm, pruneUnusedDependencies(_)).Times(0);
 
     auto action =
       service::RefInstallationAction::create(fuzzy, { "binary" }, *pm, *repo, {}, std::nullopt);

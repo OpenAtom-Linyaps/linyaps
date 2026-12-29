@@ -44,6 +44,7 @@ private:
     {
         package::Reference targetRef;
         bool isApp;
+        bool replacesApp{ false };
         // Target module names before the plan is completed.
         std::vector<std::string> modules;
         std::set<std::string> installedModules;

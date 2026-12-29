@@ -1831,7 +1831,10 @@ TEST_F(RealRepoTest, SameVersionUpdateAfterMigrationSkipsHooksAndAutoPrune)
                     executePostInstallHooks,
                     (const Reference &, const std::string &),
                     (noexcept, override));
-        MOCK_METHOD(utils::error::Result<void>, pruneUnused, (), (noexcept, override));
+        MOCK_METHOD(utils::error::Result<void>,
+                    pruneUnusedDependencies,
+                    (const DependencySet &),
+                    (noexcept, override));
     };
 
     auto sources = moduleSources(*appRef, { "binary", "locale" });
@@ -1861,7 +1864,7 @@ TEST_F(RealRepoTest, SameVersionUpdateAfterMigrationSkipsHooksAndAutoPrune)
       });
     Manager manager(std::move(owner), repoRoot / "running.lock");
     EXPECT_CALL(manager, executePostInstallHooks(testing::_, testing::_)).Times(0);
-    EXPECT_CALL(manager, pruneUnused()).Times(0);
+    EXPECT_CALL(manager, pruneUnusedDependencies(testing::_)).Times(0);
     auto action = service::PackageUpdateAction::create({}, false, false, manager, *repository);
     ASSERT_TRUE(action->prepare());
     service::PackageTask task({});
@@ -1913,6 +1916,139 @@ TEST_F(RealRepoTest, UpgradeUpdatesDependenciesWhenTheAppIsOnlyInstalledLocally)
     const auto updated = action->doAction(task);
     ASSERT_TRUE(updated) << updated.error().message();
     EXPECT_FALSE(repository->getDefaultView(*newerBase).empty());
+}
+
+TEST_F(RealRepoTest, AutomaticPruneRemovesPendingExtraModuleWithUnusedRuntime)
+{
+    const auto base = importLayer("org.example.base", "1.0.0", "base", "binary", { "files/base" });
+    ASSERT_TRUE(base);
+    const auto extension =
+      importLayer("org.example.ext", "1.0.0", "extension", "binary", { "files/ext" });
+    ASSERT_TRUE(extension);
+    const auto runtime = Reference::parse("stable:org.deepin.runtime/24/x86_64").value();
+    auto sources = moduleSources(runtime, { "binary" }, "runtime");
+    auto info = sources.front().directory.info().value();
+    info.extensions = std::vector<api::types::v1::ExtensionDefine>{
+        { .channel = extension->channel, .directory = "/opt/ext", .name = extension->id }
+    };
+    std::ofstream(sources.front().directory.path() / "info.json") << nlohmann::json(info);
+    ASSERT_TRUE(repo->importLayerDirs(sources));
+    stageModules(moduleSources(runtime, { "develop" }, "runtime"));
+
+    auto app = moduleSources(*appRef, { "binary" });
+    auto appInfo = app.front().directory.info().value();
+    appInfo.base = base->toString();
+    appInfo.runtime = runtime.toString();
+    std::ofstream(app.front().directory.path() / "info.json") << nlohmann::json(appInfo);
+    ASSERT_TRUE(repo->importLayerDirs(app));
+
+    auto *repository = repo.get();
+    ImportPackageManager manager(std::move(repo), repoRoot / "running.lock");
+    ASSERT_TRUE(manager.pruneUnusedDependencies({ runtime, *extension }));
+    ASSERT_FALSE(repository->getDefaultView(runtime).empty());
+    auto extra = repository->getLayerItem(runtime, "develop");
+    ASSERT_TRUE(extra) << extra.error().message();
+    ASSERT_EQ(extra->state, LayerState::CheckingOut);
+    ASSERT_FALSE(repository->getDefaultView(*extension).empty());
+
+    service::PackageTask task({});
+    ASSERT_TRUE(manager.Uninstall(task, *appRef, "binary"));
+    EXPECT_TRUE(repository->queryLayers(LayerQuery::all().reference(runtime)).empty());
+    EXPECT_TRUE(resolveOstreeRef(*extra).empty());
+    EXPECT_TRUE(repository->getDefaultView(*extension).empty());
+    EXPECT_FALSE(repository->getDefaultView(*runtimeRef).empty());
+}
+
+TEST_F(RealRepoTest, StandaloneRuntimeInstallPrunesOnlyTheDisplacedVersion)
+{
+    auto app = moduleSources(*appRef, { "binary" });
+    auto info = app.front().directory.info().value();
+    info.runtime = "stable:org.deepin.runtime";
+    std::ofstream(app.front().directory.path() / "info.json") << nlohmann::json(info);
+    ASSERT_TRUE(repo->importLayerDirs(app));
+
+    const auto unused = Reference::parse("stable:org.deepin.runtime/22/x86_64").value();
+    const auto next = Reference::parse("stable:org.deepin.runtime/24/x86_64").value();
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(unused, { "binary" }, "runtime")));
+    const auto requirement = FuzzyReference::parse("stable:org.deepin.runtime//x86_64").value();
+    ASSERT_EQ(repo->resolveLocal(requirement, LocalResolvePolicy::Requirement).value(),
+              *runtimeRef);
+    auto sources = moduleSources(next, { "binary" }, "runtime");
+    const auto nextInfo = sources.front().directory.info().value();
+    stageModules(sources);
+
+    auto owner = std::make_unique<RealRepoInstallMock>(repoRoot);
+    ASSERT_TRUE(owner->openExisting(makeRepoConfig()));
+    auto *repository = owner.get();
+    RemotePackages packages;
+    packages.addPackages(makeRepoConfig().repos.front(), { nextInfo });
+    EXPECT_CALL(*repository, matchRemoteByPriority(testing::_, testing::_))
+      .WillOnce(testing::Return(std::move(packages)));
+    ImportPackageManager manager(std::move(owner), repoRoot / "running.lock");
+    auto action =
+      service::RefInstallationAction::create(FuzzyReference::parse(next.toString()).value(),
+                                             { "binary" },
+                                             manager,
+                                             *repository,
+                                             {},
+                                             std::nullopt);
+    ASSERT_TRUE(action->prepare());
+    service::PackageTask task({});
+    auto installed = action->doAction(task);
+    ASSERT_TRUE(installed) << installed.error().message();
+    EXPECT_EQ(repository->resolveLocal(requirement, LocalResolvePolicy::Requirement).value(), next);
+    EXPECT_TRUE(repository->getDefaultView(*runtimeRef).empty());
+    EXPECT_FALSE(repository->getDefaultView(next).empty());
+    EXPECT_FALSE(repository->getDefaultView(unused).empty());
+    EXPECT_FALSE(repository->getDefaultView(*appRef).empty());
+}
+
+TEST_F(RealRepoTest, DependencyOnlyUpgradeKeepsUnrelatedReadyAndPendingLayers)
+{
+    const auto old = repo->getLayerItem(*runtimeRef).value();
+    auto app = moduleSources(*appRef, { "binary" });
+    auto info = app.front().directory.info().value();
+    info.base = "stable:org.deepin.runtime";
+    std::ofstream(app.front().directory.path() / "info.json") << nlohmann::json(info);
+    ASSERT_TRUE(repo->importLayerDirs(app));
+
+    const auto next = Reference::parse("stable:org.deepin.runtime/24/x86_64").value();
+    const auto pending = Reference::parse("stable:org.example.pending/1.0.0/x86_64").value();
+    const auto unrelated = Reference::parse("other:org.deepin.runtime/23/x86_64").value();
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(unrelated, { "binary" }, "runtime")));
+    stageModules(moduleSources(pending, { "binary" }));
+    auto sources = moduleSources(next, { "binary" }, "runtime");
+    const auto nextInfo = sources.front().directory.info().value();
+    stageModules(sources);
+
+    auto owner = std::make_unique<RealRepoInstallMock>(repoRoot);
+    ASSERT_TRUE(owner->openExisting(makeRepoConfig()));
+    auto *repository = owner.get();
+    RemotePackages packages;
+    packages.addPackages(makeRepoConfig().repos.front(), { nextInfo });
+    EXPECT_CALL(*repository, matchRemoteByPriority(testing::_, testing::_))
+      .WillOnce(testing::Return(std::move(packages)));
+    ImportPackageManager manager(std::move(owner), repoRoot / "running.lock");
+    auto action = service::PackageUpdateAction::create({}, true, false, manager, *repository);
+    ASSERT_TRUE(action->prepare());
+    service::PackageTask task({});
+    auto updated = action->doAction(task);
+    ASSERT_TRUE(updated) << updated.error().message();
+    EXPECT_FALSE(repository->getLayerItem(*runtimeRef));
+    EXPECT_FALSE(repository->getDefaultView(next).empty());
+    EXPECT_FALSE(repository->getDefaultView(unrelated).empty());
+    EXPECT_FALSE(repository->getDefaultView(*appRef).empty());
+    const auto staged = repository->getLayerItem(pending);
+    ASSERT_TRUE(staged) << staged.error().message();
+    EXPECT_EQ(staged->state, LayerState::CheckingOut);
+
+    // Dropping a layer removes its ref immediately, while object collection runs later.
+    EXPECT_TRUE(resolveOstreeRef(old).empty());
+    EXPECT_TRUE(hasOstreeCommit(old.commit));
+    ASSERT_TRUE(repository->cleanOrphans());
+    EXPECT_FALSE(hasOstreeCommit(old.commit));
+    EXPECT_TRUE(hasOstreeCommit(staged->commit));
+    EXPECT_FALSE(repository->getDefaultView(next).empty());
 }
 
 TEST_F(RealRepoTest, UpdateCompletesLocallyPendingModulesMissingFromRemote)

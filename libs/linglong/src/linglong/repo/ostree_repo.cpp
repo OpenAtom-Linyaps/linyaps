@@ -519,6 +519,75 @@ package::FuzzyReference normalizeRequirement(const package::FuzzyReference &requ
       request.withFallbackArch(package::Architecture::currentCPUArchitecture()));
 }
 
+package::FuzzyReference normalizeLocalRequest(const package::FuzzyReference &request,
+                                              LocalResolvePolicy policy)
+{
+    if (policy == LocalResolvePolicy::Requirement) {
+        return normalizeRequirement(request);
+    }
+    return request.withFallbackArch(package::Architecture::currentCPUArchitecture());
+}
+
+const LayerItem *layerPointer(const LayerItem &layer) noexcept
+{
+    return &layer;
+}
+
+const LayerItem *layerPointer(const LayerItem *layer) noexcept
+{
+    return layer;
+}
+
+template <typename Candidate>
+utils::error::Result<package::Reference>
+resolveLocalFromCandidateLayers(const std::vector<Candidate> &layers,
+                                const package::FuzzyReference &fuzzy,
+                                LocalResolvePolicy policy) noexcept
+{
+    LINGLONG_TRACE("resolve local reference " + fuzzy.toString());
+
+    const auto arch = fuzzy.arch->toString();
+    bool hasCandidate = false;
+    for (const auto &candidate : layers) {
+        const auto *layer = layerPointer(candidate);
+        if (layer == nullptr) {
+            continue;
+        }
+        const auto &info = layer->info;
+        if (info.id != fuzzy.id) {
+            continue;
+        }
+        if (fuzzy.channel && *fuzzy.channel != info.channel) {
+            continue;
+        }
+        if (info.arch.empty() || info.arch.front() != arch) {
+            continue;
+        }
+
+        hasCandidate = true;
+        if (fuzzy.version && !fuzzy.version->empty() && info.version != *fuzzy.version) {
+            if (policy == LocalResolvePolicy::Target) {
+                continue;
+            }
+            auto version = package::Version::parse(info.version);
+            if (!version) {
+                return LINGLONG_ERR(version);
+            }
+            if (!version->semanticMatch(*fuzzy.version)) {
+                continue;
+            }
+        }
+        return package::Reference::fromPackageInfo(info);
+    }
+
+    if (!hasCandidate) {
+        return LINGLONG_ERR("package not found:" + fuzzy.toString(),
+                            utils::error::ErrorCode::AppNotFoundFromLocal);
+    }
+    return LINGLONG_ERR("compatible layer not found",
+                        utils::error::ErrorCode::LayerCompatibilityError);
+}
+
 } // namespace
 
 bool matchesRequirement(const package::Reference &ref,
@@ -532,40 +601,32 @@ std::string describeRequirement(const package::FuzzyReference &requirement)
     return normalizeRequirement(requirement).toString();
 }
 
+utils::error::Result<package::Reference>
+resolveLocalFromLayers(const std::vector<LayerItem> &layers,
+                       const package::FuzzyReference &request,
+                       LocalResolvePolicy policy) noexcept
+{
+    return resolveLocalFromCandidateLayers(layers, normalizeLocalRequest(request, policy), policy);
+}
+
+utils::error::Result<package::Reference>
+resolveLocalFromLayers(const std::vector<const LayerItem *> &layers,
+                       const package::FuzzyReference &request,
+                       LocalResolvePolicy policy) noexcept
+{
+    return resolveLocalFromCandidateLayers(layers, normalizeLocalRequest(request, policy), policy);
+}
+
 utils::error::Result<package::Reference> OSTreeRepo::resolveLocal(
   const package::FuzzyReference &request, LocalResolvePolicy policy) const noexcept
 {
-    const auto fuzzy = policy == LocalResolvePolicy::Requirement
-      ? normalizeRequirement(request)
-      : request.withFallbackArch(package::Architecture::currentCPUArchitecture());
-    LINGLONG_TRACE("resolve local reference " + fuzzy.toString());
+    const auto fuzzy = normalizeLocalRequest(request, policy);
     const auto layers = queryLayers(LayerQuery::available()
                                       .primary()
                                       .id(fuzzy.id)
                                       .channel(fuzzy.channel)
                                       .architecture(fuzzy.arch->toString()));
-    // RepoCache is stable and newest first, including across channels.
-    for (const auto &layer : layers) {
-        if (fuzzy.version && !fuzzy.version->empty() && layer.info.version != *fuzzy.version) {
-            if (policy == LocalResolvePolicy::Target) {
-                continue;
-            }
-            auto version = package::Version::parse(layer.info.version);
-            if (!version) {
-                return LINGLONG_ERR(version);
-            }
-            if (!version->semanticMatch(*fuzzy.version)) {
-                continue;
-            }
-        }
-        return package::Reference::fromPackageInfo(layer.info);
-    }
-    if (layers.empty()) {
-        return LINGLONG_ERR("package not found:" + fuzzy.toString(),
-                            utils::error::ErrorCode::AppNotFoundFromLocal);
-    }
-    return LINGLONG_ERR("compatible layer not found",
-                        utils::error::ErrorCode::LayerCompatibilityError);
+    return resolveLocalFromCandidateLayers(layers, fuzzy, policy);
 }
 
 utils::error::Result<api::types::v1::PackageInfoV2> RefMetaData::getPackageInfo() const noexcept

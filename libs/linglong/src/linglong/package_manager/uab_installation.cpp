@@ -52,6 +52,54 @@ utils::error::Result<void> UabInstallationAction::checkDistributionModeUABLayers
               fmt::format("uab arch: {} not match host architecture", layer.info.arch.front()));
         }
 
+        // The first architecture determines the installed reference. Other entries
+        // may describe additional supported architectures.
+        const auto &info = layer.info;
+        for (size_t i = 1; i < info.arch.size(); ++i) {
+            auto additional = package::Architecture::parse(info.arch[i]);
+            if (!additional) {
+                return LINGLONG_ERR(additional);
+            }
+        }
+
+        if (info.id.empty()) {
+            return LINGLONG_ERR("uab layer is missing id");
+        }
+        // These values become individual path components below the bundle mount.
+        const auto isComponent = [](const std::string &name) {
+            return name != "." && name != ".." && name.find('/') == std::string::npos
+              && name.find('\0') == std::string::npos;
+        };
+        if (!isComponent(info.id)) {
+            return LINGLONG_ERR("invalid uab layer id");
+        }
+        if (info.channel.empty()) {
+            return LINGLONG_ERR("uab layer is missing channel");
+        }
+        if (info.version.empty()) {
+            return LINGLONG_ERR("uab layer is missing version");
+        }
+
+        auto version = package::Version::parse(info.version);
+        if (!version) {
+            return LINGLONG_ERR(version);
+        }
+
+        if (info.kind.empty()) {
+            return LINGLONG_ERR("uab layer is missing kind");
+        }
+        if (info.packageInfoV2Module.empty()) {
+            return LINGLONG_ERR("uab layer is missing module");
+        }
+
+        if (!isComponent(info.packageInfoV2Module)) {
+            return LINGLONG_ERR("invalid uab layer module");
+        }
+
+        if (info.kind != front.kind) {
+            return LINGLONG_ERR("modules have different kind");
+        }
+
         if (layer.info.id != front.id) {
             return LINGLONG_ERR("more than one layers with different id");
         }

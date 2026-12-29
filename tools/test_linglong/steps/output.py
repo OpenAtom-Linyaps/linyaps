@@ -235,9 +235,9 @@ class OutputSteps:
             ["search", "deepin", "--json"],
             ["ps", "--json"],
             ["info", app_id, "--json"],
-            # ⚠️ repo show --json 实测【不支持】（rc=109，"argument was not
-            # expected: --json"）—— --json 虽然加在顶层 commandParser 上
-            # （main.cpp:606），但不会继承到 repo 这种嵌套子命令。
+            # 全局 --json 现在也允许写在 repo 子命令之后（fallthrough），
+            # 这里正面向量验证它的输出仍是合法 JSON。
+            ["repo", "show", "--json"],
             # 这类"命令本身不接受 --json"的情况不算失败，跳过即可。
         ]
         unsupported = []

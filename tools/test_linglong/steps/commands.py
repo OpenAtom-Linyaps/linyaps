@@ -37,8 +37,9 @@ class CommandSteps:
     # 全部只读或幂等，不会破坏环境。
     # ⚠️ 每条断言都在真机上实测过，不要凭 help 文本想当然：
     #    - ll-cli version 不存在（rc=109）
-    #    - repo show --json 不支持 --json（rc=109）
-    #    这两个故意放在错误路径用例里，用来覆盖参数校验分支。
+    #    故意放在错误路径用例里，用来覆盖参数校验分支。
+    #    注意：repo show --json 现在是合法用法（全局 --json 可写在子命令后），
+    #    不能放进非法参数列表，否则会随 CLI 合法行为变化而误报。
     def test_readonly_query_commands(self):
         # 前面的用例会起容器（GUI 应用装/升级后 DBus 服务还会自动拉起），
         # 容器退出与服务端记录的回收都是异步的 —— 不能假设"此刻必然无
@@ -141,7 +142,7 @@ class CommandSteps:
                     f"ll-cli {' '.join(args)} 失败但没有任何输出")
 
         # 参数校验分支：不存在的子命令 / 不被支持的选项
-        for args in (["version"], ["repo", "show", "--json"], ["--nonsense-flag"]):
+        for args in (["version"], ["--nonsense-flag"]):
             r = self._ll_cli(*args, check=False)
             if r.returncode == 0:
                 raise AssertionError(f"ll-cli {' '.join(args)} 非法参数竟然成功")

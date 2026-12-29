@@ -1626,7 +1626,8 @@ TEST_F(CliTest, installReportsPackageManagerError)
     EXPECT_CALL(*printer, printErr(_)).Times(1);
 
     cli::InstallOptions options;
-    options.appid = "stable:org.example.app/1.0.0/x86_64";
+    options.appid =
+      "stable:org.example.app/1.0.0/" + package::Architecture::currentCPUArchitecture().toString();
     EXPECT_EQ(cli->install(options), -1);
 }
 

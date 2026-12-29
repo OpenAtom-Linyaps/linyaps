@@ -91,6 +91,7 @@ public:
     bool failNotify{ false };
     bool emitAction{ false };
     bool emitClose{ false };
+    uint actionIdOffset{ 0 };
     QString actionKey{ "yes" };
     QString lastSummary;
     QString lastBody;
@@ -127,12 +128,13 @@ public Q_SLOTS:
             const uint id = nextId;
             const bool action = emitAction;
             const bool close = emitClose;
+            const uint offset = actionIdOffset;
             const QString key = actionKey;
             // Queue the emission so it is delivered after Notify returns and the
             // notifier has stored the notification id.
-            QTimer::singleShot(0, this, [this, id, action, close, key]() {
+            QTimer::singleShot(0, this, [this, id, offset, action, close, key]() {
                 if (action) {
-                    Q_EMIT ActionInvoked(id, key);
+                    Q_EMIT ActionInvoked(id + offset, key);
                 }
                 if (close) {
                     Q_EMIT NotificationClosed(id, 2);
@@ -343,6 +345,100 @@ TEST_F(DBusNotifierTest, InteractiveNotificationClosesWithoutAction)
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_FALSE(result->success);
     EXPECT_TRUE(result->action.isEmpty());
+}
+
+// Regression test: when the daemon emits ActionInvoked for the matching
+// notification ID without a following NotificationClosed,
+// sendInteractiveNotification must return promptly with the selected action
+// instead of blocking until the timeout.
+TEST_F(DBusNotifierTest, MatchingActionEndsWaitWithoutCloseSignal)
+{
+    fake->emitAction = true;
+    fake->emitClose = false;
+    fake->actionKey = "install";
+
+    DBusNotifier notifier;
+    auto initResult = notifier.init();
+    ASSERT_TRUE(initResult.has_value()) << initResult.error().message();
+
+    DBusNotifier::NotificationRequest request;
+    request.appName = "ll-tests";
+    request.summary = "Install driver";
+    request.body = "A driver package is available";
+    request.actions = QStringList{ "install", "Install" };
+    request.timeout = 5000;
+
+    QElapsedTimer timer;
+    timer.start();
+    auto result = notifier.sendInteractiveNotification(request);
+    const auto elapsed = timer.elapsed();
+
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    EXPECT_TRUE(result->success);
+    EXPECT_EQ(result->action, QStringLiteral("install"));
+    // Must return shortly after the action signal, not after the full timeout.
+    EXPECT_LT(elapsed, 3000) << "call blocked until timeout despite a matching ActionInvoked";
+}
+
+// An ActionInvoked whose ID does not match the pending notification must not
+// end the wait; the call still falls back to the configured timeout.
+TEST_F(DBusNotifierTest, NonMatchingActionDoesNotEndWait)
+{
+    fake->emitAction = true;
+    fake->emitClose = false;
+    fake->actionKey = "install";
+    fake->actionIdOffset = 100; // ActionInvoked carries an unrelated ID
+
+    DBusNotifier notifier;
+    auto initResult = notifier.init();
+    ASSERT_TRUE(initResult.has_value()) << initResult.error().message();
+
+    DBusNotifier::NotificationRequest request;
+    request.appName = "ll-tests";
+    request.summary = "Install driver";
+    request.body = "A driver package is available";
+    request.actions = QStringList{ "install", "Install" };
+    request.timeout = 800;
+
+    QElapsedTimer timer;
+    timer.start();
+    auto result = notifier.sendInteractiveNotification(request);
+    const auto elapsed = timer.elapsed();
+
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    EXPECT_FALSE(result->success);
+    EXPECT_TRUE(result->action.isEmpty());
+    EXPECT_GE(elapsed, 700) << "non-matching ActionInvoked ended the wait prematurely";
+    EXPECT_LT(elapsed, 3000) << "timeout was not honored";
+}
+
+// The pre-existing close path keeps working: a matching NotificationClosed
+// still ends the wait without user interaction.
+TEST_F(DBusNotifierTest, NotificationClosedStillEndsWait)
+{
+    fake->emitAction = false;
+    fake->emitClose = true;
+
+    DBusNotifier notifier;
+    auto initResult = notifier.init();
+    ASSERT_TRUE(initResult.has_value()) << initResult.error().message();
+
+    DBusNotifier::NotificationRequest request;
+    request.appName = "ll-tests";
+    request.summary = "Install driver";
+    request.body = "A driver package is available";
+    request.actions = QStringList{ "install", "Install" };
+    request.timeout = 5000;
+
+    QElapsedTimer timer;
+    timer.start();
+    auto result = notifier.sendInteractiveNotification(request);
+    const auto elapsed = timer.elapsed();
+
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    EXPECT_FALSE(result->success);
+    EXPECT_TRUE(result->action.isEmpty());
+    EXPECT_LT(elapsed, 3000) << "matching NotificationClosed no longer ends the wait";
 }
 
 #include "dbus_notifier_test.moc"

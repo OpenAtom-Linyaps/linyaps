@@ -60,7 +60,7 @@ struct PushCommandOptions
 
 struct ImportCommandOptions
 {
-    std::string layerFile; // Path to the layer file
+    std::string filePath; // Path to the layer or distribution UAB file
 };
 
 struct ImportDirCommandOptions

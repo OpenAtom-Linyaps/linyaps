@@ -336,15 +336,15 @@ int handleRemove(linglong::repo::OSTreeRepo &repo, const RemoveCommandOptions &o
 
 int handleImport(linglong::repo::OSTreeRepo &repo, const ImportCommandOptions &options)
 {
-    LogI("Handling import command for layer file: {}", options.layerFile);
+    LogI("Handling import command for file: {}", options.filePath);
 
-    auto result = linglong::builder::Builder::importLayer(repo, options.layerFile);
+    auto result = linglong::builder::Builder::importFromFile(repo, options.filePath);
     if (!result) {
-        LogE("Import layer failed: {}", result.error());
+        LogE("Import failed: {}", result.error());
         return result.error().code();
     }
 
-    LogI("Layer import completed successfully.");
+    LogI("Import completed successfully.");
     return 0;
 }
 
@@ -352,7 +352,7 @@ int handleImportDir(linglong::repo::OSTreeRepo &repo, const ImportDirCommandOpti
 {
     LogI("Handling import-dir command for layer directory: {}", options.layerDir);
 
-    auto result = linglong::builder::Builder::importLayer(repo, options.layerDir);
+    auto result = linglong::builder::Builder::importFromFile(repo, options.layerDir);
     if (!result) {
         LogE("Import layer directory failed: {}", result.error());
         return result.error().code();
@@ -638,9 +638,10 @@ You can report bugs to the linyaps team under this project: https://github.com/O
 
     // add build import
     auto buildImport =
-      commandParser.add_subcommand("import", _("Import linyaps layer to build repo"));
-    buildImport->usage(_("Usage: ll-builder import [OPTIONS] LAYER"));
-    buildImport->add_option("LAYER", importOpts.layerFile, _("Layer file path"))
+      commandParser.add_subcommand("import",
+                                   _("Import linyaps layer or distribution UAB to build repo"));
+    buildImport->usage(_("Usage: ll-builder import [OPTIONS] FILE"));
+    buildImport->add_option("FILE", importOpts.filePath, _("Layer or distribution UAB file path"))
       ->type_name("FILE")
       ->required()
       ->check(CLI::ExistingFile);

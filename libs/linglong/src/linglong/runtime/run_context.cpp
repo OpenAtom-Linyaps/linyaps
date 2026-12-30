@@ -955,21 +955,22 @@ void RunContext::detectDisplaySystem(generator::ContainerCfgBuilder &builder) no
         break;
     }
 
-    while (true) {
-        auto *waylandDisplayEnv = ::getenv("WAYLAND_DISPLAY");
-        if (waylandDisplayEnv == nullptr || waylandDisplayEnv[0] == '\0') {
-            LogD("WAYLAND_DISPLAY is not set, ignore it");
-            break;
+    waylandEndpoint = resolveWaylandEndpointConfig();
+    if (!waylandEndpoint.fromEnvironment) {
+        LogD("WAYLAND_DISPLAY is not set, ignore it");
+    } else {
+        std::error_code ec;
+        const auto exists = std::filesystem::exists(waylandEndpoint.hostSocket, ec);
+        if (ec) {
+            LogW("failed to check Wayland socket {}: {}, ignore it",
+                 waylandEndpoint.hostSocket.string(),
+                 ec.message());
+        } else if (!exists) {
+            LogW("failed to get Wayland display: Wayland socket path not found at {}, ignore it",
+                 waylandEndpoint.hostSocket.string());
+        } else {
+            builder.bindWaylandSocket(waylandEndpoint.hostSocket);
         }
-
-        auto waylandDisplay = common::display::getWaylandDisplay(waylandDisplayEnv);
-        if (!waylandDisplay) {
-            LogW("failed to get Wayland display: {}, ignore it", waylandDisplay.error());
-            break;
-        }
-
-        builder.bindWaylandSocket(waylandDisplay.value());
-        break;
     }
 }
 

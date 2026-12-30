@@ -142,8 +142,12 @@ pfl_add_library(
   src/linglong/runtime/layer.h
   src/linglong/runtime/run_context.cpp
   src/linglong/runtime/run_context.h
-  src/linglong/runtime/security_context.cpp
-  src/linglong/runtime/security_context.h
+  src/linglong/runtime/confinement.cpp
+  src/linglong/runtime/confinement.h
+  src/linglong/runtime/resource.cpp
+  src/linglong/runtime/resource.h
+  src/linglong/runtime/wayland_resource.cpp
+  src/linglong/runtime/wayland_resource.h
   TESTS
   ll-tests
   COMPILE_FEATURES
@@ -211,8 +215,8 @@ if(LINGLONG_ENABLE_WAYLAND_SEC_CTX_SUPPORT)
     ${target}
     PRIVATE
       ${WAYLAND_SECURITY_CONTEXT_GENERATED_FILES}
-      ${CMAKE_CURRENT_LIST_DIR}/src/linglong/runtime/wayland_security_ctx.cpp
-      ${CMAKE_CURRENT_LIST_DIR}/src/linglong/runtime/wayland_security_ctx.h)
+      ${CMAKE_CURRENT_LIST_DIR}/src/linglong/runtime/wayland_confinement.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/src/linglong/runtime/wayland_confinement.h)
   target_link_libraries(${target} PUBLIC PkgConfig::WAYLAND_CLIENT)
   target_compile_options(${target} PRIVATE -DWAYLAND_SEC_CTX_SUPPORT)
 endif()

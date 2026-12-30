@@ -12,7 +12,9 @@
 #include "linglong/package/reference.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/container_builder.h"
+#include "linglong/runtime/resource.h"
 #include "linglong/runtime/run_context.h"
+#include "linglong/runtime/wayland_resource.h"
 #include "linglong/utils/env.h"
 #include "ocppi/cli/crun/Crun.hpp"
 #include "ocppi/runtime/RunOption.hpp"
@@ -21,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <string>
 
 using namespace linglong;
@@ -243,13 +246,13 @@ TEST(RunContainerOptionsTest, ExplicitPrivilegedModeIsPreservedForNonRootUid)
     EXPECT_TRUE(options.shouldUsePrivilegedMode(1000));
 }
 
-TEST(RunContainerOptionsTest, EnableSecurityContext)
+TEST(RunContainerOptionsTest, EnableConfinedResources)
 {
     runtime::RunContainerOptions options;
-    options.enableSecurityContext({ runtime::SecurityContextType::WAYLAND });
-    options.enableSecurityContext({ runtime::SecurityContextType::WAYLAND });
-    EXPECT_EQ(options.getSecurityContexts().size(), 1);
-    EXPECT_EQ(options.getSecurityContexts().front(), runtime::SecurityContextType::WAYLAND);
+    options.enableConfinedResources({ "wayland" });
+    options.enableConfinedResources({ "wayland" });
+    EXPECT_EQ(options.getConfinedResourceNames().size(), 1);
+    EXPECT_EQ(options.getConfinedResourceNames().front(), "wayland");
 }
 
 TEST(RunContainerOptionsTest, DefaultStateIsDisabled)
@@ -262,7 +265,7 @@ TEST(RunContainerOptionsTest, DefaultStateIsDisabled)
     EXPECT_FALSE(options.isDevicePassthruEnabled());
     EXPECT_TRUE(options.getEnv().empty());
     EXPECT_TRUE(options.getCapabilities().empty());
-    EXPECT_TRUE(options.getSecurityContexts().empty());
+    EXPECT_TRUE(options.getConfinedResourceNames().empty());
 }
 
 TEST(ContainerBuilderUtil, GenContainerIDIsDeterministic)
@@ -376,20 +379,66 @@ TEST(ContainerBuilderUtil, RootfsBoundaryAllowsFinalSymlinksToBeReplaced)
     EXPECT_EQ(*resolved, rootfs / "localtime");
 }
 
-TEST(SecurityContextTest, FromAndToType)
-{
-    EXPECT_EQ(runtime::fromType(runtime::SecurityContextType::WAYLAND), "wayland");
-    EXPECT_EQ(runtime::fromType(runtime::SecurityContextType::UNKNOWN), "unknown");
-    EXPECT_EQ(runtime::fromType(static_cast<runtime::SecurityContextType>(99)), "unknown");
+namespace {
 
-    EXPECT_EQ(runtime::toType("wayland"), runtime::SecurityContextType::WAYLAND);
-    EXPECT_EQ(runtime::toType("bogus"), runtime::SecurityContextType::UNKNOWN);
+class FakeResource final : public runtime::SandboxResource
+{
+public:
+    [[nodiscard]] std::string_view name() const noexcept override { return "fake"; }
+
+    [[nodiscard]] utils::error::Result<std::unique_ptr<runtime::Confinement>>
+    confine(const runtime::SandboxView &) noexcept override
+    {
+        LINGLONG_TRACE("fake resource confine");
+        return LINGLONG_ERR("fake resource cannot confine");
+    }
+};
+
+int fakeResourceCreations = 0;
+
+utils::error::Result<std::unique_ptr<runtime::SandboxResource>>
+createFakeResource(const runtime::RunContext &) noexcept
+{
+    ++fakeResourceCreations;
+    return std::make_unique<FakeResource>();
 }
 
-TEST(SecurityContextTest, GetManagerReturnsNullForUnknownType)
+} // namespace
+
+TEST(SandboxResourceTest, DefaultResourcesAreNamedAndUnique)
 {
-    auto mgr = runtime::getSecurityContextManager(runtime::SecurityContextType::UNKNOWN);
-    EXPECT_EQ(mgr, nullptr);
+    const auto resources = runtime::makeDefaultResourceRegistry().names();
+    std::set<std::string> unique(resources.begin(), resources.end());
+
+    for (const auto &resource : resources) {
+        EXPECT_FALSE(resource.empty()) << "default resource has no name";
+    }
+    EXPECT_EQ(unique.size(), resources.size()) << "default resources contain duplicates";
+}
+
+TEST(SandboxResourceTest, RegistryIsSortedLazyAndIsolated)
+{
+    fakeResourceCreations = 0;
+    runtime::ResourceRegistry first;
+    ASSERT_TRUE(first.add({ .name = "zeta", .create = &createFakeResource }));
+    ASSERT_TRUE(first.add({ .name = "alpha", .create = &createFakeResource }));
+
+    EXPECT_EQ(first.names(), (std::vector<std::string>{ "alpha", "zeta" }));
+    EXPECT_EQ(fakeResourceCreations, 0);
+
+    runtime::ResourceRegistry second;
+    EXPECT_TRUE(second.names().empty());
+    EXPECT_EQ(first.names().size(), 2);
+}
+
+TEST(SandboxResourceTest, RegistryRejectsDuplicate)
+{
+    runtime::ResourceRegistry registry;
+    ASSERT_TRUE(registry.add({ .name = "fake", .create = &createFakeResource }));
+
+    auto duplicate = registry.add({ .name = "fake", .create = &createFakeResource });
+    ASSERT_FALSE(duplicate);
+    EXPECT_THAT(duplicate.error().message(), testing::HasSubstr("already registered"));
 }
 
 TEST(ContainerBuilderUtil, MakeBundleDirCreatesBundleDirectory)
@@ -438,13 +487,31 @@ TEST(ContainerBuilderUtil, MakeBundleDirRemovesExistingContent)
     EXPECT_FALSE(std::filesystem::exists(*bundle / "stale.txt"));
 }
 
-TEST(SecurityContextTest, DefaultSecurityContextsAreRecognizedAndRoundTrip)
+TEST(SandboxResourceTest, WaylandDisplayResolutionIsExplicitAndPure)
 {
-    auto &ctxs = runtime::getDefaultSecurityContexts();
+    TempDir tempDir;
+    linglong::utils::EnvironmentVariableGuard xdg("XDG_RUNTIME_DIR", tempDir.path().string());
 
-    for (const auto ctx : ctxs) {
-        EXPECT_NE(ctx, runtime::SecurityContextType::UNKNOWN) << "default context is unknown";
-        EXPECT_EQ(runtime::toType(runtime::fromType(ctx)), ctx) << "context does not round trip";
+    {
+        linglong::utils::EnvironmentVariableGuard display("WAYLAND_DISPLAY", "");
+        const auto config = runtime::resolveWaylandEndpointConfig();
+        EXPECT_FALSE(config.fromEnvironment);
+        EXPECT_EQ(config.hostSocket, tempDir.path() / "wayland-0");
+    }
+
+    {
+        linglong::utils::EnvironmentVariableGuard display("WAYLAND_DISPLAY", "wayland-test");
+        const auto config = runtime::resolveWaylandEndpointConfig();
+        EXPECT_TRUE(config.fromEnvironment);
+        EXPECT_EQ(config.hostSocket, tempDir.path() / "wayland-test");
+    }
+
+    {
+        const auto absolute = tempDir.path() / "absolute-wayland";
+        linglong::utils::EnvironmentVariableGuard display("WAYLAND_DISPLAY", absolute.string());
+        const auto config = runtime::resolveWaylandEndpointConfig();
+        EXPECT_TRUE(config.fromEnvironment);
+        EXPECT_EQ(config.hostSocket, absolute);
     }
 }
 
@@ -910,6 +977,47 @@ TEST_F(ContainerBuilderCreateTest, CreateRunContainerAppliesEnvironmentCapabilit
     EXPECT_THAT(content, testing::HasSubstr("LINGLONG_TEST_ENV='value'"));
 }
 
+TEST_F(ContainerBuilderCreateTest, InjectedResourceRegistryResolvesAndListsProviders)
+{
+    runtime::ResourceRegistry registry;
+    ASSERT_TRUE(registry.add({ .name = "alpha", .create = &createFakeResource }));
+    ASSERT_TRUE(registry.add({ .name = "zeta", .create = &createFakeResource }));
+
+    runtime::ContainerBuilder custom(*cli, registry);
+    EXPECT_EQ(custom.resourceNames(), (std::vector<std::string>{ "alpha", "zeta" }));
+
+    runtime::RunContext context(*repo);
+    fakeResourceCreations = 0;
+
+    auto missing = registry.resolve("missing", context);
+    ASSERT_FALSE(missing);
+    EXPECT_THAT(missing.error().message(), testing::HasSubstr("missing"));
+    EXPECT_THAT(missing.error().message(),
+                testing::HasSubstr("available resources: [alpha, zeta]"));
+    EXPECT_EQ(fakeResourceCreations, 0);
+
+    auto resource = registry.resolve("alpha", context);
+    ASSERT_TRUE(resource);
+    EXPECT_EQ((*resource)->name(), "fake");
+    EXPECT_EQ(fakeResourceCreations, 1);
+}
+
+TEST_F(ContainerBuilderCreateTest, CreateRunContainerRejectsUnknownResource)
+{
+    const auto baseRef = addBaseLayer("27.0.1");
+    runtime::RunContext context(*repo);
+    resolveBase(context, baseRef);
+
+    auto options = runOptionsWithInitCache();
+    options.disableXdp = true;
+    options.enableConfinedResources({ "bogus" });
+
+    auto container = builder->createRunContainer(context, options);
+    ASSERT_FALSE(container);
+    EXPECT_THAT(container.error().message(),
+                testing::HasSubstr("unknown sandbox resource 'bogus'"));
+}
+
 TEST_F(ContainerBuilderCreateTest, CreateRunContainerWithoutHomeReportsError)
 {
     const auto baseRef = addBaseLayer("27.0.0");
@@ -943,4 +1051,62 @@ TEST_F(ContainerBuilderCreateTest, CreateRunContainerHonorsPrivilegedModeByUid)
         EXPECT_THAT(container.error().message(),
                     testing::HasSubstr("privileged mode requires running as root"));
     }
+}
+
+TEST(SandboxEditsTest, AppliesEditsAndSuppressesDirectBinding)
+{
+    TempDir baseDir;
+    TempDir bundleDir;
+    TempDir socketDir;
+
+    auto hostSocket = socketDir.path() / "wayland-0";
+    std::ofstream{ hostSocket } << "data";
+
+    generator::ContainerCfgBuilder builder;
+    builder.setAppId("org.deepin.demo")
+      .setBasePath(baseDir.path())
+      .setBundlePath(bundleDir.path())
+      .bindRun()
+      .bindXDGRuntime()
+      .bindWaylandSocket(socketDir.path() / "host-wayland-0");
+
+    runtime::SandboxEdits edits;
+    edits.suppressDirectBindings.insert(generator::DirectBinding::WaylandDisplay);
+    edits.mounts.push_back(ocppi::runtime::config::types::Mount{
+      .destination = "/run/linglong/enforced-wayland-0",
+      .options = std::vector<std::string>{ "bind", "ro" },
+      .source = hostSocket.string(),
+      .type = "bind",
+    });
+    edits.environment["WAYLAND_DISPLAY"] = "/run/linglong/enforced-wayland-0";
+    edits.environmentRemove.insert("WAYLAND_SOCKET");
+    edits.annotations[generator::ANNOTATION::WAYLAND_SOCKET] = hostSocket.string();
+
+    runtime::detail::applyEdits(builder, edits);
+
+    auto built = builder.build();
+    ASSERT_TRUE(built) << built.error().message();
+
+    const auto &config = builder.getConfig();
+    ASSERT_TRUE(config.process.has_value());
+    ASSERT_TRUE(config.process->env.has_value());
+    EXPECT_THAT(*config.process->env,
+                ::testing::Contains("WAYLAND_DISPLAY=/run/linglong/enforced-wayland-0"));
+    EXPECT_THAT(*config.process->env,
+                ::testing::Not(::testing::Contains(::testing::StartsWith("WAYLAND_SOCKET="))));
+
+    ASSERT_TRUE(config.mounts.has_value());
+    const auto defaultWayland = generator::ContainerCfgBuilder::containerRuntimeDir() / "wayland-0";
+    bool hasEnforcedMount = false;
+    for (const auto &mount : *config.mounts) {
+        EXPECT_NE(mount.destination, defaultWayland.string())
+          << "suppressed direct binding was still created";
+        if (mount.destination == "/run/linglong/enforced-wayland-0") {
+            hasEnforcedMount = true;
+            EXPECT_EQ(mount.source, hostSocket.string());
+            ASSERT_TRUE(mount.options.has_value());
+            EXPECT_THAT(*mount.options, ::testing::Contains("ro"));
+        }
+    }
+    EXPECT_TRUE(hasEnforcedMount) << "contributed mount is missing";
 }

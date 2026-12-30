@@ -334,9 +334,14 @@ ContainerCfgBuilder &ContainerCfgBuilder::bindRun() noexcept
 
 ContainerCfgBuilder &ContainerCfgBuilder::bindXDGRuntime() noexcept
 {
-    containerXDGRuntimeDir = std::filesystem::path{ "/run/user" } / std::to_string(::geteuid());
+    containerXDGRuntimeDir = ContainerCfgBuilder::containerRuntimeDir();
 
     return *this;
+}
+
+std::filesystem::path ContainerCfgBuilder::containerRuntimeDir() noexcept
+{
+    return std::filesystem::path{ "/run/user" } / std::to_string(::geteuid());
 }
 
 utils::error::Result<void> ContainerCfgBuilder::buildXDGRuntime() noexcept
@@ -601,6 +606,12 @@ ContainerCfgBuilder &ContainerCfgBuilder::appendEnv(const std::string &env,
         std::cerr << "env " << env << " is already exist" << std::endl;
     }
 
+    return *this;
+}
+
+ContainerCfgBuilder &ContainerCfgBuilder::removeEnv(std::string env) noexcept
+{
+    envRemove.insert(std::move(env));
     return *this;
 }
 
@@ -1212,6 +1223,17 @@ ContainerCfgBuilder::bindWaylandSocket(const std::filesystem::path &socket) noex
     return *this;
 }
 
+ContainerCfgBuilder &ContainerCfgBuilder::suppressDirectBinding(DirectBinding binding) noexcept
+{
+    suppressedDirectBindings.insert(binding);
+    return *this;
+}
+
+bool ContainerCfgBuilder::suppressesDirectBinding(DirectBinding binding) const noexcept
+{
+    return suppressedDirectBindings.find(binding) != suppressedDirectBindings.end();
+}
+
 utils::error::Result<void> ContainerCfgBuilder::buildDisplaySystem() noexcept
 {
     LINGLONG_TRACE("build display system");
@@ -1272,7 +1294,7 @@ utils::error::Result<void> ContainerCfgBuilder::buildDisplaySystem() noexcept
         environment["XAUTHORITY"] = xAuthPath;
     }
 
-    if (waylandSocket) {
+    if (waylandSocket && !suppressesDirectBinding(DirectBinding::WaylandDisplay)) {
         auto waylandSocketPath = containerXDGRuntimeDir
           ? (*containerXDGRuntimeDir / "wayland-0")
           : std::filesystem::path{ "/run/linglong/wayland-0" };
@@ -1544,6 +1566,10 @@ utils::error::Result<void> ContainerCfgBuilder::buildEnv() noexcept
 
     for (const auto &[key, value] : envAppend) {
         environment[key] = value;
+    }
+
+    for (const auto &key : envRemove) {
+        environment.erase(key);
     }
 
     if (appPath) {

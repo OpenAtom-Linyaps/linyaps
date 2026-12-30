@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include "linglong/runtime/security_context.h"
+#include "linglong/runtime/confinement.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/filelock.h"
 #include "ocppi/cli/CLI.hpp"
@@ -75,7 +75,7 @@ public:
     [[nodiscard]] auto getContainerID() const -> const std::string &;
     [[nodiscard]] auto getBundleDir() const -> const std::filesystem::path &;
     [[nodiscard]] auto getContainerCache() const -> const std::optional<std::filesystem::path> &;
-    void addSecurityContext(std::unique_ptr<SecurityContext> securityContext);
+    void addConfinement(std::unique_ptr<Confinement> confinement);
     utils::error::Result<void> setupLayerMounts(const RunContext &context,
                                                 const LayerMountOptions &options,
                                                 generator::ContainerCfgBuilder &builder);
@@ -94,7 +94,7 @@ private:
     std::string containerID;
     std::filesystem::path bundleDir;
     std::optional<std::filesystem::path> appCache;
-    std::vector<std::unique_ptr<SecurityContext>> securityContexts;
+    std::vector<std::unique_ptr<Confinement>> confinements;
     utils::OverlayMode overlayMode;
     std::vector<std::unique_ptr<utils::OverlayFS>> overlays;
 };

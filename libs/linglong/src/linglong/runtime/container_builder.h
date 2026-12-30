@@ -9,8 +9,9 @@
 #include "linglong/api/types/v1/RunContextConfig.hpp"
 #include "linglong/api/types/v1/RuntimeConfigure.hpp"
 #include "linglong/oci-cfg-generators/container_cfg_builder.h"
+#include "linglong/runtime/confinement.h"
 #include "linglong/runtime/container.h"
-#include "linglong/runtime/security_context.h"
+#include "linglong/runtime/resource.h"
 #include "linglong/utils/error/error.h"
 #include "ocppi/cli/CLI.hpp"
 
@@ -59,11 +60,11 @@ struct RunContainerOptions
     auto applyRuntimeConfig(const api::types::v1::RuntimeConfigure &runtimeConfig) noexcept
       -> utils::error::Result<void>;
     auto applyCliRunOptions(const cli::RunOptions &options) noexcept -> utils::error::Result<void>;
-    void enableSecurityContext(const std::vector<SecurityContextType> &ctxs);
+    void enableConfinedResources(const std::vector<std::string> &names);
     [[nodiscard]] auto getEnv() const noexcept -> const std::map<std::string, std::string> &;
     [[nodiscard]] auto getCapabilities() const noexcept -> const std::vector<std::string> &;
-    [[nodiscard]] auto getSecurityContexts() const noexcept
-      -> const std::vector<SecurityContextType> &;
+    [[nodiscard]] auto getConfinedResourceNames() const noexcept
+      -> const std::vector<std::string> &;
     [[nodiscard]] auto isDevicePassthruEnabled() const noexcept -> bool;
     [[nodiscard]] auto isXdpDisabled() const noexcept -> bool;
     [[nodiscard]] auto isPipewireSocketMountEnabled() const noexcept -> bool;
@@ -81,7 +82,7 @@ struct RunContainerOptions
     bool devicePassthru{ false };
     std::map<std::string, std::string> env;
     std::vector<std::string> capabilities;
-    std::vector<SecurityContextType> securityContexts;
+    std::vector<std::string> confinedResourceNames;
 };
 
 struct BuilderContainerOptions
@@ -99,6 +100,9 @@ class ContainerBuilder
 {
 public:
     explicit ContainerBuilder(ocppi::cli::CLI &cli);
+    ContainerBuilder(ocppi::cli::CLI &cli, ResourceRegistry resources);
+
+    [[nodiscard]] std::vector<std::string> resourceNames() const;
 
     auto createBuildContainer(runtime::RunContext &context,
                               const BuilderContainerOptions &options) noexcept
@@ -144,6 +148,7 @@ private:
       -> utils::error::Result<void>;
 
     ocppi::cli::CLI &cli;
+    ResourceRegistry resources;
 };
 
 } // namespace linglong::runtime

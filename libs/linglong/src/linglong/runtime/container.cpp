@@ -33,8 +33,10 @@
 #include <cassert>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -131,6 +133,7 @@ void mergeProcessConfig(ocppi::runtime::config::types::Process &dst,
         dst.user = src.user;
     }
 }
+
 } // namespace
 
 namespace linglong::runtime {
@@ -352,9 +355,9 @@ auto ContainerContext::getContainerCache() const -> const std::optional<std::fil
     return this->appCache;
 }
 
-void ContainerContext::addSecurityContext(std::unique_ptr<SecurityContext> securityContext)
+void ContainerContext::addConfinement(std::unique_ptr<Confinement> confinement)
 {
-    this->securityContexts.emplace_back(std::move(securityContext));
+    this->confinements.emplace_back(std::move(confinement));
 }
 
 auto ContainerContext::genLdConf(const std::string &ldConf, bool overlayEnabled)
@@ -389,6 +392,8 @@ auto ContainerContext::genLdConf(const std::string &ldConf, bool overlayEnabled)
 
 ContainerContext::~ContainerContext()
 {
+    this->confinements.clear();
+
     while (!overlays.empty()) {
         overlays.pop_back();
     }

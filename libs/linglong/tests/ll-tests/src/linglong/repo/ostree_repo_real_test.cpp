@@ -2449,7 +2449,7 @@ TEST_F(RealRepoTest, BuilderImportCleansReplacedLayerAndKeepsOtherModules)
     auto sources = moduleSources(*appRef, { "binary" });
     std::ofstream(sources.front().directory.path() / "files/replacement") << "new";
 
-    ASSERT_TRUE(builder::Builder::importLayer(*repo, sources.front().directory.path()));
+    ASSERT_TRUE(builder::Builder::importFromFile(*repo, sources.front().directory.path()));
 
     auto current = repo->getLayerItem(*appRef);
     ASSERT_TRUE(current);
@@ -2468,7 +2468,7 @@ TEST_F(RealRepoTest, ExtraModulesCannotSwitchChannelsOrLeavePendingContent)
     const auto target = Reference::parse("testing:com.example.app/1.0.0/x86_64").value();
     auto extra = moduleSources(target, { "develop" });
     const auto before = readCache();
-    auto imported = builder::Builder::importLayer(*repo, extra.front().directory.path());
+    auto imported = builder::Builder::importFromFile(*repo, extra.front().directory.path());
     ASSERT_FALSE(imported);
     EXPECT_THAT(imported.error().message(), testing::HasSubstr("Channel mismatch"));
     EXPECT_THAT(imported.error().message(), testing::HasSubstr("stable"));
@@ -2531,7 +2531,7 @@ TEST_F(RealRepoTest, BuilderRejectsExtraLayerFromAnotherChannelBeforeUnpacking)
     file.write(header.data(), header.size());
     file.close();
 
-    auto imported = builder::Builder::importLayer(*repo, path);
+    auto imported = builder::Builder::importFromFile(*repo, path);
     ASSERT_FALSE(imported);
     EXPECT_THAT(imported.error().message(), testing::HasSubstr("Channel mismatch"));
     EXPECT_TRUE(repo->queryLayers(LayerQuery::all().reference(target)).empty());
@@ -2546,7 +2546,7 @@ TEST_F(RealRepoTest, BuilderImportKeepsChannelsWithIndependentModules)
     expectRunnableModules(*repo, *appRef, 2);
     EXPECT_TRUE(repo->getDefaultView(target).empty());
 
-    ASSERT_TRUE(builder::Builder::importLayer(*repo, sources.front().directory.path()));
+    ASSERT_TRUE(builder::Builder::importFromFile(*repo, sources.front().directory.path()));
     auto reopened = OSTreeRepo::loadFromPath(repoRoot);
     ASSERT_TRUE(reopened);
     expectRunnableModules(**reopened, *appRef, 2);
@@ -2694,7 +2694,7 @@ TEST_F(RealRepoTest, BuilderImportCommitsReadyModulesWithoutPublishing)
             if (kind == "app" && repo::isPrimaryModule(module)) {
                 setAppCommand(sources.front());
             }
-            ASSERT_TRUE(builder::Builder::importLayer(*repo, sources.front().directory.path()));
+            ASSERT_TRUE(builder::Builder::importFromFile(*repo, sources.front().directory.path()));
             EXPECT_TRUE(isAvailable(*repo->getLayerItem(ref, module)));
             EXPECT_FALSE(fs::exists(repoRoot / "entries/bin" / ref.id));
         }
@@ -5595,7 +5595,7 @@ TEST_F(RealRepoTest, ExtraModulesWithoutPrimaryAreRejectedBeforeStaging)
         auto result = repo->importLayerDirs(sources);
         ASSERT_FALSE(result);
         EXPECT_THAT(result.error().message(), testing::HasSubstr("main module"));
-        auto imported = builder::Builder::importLayer(*repo, sources.front().directory.path());
+        auto imported = builder::Builder::importFromFile(*repo, sources.front().directory.path());
         ASSERT_FALSE(imported);
         EXPECT_THAT(imported.error().message(), testing::HasSubstr("main module"));
         service::Task task;

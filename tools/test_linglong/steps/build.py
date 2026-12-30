@@ -1119,7 +1119,7 @@ class BuildSteps:
 
     # ── Test: layer 导入导出往返 ──
     #
-    # 覆盖 Builder::importLayer / extractLayer（此前 25 行与 17 行都是 0%），
+    # 覆盖 Builder::importFromFile / extractLayer（此前 25 行与 17 行都是 0%），
     # 以及【隐藏子命令】ll-builder import-dir。
     #
     # ⚠️ 为什么原来没覆盖：既有用例只喂了不存在的 layer 文件，
@@ -1200,6 +1200,19 @@ class BuildSteps:
             if r.returncode != 0:
                 raise AssertionError(
                     f"import 失败: {(r.stdout + r.stderr)[-300:]}")
+
+            # 错误后缀：layer 内容改名为 .uab 后仍按内容识别并导入成功
+            renamed_layer = layer.with_suffix(".uab")
+            shutil.copyfile(layer, renamed_layer)
+            self._ll_builder("remove",
+                             self._builder_ref("org.deepin.layerprobe"),
+                             timeout=600, check=False)
+            r = self._ll_builder("import", str(renamed_layer), timeout=900,
+                                 check=False)
+            if r.returncode != 0:
+                raise AssertionError(
+                    f"import 错误后缀 layer 失败: "
+                    f"{(r.stdout + r.stderr)[-300:]}")
 
             # extract：把 layer 解到目录
             outdir = workdir / "extracted"
@@ -1449,6 +1462,155 @@ class BuildSteps:
             self._sudo_ll_cli("install", str(out), timeout=300, check=False)
 
             self._sudo_ll_cli("uninstall", app_id, timeout=300, check=False)
+        finally:
+            self._ll_builder("remove", self._builder_ref(app_id), cwd=str(workdir),
+                             timeout=600, check=False)
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    # ── Test: UAB 导入往返 ──
+    #
+    # 覆盖统一入口 `ll-builder import <FILE>` 按内容识别分发型 UAB：
+    # build -> export -o <uab> -> rename -> remove -> import <file> -> list / export --layer。
+    # 环境缺满足版本要求的 builder-utils 时 UAB 导出做不成，沿用
+    # _uab_utils_missing() 跳过。
+    def test_builder_uab_import_roundtrip(self):
+        workdir = Path(tempfile.mkdtemp(prefix="uabimport-"))
+        app_id = f"org.deepin.uabimport{os.getpid()}"
+        try:
+            (workdir / "linglong.yaml").write_text(
+                'version: "1"\n\n'
+                "package:\n"
+                f"  id: {app_id}\n"
+                "  name: uab import probe\n"
+                "  version: 1.0.0.1\n"
+                "  kind: app\n"
+                "  description: probe uab import\n"
+                f"  architecture: {DEMO_ARCH}\n\n"
+                "base: org.deepin.base/25.2.2\n\n"
+                "command:\n"
+                "  - /bin/true\n\n"
+                "build: |\n"
+                '  mkdir -p "$PREFIX/bin"\n'
+                "  printf '#!/bin/sh\\necho uab-import-ok\\n' > \"$PREFIX/bin/probe\"\n"
+                '  chmod 755 "$PREFIX/bin/probe"\n')
+
+            r = self._ll_builder("build", cwd=str(workdir), timeout=1800,
+                                 check=False)
+            if r.returncode != 0:
+                raise AssertionError(
+                    f"UAB 导入探针构建失败: {(r.stdout + r.stderr)[-400:]}")
+
+            out = workdir / "probe.uab"
+            r = self._ll_builder("export", "-o", str(out), cwd=str(workdir),
+                                 timeout=1800, check=False)
+            if r.returncode != 0:
+                if self._uab_utils_missing(r):
+                    return
+                raise AssertionError(
+                    f"export -o 失败: {(r.stdout + r.stderr)[-400:]}")
+            if not out.exists() or out.stat().st_size == 0:
+                raise AssertionError("export -o 没有产出 UAB 文件")
+
+            # 若环境提供 objcopy/tar，给 UAB 追加 linglong.bundle.sign 段：
+            # 让后续导入往返同时验证“含签名数据段的 UAB 可导入且不落盘 .elfsign”。
+            import_source = out
+            check_elfsign = False
+            if shutil.which("objcopy") and shutil.which("tar"):
+                sign_payload = workdir / "sign-payload"
+                sign_payload.mkdir()
+                (sign_payload / "hello").write_text("Hello, Sign!")
+                sign_tar = workdir / "sign.tar"
+                r = self._run_cmd(
+                    ["tar", "-cf", str(sign_tar), "-C", str(sign_payload), "."],
+                    check=False)
+                if r.returncode != 0:
+                    raise AssertionError(
+                        f"构造签名数据段失败: {(r.stdout + r.stderr)[-300:]}")
+                signed_uab = workdir / "probe-signed.uab"
+                r = self._run_cmd(
+                    ["objcopy", "--add-section",
+                     f"linglong.bundle.sign={sign_tar}",
+                     str(out), str(signed_uab)],
+                    check=False)
+                if r.returncode != 0:
+                    raise AssertionError(
+                        f"给 UAB 追加签名数据段失败: "
+                        f"{(r.stdout + r.stderr)[-300:]}")
+                import_source = signed_uab
+                check_elfsign = True
+            else:
+                print("  [提示] 缺少 objcopy 或 tar，跳过 .elfsign 不存在断言")
+
+            # 改成错误后缀和去掉后缀，验证 import 只按内容识别格式
+            wrong_ext = workdir / "probe.bin"
+            no_ext = workdir / "probe"
+            shutil.copyfile(import_source, wrong_ext)
+            shutil.copyfile(import_source, no_ext)
+
+            # 无参数调用 import：非 0 且提示缺少 FILE
+            r = self._ll_builder("import", timeout=300, check=False)
+            combined = (r.stdout or "") + (r.stderr or "")
+            if r.returncode == 0 or "FILE" not in combined:
+                raise AssertionError(
+                    f"ll-builder import 缺参未提示 FILE: "
+                    f"rc={r.returncode} {combined[-300:]}")
+
+            # 先移除构建仓库里的产物，再验证 import <file> 能恢复
+            self._ll_builder("remove", self._builder_ref(app_id),
+                             cwd=str(workdir), timeout=600, check=False)
+
+            r = self._ll_builder("import", str(wrong_ext), timeout=900,
+                                 check=False)
+            if r.returncode != 0:
+                raise AssertionError(
+                    f"import 错误后缀 UAB 失败: {(r.stdout + r.stderr)[-400:]}")
+
+            r = self._ll_builder("list", timeout=300, check=False)
+            if r.returncode != 0 or app_id not in (r.stdout or ""):
+                raise AssertionError(
+                    f"import UAB 后 list 未包含 {app_id}: "
+                    f"{(r.stdout + r.stderr)[-300:]}")
+
+            # 重复导入必须拒绝，并提示先 ll-builder remove；这里用无后缀副本，
+            # 同时验证无后缀内容仍被识别为 UAB。
+            r = self._ll_builder("import", str(no_ext), timeout=900,
+                                 check=False)
+            combined = (r.stdout or "") + (r.stderr or "")
+            if r.returncode == 0 or "ll-builder remove" not in combined:
+                raise AssertionError(
+                    f"重复 import 无后缀 UAB 未被拒绝: "
+                    f"rc={r.returncode} {combined[-300:]}")
+
+            # 用 export --layer 校验导入的 layer 可用于后续导出
+            r = self._ll_builder("export", "--layer", cwd=str(workdir),
+                                 timeout=1800, check=False)
+            if r.returncode != 0:
+                raise AssertionError(
+                    f"import UAB 后 export --layer 失败: "
+                    f"{(r.stdout + r.stderr)[-300:]}")
+            layers = sorted(workdir.glob("*_binary.layer"))
+            if not layers:
+                raise AssertionError(
+                    "import UAB 后 export --layer 没有产出 .layer 文件")
+
+            # extract 导出后的 layer，确认内容仍在且未写入 .elfsign
+            layer_extracted = workdir / "layer-extracted"
+            r = self._ll_builder("extract", str(layers[0]),
+                                 str(layer_extracted), timeout=900,
+                                 check=False)
+            if r.returncode != 0:
+                raise AssertionError(
+                    f"extract 导出后的 layer 失败: "
+                    f"{(r.stdout + r.stderr)[-300:]}")
+            if not (layer_extracted / "files" / "bin" / "probe").exists():
+                raise AssertionError(
+                    "extract 后缺少 files/bin/probe，layer 内容未导入")
+            elfsign_dir = (
+                layer_extracted / "entries" / "share"
+                / "deepin-elf-verify" / ".elfsign"
+            )
+            if check_elfsign and elfsign_dir.exists():
+                raise AssertionError("导入 UAB 后 .elfsign 被写入 layer")
         finally:
             self._ll_builder("remove", self._builder_ref(app_id), cwd=str(workdir),
                              timeout=600, check=False)

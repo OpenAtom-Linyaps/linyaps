@@ -12,19 +12,29 @@
 #include "linglong/builder/builder_directory.h"
 #include "linglong/builder/linglong_builder.h"
 #include "linglong/builder/source_cache.h"
+#include "linglong/common/uab_signature.h"
+#include "linglong/package/elf_handler.h"
+#include "linglong/package/layer_packager.h"
 #include "linglong/utils/cmd.h"
 #include "linglong/utils/env.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/file.h"
 
+#include <QCryptographicHash>
+#include <QFile>
+
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1216,7 +1226,7 @@ TEST(LinglongBuilder, ImportLayerRejectsMissingPath)
     auto repo = std::move(*created);
 
     auto result =
-      linglong::builder::Builder::importLayer(*repo, workingDir.path() / "does-not-exist");
+      linglong::builder::Builder::importFromFile(*repo, workingDir.path() / "does-not-exist");
     EXPECT_FALSE(result);
 }
 
@@ -1240,7 +1250,7 @@ TEST(LinglongBuilder, ImportLayerRejectsDirectoryWithoutInfo)
     ASSERT_TRUE(std::filesystem::create_directories(layerDir / "files"));
     std::ofstream(layerDir / "files" / "payload") << "content";
 
-    auto result = linglong::builder::Builder::importLayer(*repo, layerDir);
+    auto result = linglong::builder::Builder::importFromFile(*repo, layerDir);
     EXPECT_FALSE(result);
 }
 
@@ -1274,7 +1284,7 @@ TEST(LinglongBuilder, ImportLayerImportsValidDirectory)
     };
     std::ofstream(layerDir / "info.json") << nlohmann::json(info).dump();
 
-    auto result = linglong::builder::Builder::importLayer(*repo, layerDir);
+    auto result = linglong::builder::Builder::importFromFile(*repo, layerDir);
     ASSERT_TRUE(result) << result.error().message();
 
     auto ref = linglong::package::Reference::parse("main:org.example.imported/1.0.0/x86_64");
@@ -1282,6 +1292,630 @@ TEST(LinglongBuilder, ImportLayerImportsValidDirectory)
     auto resolved = repo->getLayerDir(*ref, "binary");
     ASSERT_TRUE(resolved.has_value()) << resolved.error().message();
 }
+
+namespace {
+
+using namespace linglong;
+
+api::types::v1::PackageInfoV2 makeUabLayerInfo(const std::string &module,
+                                               const std::string &id = "org.example.uabimport",
+                                               const std::string &version = "1.0.0.0")
+{
+    return api::types::v1::PackageInfoV2{
+        .arch = std::vector<std::string>{ "x86_64" },
+        .channel = "main",
+        .id = id,
+        .kind = "app",
+        .packageInfoV2Module = module,
+        .version = version,
+    };
+}
+
+void writeUabLayerDir(const std::filesystem::path &bundleDir,
+                      const api::types::v1::PackageInfoV2 &info,
+                      const std::string &payload)
+{
+    auto layerDir = bundleDir / "layers" / info.id / info.packageInfoV2Module;
+    std::filesystem::create_directories(layerDir / "files");
+    std::ofstream{ layerDir / "files" / "payload" } << payload;
+    std::ofstream{ layerDir / "info.json" } << nlohmann::json(info).dump();
+}
+
+std::string sha256OfFile(const std::filesystem::path &path)
+{
+    QFile file{ QString::fromStdString(path.string()) };
+    if (!file.open(QIODevice::ReadOnly | QIODevice::ExistingOnly)) {
+        return {};
+    }
+
+    QCryptographicHash cryptor{ QCryptographicHash::Sha256 };
+    if (!cryptor.addData(&file)) {
+        return {};
+    }
+    return cryptor.result().toHex().toStdString();
+}
+
+api::types::v1::UabMetaInfo makeUabMeta(const std::vector<api::types::v1::UabLayer> &layers)
+{
+    api::types::v1::UabMetaInfo meta;
+    meta.uuid = "00000000-0000-0000-0000-000000000000";
+    meta.version = api::types::v1::Version::The1;
+    meta.sections.bundle = "linglong.bundle";
+    meta.layers = layers;
+    return meta;
+}
+
+utils::error::Result<void> buildTestUab(const std::filesystem::path &output,
+                                        const std::filesystem::path &workDir,
+                                        const std::filesystem::path &bundleDir,
+                                        const api::types::v1::UabMetaInfo &metaInput)
+{
+    LINGLONG_TRACE("build test uab");
+
+    const auto suffix = output.filename().string();
+    const auto bundleImage = workDir / ("bundle-" + suffix + ".erofs");
+    auto mkfs = utils::Cmd("mkfs.erofs").exec({ bundleImage.string(), bundleDir.string() });
+    if (!mkfs) {
+        return LINGLONG_ERR(mkfs);
+    }
+
+    auto meta = metaInput;
+    meta.digest = sha256OfFile(bundleImage);
+
+    const auto metaFile = workDir / ("meta-" + suffix + ".json");
+    std::ofstream{ metaFile } << nlohmann::json(meta).dump();
+
+    std::filesystem::copy_file("/proc/self/exe",
+                               output,
+                               std::filesystem::copy_options::overwrite_existing);
+    auto elf = package::ElfHandler::create(output);
+    if (!elf) {
+        return LINGLONG_ERR(elf);
+    }
+    if (auto ret = (*elf)->addSection("linglong.bundle", bundleImage); !ret) {
+        return LINGLONG_ERR(ret);
+    }
+    if (auto ret = (*elf)->addSection("linglong.meta", metaFile); !ret) {
+        return LINGLONG_ERR(ret);
+    }
+
+    const auto metaDigest = sha256OfFile(metaFile);
+    if (auto ret = (*elf)->writeSectionData(std::string{ common::uab::signatureSection },
+                                            common::uab::digestOffset,
+                                            metaDigest.data(),
+                                            metaDigest.size());
+        !ret) {
+        return LINGLONG_ERR(ret);
+    }
+
+    return LINGLONG_OK;
+}
+
+std::unique_ptr<linglong::repo::OSTreeRepo> createUabTestRepo(const std::filesystem::path &repoRoot)
+{
+    std::filesystem::create_directories(repoRoot);
+    auto created = linglong::repo::OSTreeRepo::loadOrCreate(
+      repoRoot,
+      linglong::api::types::v1::RepoConfigV2{
+        .defaultRepo = "stable",
+        .repos = { linglong::api::types::v1::Repo{ .name = "stable",
+                                                   .url = "file:///nonexistent" } },
+        .version = 2,
+      });
+    if (!created) {
+        throw std::runtime_error(created.error().message());
+    }
+    return std::move(*created);
+}
+
+std::string uabUnpackSkipReason()
+{
+    static const std::string reason = []() -> std::string {
+        if (!utils::Cmd("erofsfuse").exists()) {
+            return utils::Cmd("fsck.erofs").exists()
+              ? std::string{}
+              : std::string{ "erofsfuse and fsck.erofs are not available" };
+        }
+        if (!std::filesystem::exists("/dev/fuse")) {
+            return "fuse device is not available";
+        }
+
+        TempDir probeDir("linglong-uab-fuse-probe-");
+        const auto sourceDir = probeDir.path() / "source";
+        const auto image = probeDir.path() / "probe.erofs";
+        const auto mountPoint = probeDir.path() / "mnt";
+        std::filesystem::create_directories(sourceDir);
+        std::filesystem::create_directories(mountPoint);
+        std::ofstream{ sourceDir / "probe" } << "probe";
+
+        auto imageCreated = utils::Cmd("mkfs.erofs").exec({ image.string(), sourceDir.string() });
+        if (!imageCreated) {
+            return "mkfs.erofs is not available";
+        }
+
+        auto mounted = utils::Cmd("erofsfuse").exec({ image.string(), mountPoint.string() });
+        if (!mounted) {
+            return "fuse mounts are not permitted";
+        }
+
+        // erofsfuse daemonizes and exits successfully even when the mount itself fails.
+        bool mountReady = false;
+        for (int attempt = 0; !mountReady && attempt < 20; ++attempt) {
+            mountReady = std::filesystem::exists(mountPoint / "probe");
+            if (!mountReady) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        }
+
+        if (!utils::Cmd("fusermount3").exec({ "-z", "-u", mountPoint.string() })) {
+            utils::Cmd("fusermount").exec({ "-z", "-u", mountPoint.string() });
+        }
+
+        return mountReady ? std::string{} : std::string{ "fuse mount did not become readable" };
+    }();
+    return reason;
+}
+
+std::size_t localLayerCount(const linglong::repo::OSTreeRepo &repo)
+{
+    return repo.queryLayers(linglong::repo::LayerQuery::all()).size();
+}
+
+TEST(LinglongBuilder, ImportUABRejectsMissingPath)
+{
+    TempDir workingDir;
+    auto repo = createUabTestRepo(workingDir.path() / "repo");
+
+    auto missing =
+      linglong::builder::Builder::importFromFile(*repo, workingDir.path() / "does-not-exist.uab");
+    EXPECT_FALSE(missing);
+
+    const auto nonElf = workingDir.path() / "not-elf.uab";
+    std::ofstream{ nonElf } << "not an elf file";
+    auto invalid = linglong::builder::Builder::importFromFile(*repo, nonElf);
+    ASSERT_FALSE(invalid);
+    EXPECT_THAT(invalid.error().message(), ::testing::HasSubstr("unsupported file format"));
+
+    EXPECT_EQ(localLayerCount(*repo), 0U);
+}
+
+TEST(LinglongBuilder, ImportUABRejectsMalformedUab)
+{
+    TempDir workingDir;
+    auto repo = createUabTestRepo(workingDir.path() / "repo");
+
+    for (const auto *name : { "plain.uab", "plain.layer" }) {
+        const auto plainElf = workingDir.path() / name;
+        std::filesystem::copy_file("/proc/self/exe", plainElf);
+
+        auto result = linglong::builder::Builder::importFromFile(*repo, plainElf);
+        ASSERT_FALSE(result) << name;
+        EXPECT_THAT(result.error().message(), ::testing::HasSubstr("not a valid distribution UAB"))
+          << name;
+        EXPECT_EQ(localLayerCount(*repo), 0U) << name;
+    }
+}
+
+TEST(LinglongBuilder, ImportUABRejectsTamperedMetaOrBundle)
+{
+    TempDir workingDir;
+    auto binary = makeUabLayerInfo("binary");
+    const auto bundleDir = workingDir.path() / "bundle";
+    writeUabLayerDir(bundleDir, binary, "binary-payload");
+    auto meta = makeUabMeta({ api::types::v1::UabLayer{ .info = binary, .minified = false } });
+
+    const auto validUab = workingDir.path() / "valid.uab";
+    auto built = buildTestUab(validUab, workingDir.path(), bundleDir, meta);
+    ASSERT_TRUE(built) << built.error().message();
+
+    auto repo = createUabTestRepo(workingDir.path() / "repo");
+    auto expectRejected = [&](const std::string &name,
+                              const std::string &section,
+                              std::size_t offset,
+                              const std::string &bytes) {
+        const auto tampered = workingDir.path() / name;
+        std::filesystem::copy_file(validUab,
+                                   tampered,
+                                   std::filesystem::copy_options::overwrite_existing);
+        auto elf = package::ElfHandler::create(tampered);
+        ASSERT_TRUE(elf.has_value()) << elf.error().message();
+        auto written = (*elf)->writeSectionData(section, offset, bytes.data(), bytes.size());
+        ASSERT_TRUE(written) << written.error().message();
+
+        auto result = linglong::builder::Builder::importFromFile(*repo, tampered);
+        ASSERT_FALSE(result) << name;
+        EXPECT_THAT(result.error().message(), ::testing::HasSubstr("failed to verify uab file"))
+          << name;
+        EXPECT_EQ(localLayerCount(*repo), 0U) << name;
+    };
+
+    expectRejected("tampered-meta", "linglong.meta", 0, "!");
+    expectRejected("tampered-bundle.layer", "linglong.bundle", 0, "!");
+    expectRejected("tampered-signature.uab",
+                   std::string{ common::uab::signatureSection },
+                   common::uab::digestOffset,
+                   std::string(common::uab::digestSize, '0'));
+}
+
+TEST(LinglongBuilder, ImportUABRejectsExecutableUabx)
+{
+    TempDir workingDir;
+    auto binary = makeUabLayerInfo("binary");
+    const auto bundleDir = workingDir.path() / "bundle";
+    writeUabLayerDir(bundleDir, binary, "binary-payload");
+    auto meta = makeUabMeta({ api::types::v1::UabLayer{ .info = binary, .minified = false } });
+    meta.onlyApp = true;
+
+    const auto uab = workingDir.path() / "exec";
+    auto built = buildTestUab(uab, workingDir.path(), bundleDir, meta);
+    ASSERT_TRUE(built) << built.error().message();
+
+    auto repo = createUabTestRepo(workingDir.path() / "repo");
+    auto result = linglong::builder::Builder::importFromFile(*repo, uab);
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("UABX"));
+    EXPECT_EQ(localLayerCount(*repo), 0U);
+}
+
+TEST(LinglongBuilder, ImportUABRejectsInvalidLayerMetadata)
+{
+    TempDir workingDir;
+    auto repo = createUabTestRepo(workingDir.path() / "repo");
+
+    auto expectRejected =
+      [&](const std::string &name,
+          const std::vector<api::types::v1::UabLayer> &layers,
+          const std::function<void(const std::filesystem::path &)> &mutate = {}) {
+          const auto bundleDir = workingDir.path() / ("bundle-" + name);
+          if (layers.empty()) {
+              std::filesystem::create_directories(bundleDir);
+              std::ofstream{ bundleDir / "placeholder" } << "placeholder";
+          } else {
+              for (const auto &layer : layers) {
+                  writeUabLayerDir(bundleDir,
+                                   layer.info,
+                                   layer.info.packageInfoV2Module + "-payload");
+              }
+          }
+          if (mutate) {
+              mutate(bundleDir);
+          }
+
+          auto meta = makeUabMeta(layers);
+          const auto uab = workingDir.path() / name;
+          auto built = buildTestUab(uab, workingDir.path(), bundleDir, meta);
+          ASSERT_TRUE(built) << name << ": " << built.error().message();
+
+          auto result = linglong::builder::Builder::importFromFile(*repo, uab);
+          EXPECT_FALSE(result) << name;
+          EXPECT_EQ(localLayerCount(*repo), 0U) << name;
+      };
+
+    auto layer = [](const api::types::v1::PackageInfoV2 &info, bool minified = false) {
+        return api::types::v1::UabLayer{ .info = info, .minified = minified };
+    };
+
+    expectRejected("empty-layers", {});
+
+    {
+        auto info = makeUabLayerInfo("binary");
+        expectRejected("minified", { layer(info, true) });
+    }
+
+    {
+        auto binary = makeUabLayerInfo("binary");
+        auto other = makeUabLayerInfo("develop", "org.example.other");
+        expectRejected("cross-id", { layer(binary), layer(other) });
+    }
+
+    {
+        auto binary = makeUabLayerInfo("binary");
+        auto other = makeUabLayerInfo("develop");
+        other.version = "1.0.0.1";
+        expectRejected("cross-version", { layer(binary), layer(other) });
+    }
+
+    {
+        auto binary = makeUabLayerInfo("binary");
+        auto other = makeUabLayerInfo("develop");
+        other.channel = "stable";
+        expectRejected("cross-channel", { layer(binary), layer(other) });
+    }
+
+    {
+        auto binary = makeUabLayerInfo("binary");
+        auto other = makeUabLayerInfo("develop");
+        other.arch = { "arm64" };
+        expectRejected("cross-arch", { layer(binary), layer(other) });
+    }
+
+    {
+        auto binary = makeUabLayerInfo("binary");
+        auto other = makeUabLayerInfo("develop");
+        other.kind = "runtime";
+        expectRejected("cross-kind", { layer(binary), layer(other) });
+    }
+
+    {
+        auto binary = makeUabLayerInfo("binary");
+        auto duplicate = makeUabLayerInfo("binary");
+        expectRejected("duplicate-module", { layer(binary), layer(duplicate) });
+    }
+
+    {
+        auto binary = makeUabLayerInfo("binary");
+        auto other = makeUabLayerInfo("runtime");
+        expectRejected("binary-and-runtime", { layer(binary), layer(other) });
+    }
+
+    {
+        auto info = makeUabLayerInfo("binary", "invalidid");
+        expectRejected("invalid-id", { layer(info) });
+    }
+
+    {
+        auto info = makeUabLayerInfo("bad/module");
+        expectRejected("invalid-module", { layer(info) });
+    }
+
+    {
+        auto info = makeUabLayerInfo("binary");
+        info.kind.clear();
+        expectRejected("empty-kind", { layer(info) });
+    }
+
+    {
+        auto info = makeUabLayerInfo("binary");
+        info.arch = { "x86_64", "arm64" };
+        expectRejected("multiple-arch", { layer(info) });
+    }
+
+    {
+        auto info = makeUabLayerInfo("binary");
+        info.arch.clear();
+        expectRejected("empty-arch", { layer(info) });
+    }
+
+    {
+        auto info = makeUabLayerInfo("binary");
+        expectRejected("missing-layer-dir",
+                       { layer(info) },
+                       [&](const std::filesystem::path &bundleDir) {
+                           std::filesystem::remove_all(bundleDir / "layers" / info.id
+                                                       / info.packageInfoV2Module);
+                           std::ofstream{ bundleDir / "placeholder" } << "placeholder";
+                       });
+    }
+}
+
+TEST(LinglongBuilder, ImportUABRejectsOuterInnerMetadataMismatch)
+{
+    if (const auto reason = uabUnpackSkipReason(); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+
+    TempDir workingDir;
+    auto outer = makeUabLayerInfo("binary");
+    auto inner = outer;
+    inner.version = "1.0.0.1";
+
+    const auto bundleDir = workingDir.path() / "bundle";
+    writeUabLayerDir(bundleDir, inner, "binary-payload");
+    auto meta = makeUabMeta({ api::types::v1::UabLayer{ .info = outer, .minified = false } });
+
+    const auto uab = workingDir.path() / "mismatch.layer";
+    auto built = buildTestUab(uab, workingDir.path(), bundleDir, meta);
+    ASSERT_TRUE(built) << built.error().message();
+
+    auto repo = createUabTestRepo(workingDir.path() / "repo");
+    auto result = linglong::builder::Builder::importFromFile(*repo, uab);
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("metadata"));
+    EXPECT_EQ(localLayerCount(*repo), 0U);
+}
+
+TEST(LinglongBuilder, ImportUABImportsAllDistributionLayers)
+{
+    if (const auto reason = uabUnpackSkipReason(); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+
+    TempDir workingDir;
+    auto binary = makeUabLayerInfo("binary");
+    auto develop = makeUabLayerInfo("develop");
+
+    const auto bundleDir = workingDir.path() / "bundle";
+    writeUabLayerDir(bundleDir, binary, "binary-payload");
+    writeUabLayerDir(bundleDir, develop, "develop-payload");
+    auto meta = makeUabMeta({
+      api::types::v1::UabLayer{ .info = binary, .minified = false },
+      api::types::v1::UabLayer{ .info = develop, .minified = false },
+    });
+
+    const auto uab = workingDir.path() / "distribution.bin";
+    auto built = buildTestUab(uab, workingDir.path(), bundleDir, meta);
+    ASSERT_TRUE(built) << built.error().message();
+
+    auto repo = createUabTestRepo(workingDir.path() / "repo");
+    auto result = linglong::builder::Builder::importFromFile(*repo, uab);
+    ASSERT_TRUE(result) << result.error().message();
+
+    auto ref = linglong::package::Reference::parse("main:org.example.uabimport/1.0.0.0/x86_64");
+    ASSERT_TRUE(ref.has_value());
+    auto binaryDir = repo->getLayerDir(*ref, "binary");
+    ASSERT_TRUE(binaryDir.has_value()) << binaryDir.error().message();
+    EXPECT_TRUE(std::filesystem::exists(binaryDir->path() / "files" / "payload"));
+    auto developDir = repo->getLayerDir(*ref, "develop");
+    ASSERT_TRUE(developDir.has_value()) << developDir.error().message();
+    EXPECT_TRUE(std::filesystem::exists(developDir->path() / "files" / "payload"));
+
+    auto items = repo->queryLayers(linglong::repo::LayerQuery::available().reference(*ref));
+    EXPECT_EQ(items.size(), 2U);
+}
+
+TEST(LinglongBuilder, ImportUABRejectsExistingRefModule)
+{
+    TempDir workingDir;
+    auto repo = createUabTestRepo(workingDir.path() / "repo");
+
+    auto binary = makeUabLayerInfo("binary");
+    const auto binaryLayer = workingDir.path() / "existing-binary";
+    std::filesystem::create_directories(binaryLayer / "files");
+    std::ofstream{ binaryLayer / "files" / "payload" } << "existing";
+    std::ofstream{ binaryLayer / "info.json" } << nlohmann::json(binary).dump();
+    auto imported = linglong::builder::Builder::importFromFile(*repo, binaryLayer);
+    ASSERT_TRUE(imported) << imported.error().message();
+
+    auto ref = linglong::package::Reference::parse("main:org.example.uabimport/1.0.0.0/x86_64");
+    ASSERT_TRUE(ref.has_value());
+    auto before =
+      repo->queryLayers(linglong::repo::LayerQuery::available().reference(*ref).module("binary"));
+    ASSERT_EQ(before.size(), 1U);
+
+    auto develop = makeUabLayerInfo("develop");
+    const auto bundleDir = workingDir.path() / "bundle";
+    writeUabLayerDir(bundleDir, binary, "binary-payload");
+    writeUabLayerDir(bundleDir, develop, "develop-payload");
+    auto meta = makeUabMeta({
+      api::types::v1::UabLayer{ .info = binary, .minified = false },
+      api::types::v1::UabLayer{ .info = develop, .minified = false },
+    });
+
+    const auto uab = workingDir.path() / "existing.uab";
+    auto built = buildTestUab(uab, workingDir.path(), bundleDir, meta);
+    ASSERT_TRUE(built) << built.error().message();
+
+    auto result = linglong::builder::Builder::importFromFile(*repo, uab);
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("ll-builder remove"));
+
+    EXPECT_FALSE(repo->getLayerDir(*ref, "develop").has_value());
+
+    auto after =
+      repo->queryLayers(linglong::repo::LayerQuery::available().reference(*ref).module("binary"));
+    ASSERT_EQ(after.size(), 1U);
+    EXPECT_EQ(after.front().commit, before.front().commit);
+    EXPECT_EQ(localLayerCount(*repo), 1U);
+}
+
+TEST(LinglongBuilder, ImportUABRollsBackOnMidImportFailure)
+{
+    if (const auto reason = uabUnpackSkipReason(); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+
+    TempDir workingDir;
+    auto binary = makeUabLayerInfo("binary");
+    auto develop = makeUabLayerInfo("develop");
+    auto innerDevelop = develop;
+    innerDevelop.version = "1.0.0.1";
+
+    const auto bundleDir = workingDir.path() / "bundle";
+    writeUabLayerDir(bundleDir, binary, "binary-payload");
+    writeUabLayerDir(bundleDir, innerDevelop, "develop-payload");
+    auto meta = makeUabMeta({
+      api::types::v1::UabLayer{ .info = binary, .minified = false },
+      api::types::v1::UabLayer{ .info = develop, .minified = false },
+    });
+
+    const auto uab = workingDir.path() / "rollback.uab";
+    auto built = buildTestUab(uab, workingDir.path(), bundleDir, meta);
+    ASSERT_TRUE(built) << built.error().message();
+
+    auto repo = createUabTestRepo(workingDir.path() / "repo");
+    auto result = linglong::builder::Builder::importFromFile(*repo, uab);
+    ASSERT_FALSE(result);
+
+    auto ref = linglong::package::Reference::parse("main:org.example.uabimport/1.0.0.0/x86_64");
+    ASSERT_TRUE(ref.has_value());
+    EXPECT_FALSE(repo->getLayerDir(*ref, "binary").has_value());
+    EXPECT_FALSE(repo->getLayerDir(*ref, "develop").has_value());
+    EXPECT_EQ(localLayerCount(*repo), 0U);
+}
+
+TEST(LinglongBuilder, ImportUABIgnoresSignData)
+{
+    if (const auto reason = uabUnpackSkipReason(); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+
+    TempDir workingDir;
+    auto binary = makeUabLayerInfo("binary");
+    const auto bundleDir = workingDir.path() / "bundle";
+    writeUabLayerDir(bundleDir, binary, "binary-payload");
+    auto meta = makeUabMeta({ api::types::v1::UabLayer{ .info = binary, .minified = false } });
+
+    const auto uab = workingDir.path() / "signed";
+    auto built = buildTestUab(uab, workingDir.path(), bundleDir, meta);
+    ASSERT_TRUE(built) << built.error().message();
+
+    const auto signSource = workingDir.path() / "sign-source";
+    std::filesystem::create_directories(signSource);
+    std::ofstream{ signSource / "hello" } << "Hello, Sign!";
+    const auto signTar = workingDir.path() / "sign.tar";
+    auto tar =
+      linglong::utils::Cmd("tar").exec({ "-cf", signTar.string(), "-C", signSource.string(), "." });
+    ASSERT_TRUE(tar) << tar.error().message();
+
+    auto elf = package::ElfHandler::create(uab);
+    ASSERT_TRUE(elf.has_value()) << elf.error().message();
+    auto added = (*elf)->addSection("linglong.bundle.sign", signTar);
+    ASSERT_TRUE(added) << added.error().message();
+
+    auto repo = createUabTestRepo(workingDir.path() / "repo");
+    auto result = linglong::builder::Builder::importFromFile(*repo, uab);
+    ASSERT_TRUE(result) << result.error().message();
+
+    auto ref = linglong::package::Reference::parse("main:org.example.uabimport/1.0.0.0/x86_64");
+    ASSERT_TRUE(ref.has_value());
+    auto layerDir = repo->getLayerDir(*ref, "binary");
+    ASSERT_TRUE(layerDir.has_value()) << layerDir.error().message();
+    EXPECT_TRUE(std::filesystem::exists(layerDir->path() / "files" / "payload"));
+    EXPECT_FALSE(std::filesystem::exists(layerDir->path() / "entries" / "share"
+                                         / "deepin-elf-verify" / ".elfsign"));
+    EXPECT_EQ(localLayerCount(*repo), 1U);
+}
+
+TEST(LinglongBuilder, ImportKeepsLayerContentRegardlessOfExtension)
+{
+    if (const auto reason = uabUnpackSkipReason(); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+
+    TempDir workingDir;
+    const auto sourceDir = workingDir.path() / "layer-source";
+    ASSERT_TRUE(std::filesystem::create_directories(sourceDir / "files"));
+    std::ofstream{ sourceDir / "files" / "payload" } << "layer-content-payload";
+    const auto info = makeUabLayerInfo("binary", "org.example.layercontent", "1.0.0.0");
+    std::ofstream{ sourceDir / "info.json" } << nlohmann::json(info).dump();
+
+    package::LayerPackager packager;
+    packager.setCompressor("lz4");
+    const auto packed = workingDir.path() / "packed.layer";
+    auto packedFile =
+      packager.pack(package::LayerDir(sourceDir), QString::fromStdString(packed.string()));
+    ASSERT_TRUE(packedFile) << packedFile.error().message();
+
+    for (const auto *name : { "layer-content.uab", "layer-content" }) {
+        const auto copied = workingDir.path() / name;
+        std::filesystem::copy_file(packed,
+                                   copied,
+                                   std::filesystem::copy_options::overwrite_existing);
+
+        auto repo = createUabTestRepo(workingDir.path() / ("repo-" + std::string{ name }));
+        auto result = linglong::builder::Builder::importFromFile(*repo, copied);
+        ASSERT_TRUE(result) << name << ": " << result.error().message();
+
+        auto ref =
+          linglong::package::Reference::parse("main:org.example.layercontent/1.0.0.0/x86_64");
+        ASSERT_TRUE(ref.has_value());
+        auto layerDir = repo->getLayerDir(*ref, "binary");
+        ASSERT_TRUE(layerDir.has_value()) << layerDir.error().message();
+        EXPECT_TRUE(std::filesystem::exists(layerDir->path() / "files" / "payload")) << name;
+    }
+}
+
+} // namespace
 
 TEST(LinglongBuilder, ProcessProjectLockGenerateAndUpdateFetchGitSourceAndRecordLocalBase)
 {
@@ -1313,7 +1947,7 @@ TEST(LinglongBuilder, ProcessProjectLockGenerateAndUpdateFetchGitSourceAndRecord
         .version = "1.0.0",
     };
     std::ofstream(baseDir / "info.json") << nlohmann::json(baseInfo).dump();
-    auto imported = linglong::builder::Builder::importLayer(*repo, baseDir);
+    auto imported = linglong::builder::Builder::importFromFile(*repo, baseDir);
     ASSERT_TRUE(imported) << imported.error().message();
 
     const auto sourceDir = workingDir.path() / "source";

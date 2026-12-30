@@ -56,4 +56,5 @@ complete -c ll-builder -f -n "__fish_seen_subcommand_from repo; and __fish_seen_
 complete -c ll-builder -f -n "__fish_seen_subcommand_from repo; and __fish_seen_subcommand_from enable-mirror" -l region
 
 # 10. File completions for specific commands
-complete -c ll-builder -f -n "__fish_seen_subcommand_from import extract" -a "(__ll_builder_get_layer_files)"
+# `import` accepts layer or distribution UAB files; rely on default file completion.
+complete -c ll-builder -f -n "__fish_seen_subcommand_from extract" -a "(__ll_builder_get_layer_files)"

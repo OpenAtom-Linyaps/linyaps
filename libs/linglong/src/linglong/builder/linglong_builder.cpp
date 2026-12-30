@@ -18,8 +18,10 @@
 #include "linglong/package/architecture.h"
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/package/layer_dir.h"
+#include "linglong/package/layer_file.h"
 #include "linglong/package/layer_packager.h"
 #include "linglong/package/reference.h"
+#include "linglong/package/uab_file.h"
 #include "linglong/package/uab_packager.h"
 #include "linglong/repo/config.h"
 #include "linglong/repo/layer_utils.h"
@@ -36,7 +38,9 @@
 #include "linglong/utils/xdp.h"
 #include "ocppi/runtime/RunOption.hpp"
 #include "project_lock.h"
+#include "project_validation.h"
 
+#include <elf.h>
 #include <fmt/ranges.h>
 #include <nlohmann/json.hpp>
 #include <uuid.h>
@@ -46,7 +50,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -2285,10 +2291,177 @@ linglong::utils::error::Result<void> Builder::push(const std::string &module,
     return repo.pushToRemote(remoteName, remoteUrl, *ref, module);
 }
 
-utils::error::Result<void> Builder::importLayer(repo::OSTreeRepo &ostree,
-                                                const std::filesystem::path &path)
+namespace {
+
+utils::error::Result<void> importDistributionUAB(repo::OSTreeRepo &ostree,
+                                                 const std::filesystem::path &path)
 {
-    LINGLONG_TRACE("import layer");
+    LINGLONG_TRACE("import distribution uab");
+
+    // The UABFile destructor unmounts the bundle, so it must be destroyed before the
+    // temporary directory is removed.
+    auto tempDir = utils::TemporaryDirectory::create("linglong-import-uab-");
+    if (!tempDir) {
+        return LINGLONG_ERR(tempDir);
+    }
+
+    auto uabFile = package::UABFile::loadFromFile(path);
+    if (!uabFile) {
+        return LINGLONG_ERR(fmt::format("failed to load distribution UAB file {}", path.string()),
+                            uabFile);
+    }
+
+    auto verifyRet = (*uabFile)->verify();
+    if (!verifyRet) {
+        return LINGLONG_ERR(fmt::format("file is not a valid distribution UAB: {}", path.string()),
+                            verifyRet);
+    }
+    if (!*verifyRet) {
+        return LINGLONG_ERR(fmt::format("failed to verify uab file {}", path.string()));
+    }
+
+    auto metaRet = (*uabFile)->getMetaInfo();
+    if (!metaRet) {
+        return LINGLONG_ERR(metaRet);
+    }
+    const auto &meta = metaRet->get();
+
+    if (meta.onlyApp.value_or(false)) {
+        return LINGLONG_ERR("executable UAB (UABX) is not supported by import, only distribution "
+                            "UAB can be imported");
+    }
+
+    if (meta.layers.empty()) {
+        return LINGLONG_ERR("uab contains no layers");
+    }
+
+    const auto &frontInfo = meta.layers.front().info;
+    std::unordered_set<std::string> modules;
+    for (const auto &layer : meta.layers) {
+        const auto &info = layer.info;
+
+        if (layer.minified) {
+            return LINGLONG_ERR(
+              fmt::format("minified layer {} is not supported", info.packageInfoV2Module));
+        }
+
+        if (auto ret = validatePackageId(info.id); !ret) {
+            return LINGLONG_ERR(ret);
+        }
+        if (auto ret = validateModuleName(info.packageInfoV2Module); !ret) {
+            return LINGLONG_ERR(ret);
+        }
+        if (info.kind.empty()) {
+            return LINGLONG_ERR(
+              fmt::format("layer {} has an empty kind", info.packageInfoV2Module));
+        }
+        if (info.arch.size() != 1) {
+            return LINGLONG_ERR(fmt::format("layer {} must target exactly one architecture",
+                                            info.packageInfoV2Module));
+        }
+        if (auto ret = package::Reference::fromPackageInfo(info); !ret) {
+            return LINGLONG_ERR(ret);
+        }
+
+        if (info.id != frontInfo.id || info.channel != frontInfo.channel
+            || info.version != frontInfo.version || info.arch != frontInfo.arch
+            || info.kind != frontInfo.kind) {
+            return LINGLONG_ERR("all layers in a distribution UAB must belong to the same package");
+        }
+
+        if (!modules.emplace(info.packageInfoV2Module).second) {
+            return LINGLONG_ERR(
+              fmt::format("duplicate module {} in uab", info.packageInfoV2Module));
+        }
+    }
+
+    auto ref = package::Reference::fromPackageInfo(frontInfo);
+    if (!ref) {
+        return LINGLONG_ERR(ref);
+    }
+
+    for (const auto &layer : meta.layers) {
+        const auto &info = layer.info;
+        auto existing = ostree.queryLayers(
+          repo::LayerQuery::available().reference(*ref).module(info.packageInfoV2Module));
+        if (!existing.empty()) {
+            return LINGLONG_ERR(fmt::format(
+              "layer {} module {} already exists in build repository, run 'll-builder remove {}' "
+              "first",
+              ref->toString(),
+              info.packageInfoV2Module,
+              ref->toString()));
+        }
+    }
+
+    auto bundleDir = tempDir->path() / "bundle";
+    auto unpackRet = (*uabFile)->unpack(bundleDir);
+    if (!unpackRet) {
+        return LINGLONG_ERR(unpackRet);
+    }
+
+    std::vector<repo::OSTreeRepo::LayerImport> sources;
+    sources.reserve(meta.layers.size());
+    for (const auto &layer : meta.layers) {
+        const auto &info = layer.info;
+        auto layerPath = bundleDir / "layers" / info.id / info.packageInfoV2Module;
+
+        std::error_code ec;
+        if (!std::filesystem::is_directory(layerPath, ec)) {
+            if (ec) {
+                return LINGLONG_ERR(fmt::format("failed to inspect layer directory {}: {}",
+                                                layerPath.string(),
+                                                ec.message()));
+            }
+            return LINGLONG_ERR(
+              fmt::format("layer directory {} doesn't exist", layerPath.string()));
+        }
+
+        package::LayerDir layerDir{ layerPath };
+        auto innerInfoRet = layerDir.info();
+        if (!innerInfoRet) {
+            return LINGLONG_ERR(innerInfoRet);
+        }
+        const auto &innerInfo = *innerInfoRet;
+        if (innerInfo.id != info.id || innerInfo.channel != info.channel
+            || innerInfo.version != info.version || innerInfo.arch != info.arch
+            || innerInfo.kind != info.kind
+            || innerInfo.packageInfoV2Module != info.packageInfoV2Module) {
+            return LINGLONG_ERR(
+              fmt::format("layer {} metadata does not match uab meta", layerPath.string()));
+        }
+
+        // Importing a distribution UAB skips linglong.bundle.sign data, so no signature
+        // overlay is passed to the repository import.
+        sources.push_back({ std::move(layerDir), {} });
+    }
+
+    repo::LayerView view;
+    auto imported = ostree.importLayerDirs(sources, &view, repo::AppVersionPolicy::KeepAll);
+    auto cleanup = ostree.cleanupInactiveLayers(*ref);
+    if (!cleanup) {
+        LogW("failed to clean up inactive layers of {}: {}", ref->toString(), cleanup.error());
+    }
+    if (!imported) {
+        return LINGLONG_ERR(imported);
+    }
+
+    for (const auto &item : view) {
+        LogI("imported layer {} module {} commit {}",
+             item.info.id,
+             item.info.packageInfoV2Module,
+             item.commit);
+    }
+
+    return LINGLONG_OK;
+}
+
+} // namespace
+
+utils::error::Result<void> Builder::importFromFile(repo::OSTreeRepo &ostree,
+                                                   const std::filesystem::path &path)
+{
+    LINGLONG_TRACE("import file");
 
     auto check = [&](const api::types::v1::PackageInfoV2 &info) -> utils::error::Result<void> {
         if (repo::isPrimaryModule(info.packageInfoV2Module)) {
@@ -2340,31 +2513,52 @@ utils::error::Result<void> Builder::importLayer(repo::OSTreeRepo &ostree,
         }
         return import(directory);
     }
-    auto layerFile = package::LayerFile::New(path.c_str());
-    if (!layerFile) {
-        return LINGLONG_ERR(layerFile);
-    }
-    auto meta = (*layerFile)->metaInfo();
-    if (!meta) {
-        return LINGLONG_ERR(meta);
-    }
-    auto info = utils::serialize::parsePackageInfo(meta->info);
-    if (!info) {
-        return LINGLONG_ERR(info);
-    }
-    auto checked = check(*info);
-    if (!checked) {
-        return checked;
+
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        return LINGLONG_ERR(
+          fmt::format("failed to open {}: {}", path.string(), std::strerror(errno)));
     }
 
-    package::LayerPackager pkg;
+    const auto &layerMagic = package::magicNumber();
+    std::vector<char> header(layerMagic.size());
+    file.read(header.data(), static_cast<std::streamsize>(header.size()));
+    const auto headerSize = static_cast<std::size_t>(file.gcount());
 
-    auto layerDir = pkg.unpack(*(*layerFile));
-    if (!layerDir) {
-        return LINGLONG_ERR(layerDir);
+    if (headerSize == static_cast<std::size_t>(layerMagic.size())
+        && std::memcmp(header.data(), layerMagic.constData(), layerMagic.size()) == 0) {
+        auto layerFile = package::LayerFile::New(path.c_str());
+        if (!layerFile) {
+            return LINGLONG_ERR(layerFile);
+        }
+        auto meta = (*layerFile)->metaInfo();
+        if (!meta) {
+            return LINGLONG_ERR(meta);
+        }
+        auto info = utils::serialize::parsePackageInfo(meta->info);
+        if (!info) {
+            return LINGLONG_ERR(info);
+        }
+        auto checked = check(*info);
+        if (!checked) {
+            return checked;
+        }
+
+        package::LayerPackager pkg;
+        auto layerDir = pkg.unpack(*(*layerFile));
+        if (!layerDir) {
+            return LINGLONG_ERR(layerDir);
+        }
+        return import(*layerDir);
     }
 
-    return import(*layerDir);
+    if (headerSize >= SELFMAG && std::memcmp(header.data(), ELFMAG, SELFMAG) == 0) {
+        return importDistributionUAB(ostree, path);
+    }
+
+    return LINGLONG_ERR(fmt::format(
+      "unsupported file format: expected a linyaps layer file or a distribution UAB file: {}",
+      path.string()));
 }
 
 utils::error::Result<void> Builder::run(std::vector<std::string> modules,

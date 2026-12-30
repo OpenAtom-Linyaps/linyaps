@@ -13,6 +13,8 @@
 #include "linglong/common/xdg.h"
 #include "linglong/oci-cfg-generators/container_cfg_builder.h"
 #include "linglong/package/architecture.h"
+#include "linglong/runtime/confinement.h"
+#include "linglong/runtime/resource.h"
 #include "linglong/runtime/run_context.h"
 #include "linglong/utils/log/log.h"
 
@@ -249,20 +251,20 @@ auto RunContainerOptions::getCapabilities() const noexcept -> const std::vector<
     return this->capabilities;
 }
 
-void RunContainerOptions::enableSecurityContext(const std::vector<SecurityContextType> &ctxs)
+void RunContainerOptions::enableConfinedResources(const std::vector<std::string> &names)
 {
-    for (const auto &type : ctxs) {
-        if (std::find(this->securityContexts.begin(), this->securityContexts.end(), type)
-            == this->securityContexts.end()) {
-            this->securityContexts.emplace_back(type);
+    for (const auto &name : names) {
+        if (std::find(this->confinedResourceNames.begin(), this->confinedResourceNames.end(), name)
+            == this->confinedResourceNames.end()) {
+            this->confinedResourceNames.emplace_back(name);
         }
     }
 }
 
-auto RunContainerOptions::getSecurityContexts() const noexcept
-  -> const std::vector<SecurityContextType> &
+auto RunContainerOptions::getConfinedResourceNames() const noexcept
+  -> const std::vector<std::string> &
 {
-    return this->securityContexts;
+    return this->confinedResourceNames;
 }
 
 auto RunContainerOptions::isDevicePassthruEnabled() const noexcept -> bool
@@ -296,8 +298,19 @@ auto RunContainerOptions::shouldUsePrivilegedMode(uid_t uid) const noexcept -> b
 }
 
 ContainerBuilder::ContainerBuilder(ocppi::cli::CLI &cli)
-    : cli(cli)
+    : ContainerBuilder(cli, makeDefaultResourceRegistry())
 {
+}
+
+ContainerBuilder::ContainerBuilder(ocppi::cli::CLI &cli, ResourceRegistry resources)
+    : cli(cli)
+    , resources(std::move(resources))
+{
+}
+
+auto ContainerBuilder::resourceNames() const -> std::vector<std::string>
+{
+    return this->resources.names();
 }
 
 auto ContainerBuilder::bundleSuffixFor(ContainerMode mode) -> std::string
@@ -769,26 +782,29 @@ auto ContainerBuilder::configureRunContainer(PreparedContainer &prepared,
     prepared.cfgBuilder.setCapabilities(std::move(capabilities));
 
     auto &runContext = *prepared.runContext;
-    for (const auto &type : options.getSecurityContexts()) {
-        auto manager = getSecurityContextManager(type);
-        if (!manager) {
-            auto msg = "failed to get security context manager: " + fromType(type);
-            return LINGLONG_ERR(msg.c_str());
+    const SandboxView sandboxView{
+        .appId = runContext.getTargetID(),
+        .containerId = prepared.context->getContainerID(),
+        .bundleDir = prepared.context->getBundleDir(),
+        .hostRuntimeDir = common::xdg::getXDGRuntimeDir(),
+        .containerRuntimeDir = generator::ContainerCfgBuilder::containerRuntimeDir(),
+    };
+
+    for (const auto &name : options.getConfinedResourceNames()) {
+        auto resource = this->resources.resolve(name, runContext);
+        if (!resource) {
+            auto msg = "failed to resolve resource for " + name;
+            return LINGLONG_ERR(msg.c_str(), resource);
         }
 
-        auto securityContext = manager->createSecurityContext(runContext, *prepared.context);
-        if (!securityContext) {
-            auto msg = "failed to create security context: " + fromType(type);
-            return LINGLONG_ERR(msg.c_str());
+        auto confinement = (*resource)->confine(sandboxView);
+        if (!confinement) {
+            auto msg = "failed to confine sandbox with " + name;
+            return LINGLONG_ERR(msg.c_str(), confinement);
         }
 
-        auto res = (*securityContext)->apply(prepared.cfgBuilder);
-        if (!res) {
-            auto msg = "failed to apply security context: " + fromType(type);
-            return LINGLONG_ERR(msg.c_str(), res);
-        }
-
-        prepared.context->addSecurityContext(std::move(*securityContext));
+        detail::applyEdits(prepared.cfgBuilder, (*confinement)->edits());
+        prepared.context->addConfinement(std::move(*confinement));
     }
 
     auto applyRes = runContext.setupCDIDevices(prepared.cfgBuilder, false);

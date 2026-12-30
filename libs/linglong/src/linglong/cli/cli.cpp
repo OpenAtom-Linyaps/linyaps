@@ -1955,7 +1955,7 @@ int Cli::runResolvedContext(runtime::RunContext &runContext,
       common::dir::getContainerCacheDir(targetItem->commit, runContext.getContainerId());
 
     runtime::RunContainerOptions runOptions;
-    runOptions.enableSecurityContext(runtime::getDefaultSecurityContexts());
+    runOptions.enableConfinedResources(this->containerBuilder.resourceNames());
     runOptions.common.containerCachePath = appCache;
     runOptions.lockName = ".lock";
     if (runtimeConfig) {

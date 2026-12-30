@@ -15,6 +15,7 @@
 #include "linglong/api/types/v1/RuntimeConfigure.hpp"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/layer.h"
+#include "linglong/runtime/wayland_resource.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/overlayfs.h"
 
@@ -88,6 +89,11 @@ public:
     [[nodiscard]] const std::string &getContainerId() const noexcept { return containerID; }
 
     [[nodiscard]] const std::string &getTargetID() const noexcept { return targetId; }
+
+    [[nodiscard]] const WaylandEndpointConfig &getWaylandEndpointConfig() const noexcept
+    {
+        return waylandEndpoint;
+    }
 
     [[nodiscard]] const std::optional<ResolvedLayer> &getBaseLayer() const noexcept
     {
@@ -177,6 +183,7 @@ private:
 
     std::string containerID;
     std::map<std::string, std::string> environment;
+    WaylandEndpointConfig waylandEndpoint;
 
     api::types::v1::RunContextConfig contextCfg;
 };

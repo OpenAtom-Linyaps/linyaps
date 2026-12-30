@@ -13,6 +13,7 @@
 #include "ocppi/runtime/config/types/Mount.hpp"
 
 #include <filesystem>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -38,6 +39,10 @@ enum class ANNOTATION {
     BASEDIR,
     LAST_PID,
     WAYLAND_SOCKET,
+};
+
+enum class DirectBinding : std::uint8_t {
+    WaylandDisplay,
 };
 
 class ContainerCfgBuilder
@@ -132,11 +137,18 @@ public:
                                    const std::string &value,
                                    bool overwrite = false) noexcept;
 
+    ContainerCfgBuilder &removeEnv(std::string env) noexcept;
+
     ContainerCfgBuilder &bindHostRoot() noexcept;
     ContainerCfgBuilder &bindHome(std::filesystem::path hostHome) noexcept;
 
     ContainerCfgBuilder &bindXAuthFile(const std::filesystem::path &authFile) noexcept;
     ContainerCfgBuilder &bindWaylandSocket(const std::filesystem::path &socket) noexcept;
+
+    ContainerCfgBuilder &suppressDirectBinding(DirectBinding binding) noexcept;
+    [[nodiscard]] bool suppressesDirectBinding(DirectBinding binding) const noexcept;
+
+    [[nodiscard]] static std::filesystem::path containerRuntimeDir() noexcept;
 
     ContainerCfgBuilder &enablePrivateDir() noexcept;
     ContainerCfgBuilder &mapPrivate(std::string containerPath, bool isDir) noexcept;
@@ -315,6 +327,7 @@ private:
     std::unordered_set<std::string> envForward;
     std::unordered_map<std::string, std::string> environment;
     std::unordered_map<std::string, std::string> envAppend;
+    std::unordered_set<std::string> envRemove;
     std::optional<ocppi::runtime::config::types::Mount> envMount;
 
     // home dir
@@ -334,6 +347,8 @@ private:
     std::optional<std::vector<ocppi::runtime::config::types::Mount>> extensionMount;
     // extra mounts
     std::optional<std::vector<ocppi::runtime::config::types::Mount>> extraMount;
+
+    std::set<DirectBinding> suppressedDirectBindings;
 
     std::optional<std::vector<ocppi::runtime::config::types::Hook>> startContainerHooks;
     std::optional<std::vector<std::pair<std::string, ocppi::runtime::config::types::Hook>>>

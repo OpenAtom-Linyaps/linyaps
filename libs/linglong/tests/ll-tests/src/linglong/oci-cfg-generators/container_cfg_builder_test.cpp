@@ -1906,3 +1906,35 @@ TEST_F(ContainerCfgBuilderTest, ApplyCDIPatchWithEmptyEditsKeepsConfigurationUsa
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_EQ(builder.getConfig().ociVersion, "1.0.1");
 }
+
+TEST_F(ContainerCfgBuilderTest, SuppressedDirectWaylandBindingSkipsMount)
+{
+    auto socket = baseDir.path() / "wayland-0";
+    std::ofstream{ socket } << "data";
+
+    ContainerCfgBuilder builder;
+    builder.setAppId("org.deepin.demo")
+      .setBasePath(baseDir.path())
+      .setBundlePath(bundleDir.path())
+      .bindRun()
+      .bindXDGRuntime()
+      .bindWaylandSocket(socket)
+      .suppressDirectBinding(DirectBinding::WaylandDisplay);
+
+    ASSERT_TRUE(builder.suppressesDirectBinding(DirectBinding::WaylandDisplay));
+
+    auto result = builder.build();
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+
+    const auto defaultWayland = ContainerCfgBuilder::containerRuntimeDir() / "wayland-0";
+    ASSERT_TRUE(builder.getConfig().mounts.has_value());
+    for (const auto &mount : *builder.getConfig().mounts) {
+        EXPECT_NE(mount.destination, defaultWayland.string());
+    }
+
+    ASSERT_TRUE(builder.getConfig().process.has_value());
+    ASSERT_TRUE(builder.getConfig().process->env.has_value());
+    for (const auto &entry : *builder.getConfig().process->env) {
+        EXPECT_THAT(entry, ::testing::Not(::testing::HasSubstr("WAYLAND_DISPLAY=")));
+    }
+}

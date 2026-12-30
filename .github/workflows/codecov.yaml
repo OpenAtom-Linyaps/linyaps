@@ -39,11 +39,26 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get install -y \
-            gcovr cmake debhelper-compat erofs-utils intltool libcap-dev libcli11-dev \
+            autoconf automake gcovr cmake debhelper-compat intltool libcap-dev libcli11-dev libtool \
             libcurl4-openssl-dev libdeflate-dev libelf-dev libexpected-dev libfuse3-dev libglib2.0-dev libgmock-dev \
             libgtest-dev liblz4-dev liblzma-dev libostree-dev libpcre2-dev libselinux1-dev libssl-dev libsystemd-dev \
             libyaml-cpp-dev libzstd-dev nlohmann-json3-dev pkg-config qt6-base-dev qt6-base-private-dev systemd zlib1g-dev \
-            libwayland-dev wayland-protocols libgl1-mesa-dev
+            libwayland-dev wayland-protocols libgl1-mesa-dev uuid-dev
+
+      # ubuntu-26.04 ships erofs-utils 1.9.1, whose fsck.erofs fails to unpack
+      # images with -Efragments (fixed upstream in 1.9.4).
+      - name: Install erofs-utils 1.9.4
+        run: |
+          curl -fsSL -o /tmp/erofs-utils_1.9.4.orig.tar.gz \
+            https://github.com/erofs/erofs-utils/archive/refs/tags/v1.9.4.tar.gz
+          echo "7d135aa2550326a5acf20f53c518aea5a8900015ce50700044e40f818c31dd80  /tmp/erofs-utils_1.9.4.orig.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/erofs-utils_1.9.4.orig.tar.gz -C /tmp
+          cd /tmp/erofs-utils-1.9.4
+          ./autogen.sh
+          ./configure --prefix=/usr
+          make -j"$(nproc)"
+          sudo make install
+          fsck.erofs --version
 
       - name: Generate coverage
         run: |

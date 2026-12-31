@@ -7,6 +7,8 @@
 #include "linglong/utils/error/error.h"
 
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace linglong::driver::detect {
 
@@ -34,6 +36,32 @@ public:
 
     // Get the Identify of driver this detector handles
     virtual std::string getDriverIdentify() const = 0;
+};
+
+class RepoDriverDetector : public DriverDetector
+{
+public:
+    utils::error::Result<bool> checkPackageInstalled(const std::string &packageName) override;
+    utils::error::Result<bool> checkPackageUpgradable(const std::string &packageName) override;
+    virtual utils::error::Result<std::pair<bool, GraphicsDriverInfo>>
+    getPackageInfoFromRemoteRepo(const std::string &packageName);
+
+protected:
+    RepoDriverDetector(std::string cliCommand, std::string_view driverName)
+        : cliCommand_(std::move(cliCommand))
+        , driverName_(driverName)
+    {
+    }
+
+    utils::error::Result<GraphicsDriverInfo> detectPackage(const std::string &packageName);
+    bool compareVersions(std::string_view candidate, std::string_view installed) const noexcept;
+
+private:
+    utils::error::Result<std::pair<bool, GraphicsDriverInfo>>
+    getInstalledGraphicsDriverInfo(const std::string &packageName) const;
+
+    std::string cliCommand_;
+    std::string driverName_;
 };
 
 } // namespace linglong::driver::detect

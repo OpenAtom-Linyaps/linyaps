@@ -221,6 +221,8 @@ std::filesystem::path makeVersionFile(const TempDir &dir, const std::string &ver
 }
 
 constexpr const char *kPackage = "org.deepin.driver.display.nvidia.1-0-0";
+constexpr const char *kSearchResult =
+  R"({"stable":[{"id":"org.deepin.driver.display.nvidia.1-0-0","version":"1.0.1"}]})";
 
 } // namespace
 
@@ -230,7 +232,9 @@ TEST_F(NvidiaDriverDetectorTest, DetectUsesHighestRemoteVersionWhenNotInstalled)
     FakeCli cli(dir);
     ScopedEnv search(
       "LL_TEST_SEARCH_JSON",
-      R"({"stable":[{"version":"0.9.0"},{"version":"1.0.1"}],"beta":[{"version":"1.0.0"}]})");
+      R"({"stable":[{"id":"org.deepin.driver.display.nvidia.1-0-0","version":"0.9.0"},
+                    {"id":"org.deepin.driver.display.nvidia.1-0-0","version":"1.0.1"}],
+          "beta":[{"id":"org.deepin.driver.display.nvidia.1-0-0","version":"1.0.0"}]})");
     ScopedEnv list("LL_TEST_LIST_JSON", "[]");
 
     NVIDIADriverDetector detector(makeVersionFile(dir, "1.0.0").string(), cli.path().string());
@@ -247,7 +251,7 @@ TEST_F(NvidiaDriverDetectorTest, DetectReportsAlreadyInstalledAndUpToDate)
 {
     TempDir dir;
     FakeCli cli(dir);
-    ScopedEnv search("LL_TEST_SEARCH_JSON", R"({"stable":[{"version":"1.0.1"}]})");
+    ScopedEnv search("LL_TEST_SEARCH_JSON", kSearchResult);
     ScopedEnv list("LL_TEST_LIST_JSON",
                    R"([{"id":"org.deepin.driver.display.nvidia.1-0-0","version":"1.0.1"}])");
 
@@ -262,7 +266,7 @@ TEST_F(NvidiaDriverDetectorTest, DetectReturnsRemoteInfoWhenInstalledVersionCanU
 {
     TempDir dir;
     FakeCli cli(dir);
-    ScopedEnv search("LL_TEST_SEARCH_JSON", R"({"stable":[{"version":"1.0.1"}]})");
+    ScopedEnv search("LL_TEST_SEARCH_JSON", kSearchResult);
     ScopedEnv list("LL_TEST_LIST_JSON",
                    R"([{"id":"org.deepin.driver.display.nvidia.1-0-0","version":"1.0.0"}])");
 
@@ -319,7 +323,7 @@ TEST_F(NvidiaDriverDetectorTest, DetectFailsWhenInstalledJsonIsMalformed)
 {
     TempDir dir;
     FakeCli cli(dir);
-    ScopedEnv search("LL_TEST_SEARCH_JSON", R"({"stable":[{"version":"1.0.1"}]})");
+    ScopedEnv search("LL_TEST_SEARCH_JSON", kSearchResult);
     ScopedEnv list("LL_TEST_LIST_JSON", "not-json");
 
     NVIDIADriverDetector detector(makeVersionFile(dir, "1.0.0").string(), cli.path().string());
@@ -334,7 +338,7 @@ TEST_F(NvidiaDriverDetectorTest, DetectFailsWhenInstalledJsonIsNotArray)
 {
     TempDir dir;
     FakeCli cli(dir);
-    ScopedEnv search("LL_TEST_SEARCH_JSON", R"({"stable":[{"version":"1.0.1"}]})");
+    ScopedEnv search("LL_TEST_SEARCH_JSON", kSearchResult);
     ScopedEnv list("LL_TEST_LIST_JSON", R"({"id":"x"})");
 
     NVIDIADriverDetector detector(makeVersionFile(dir, "1.0.0").string(), cli.path().string());
@@ -348,7 +352,7 @@ TEST_F(NvidiaDriverDetectorTest, DetectFailsWhenInstalledEntryHasNoVersion)
 {
     TempDir dir;
     FakeCli cli(dir);
-    ScopedEnv search("LL_TEST_SEARCH_JSON", R"({"stable":[{"version":"1.0.1"}]})");
+    ScopedEnv search("LL_TEST_SEARCH_JSON", kSearchResult);
     ScopedEnv list("LL_TEST_LIST_JSON", R"([{"id":"org.deepin.driver.display.nvidia.1-0-0"}])");
 
     NVIDIADriverDetector detector(makeVersionFile(dir, "1.0.0").string(), cli.path().string());

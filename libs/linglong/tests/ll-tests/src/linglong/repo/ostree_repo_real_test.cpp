@@ -5071,6 +5071,42 @@ TEST_F(RealRepoTest, CheckoutRetryReusesAnAlreadyCompleteDirectory)
     EXPECT_TRUE(fs::exists(directory / "files/usr/bin/hello"));
 }
 
+TEST_F(RealRepoTest, CheckoutRetryRestoresIncompletePublishedDirectory)
+{
+    for (const auto &damage : { "missing metadata", "truncated metadata", "missing files" }) {
+        SCOPED_TRACE(damage);
+        auto pending = repo->getLayerItem(*appRef).value();
+        const auto directory = repoRoot / "layers" / pending.commit;
+        pending.state = LayerState::CheckingOut;
+        RepoCache cache(repoRoot / "states.json");
+        ASSERT_TRUE(cache.load());
+        ASSERT_TRUE(cache.updateLayerItems({ pending }));
+        ASSERT_TRUE(cache.commit());
+        ASSERT_TRUE(repo->reloadCache());
+
+        if (std::string(damage) == "missing files") {
+            ASSERT_GT(fs::remove_all(directory / "files"), 0);
+        } else {
+            // Unlink first so the OSTree object cannot be modified through a hard link.
+            ASSERT_TRUE(fs::remove(directory / "info.json"));
+            if (std::string(damage) == "truncated metadata") {
+                std::ofstream(directory / "info.json") << "{";
+            }
+        }
+        service::Task task;
+        LayerView prepared;
+        auto retried = repo->prepareModules(task, *appRef, { "binary" }, {}, &prepared);
+        ASSERT_TRUE(retried) << retried.error().message();
+        ASSERT_EQ(prepared.size(), 1);
+        EXPECT_EQ(prepared.front().commit, pending.commit);
+        EXPECT_TRUE(isAvailable(prepared.front()));
+        auto info = LayerDir(directory).info();
+        ASSERT_TRUE(info) << info.error().message();
+        EXPECT_EQ(info->id, appRef->id);
+        EXPECT_EQ(utils::readFile(directory / "files/usr/bin/hello").value(), "test content");
+    }
+}
+
 TEST_F(RealRepoTest, CheckoutRetryRemovesLeftoverContentAndFileTypeConflicts)
 {
     for (const bool directoryConflict : { false, true }) {

@@ -719,10 +719,33 @@ OSTreeRepo::prepareLayerDirectory(const LayerItem &item) noexcept
     if (!present) {
         return LINGLONG_ERR(present);
     }
-    if (*present) {
-        return package::LayerDir{ directory };
+    if (!*present) {
+        return handleRepositoryUpdate(item);
     }
-    return handleRepositoryUpdate(item);
+
+    package::LayerDir deployed{ directory };
+    if (item.state == LayerState::CheckingOut) {
+        // The state may have survived a power loss with only part of the checkout.
+        // Keep a complete deployment when retrying a later export or cache failure.
+        std::error_code ec;
+        const bool hasFiles = std::filesystem::is_directory(deployed.filesDirPath(), ec);
+        if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory) {
+            return LINGLONG_ERR("inspect layer files", ec);
+        }
+        auto info = deployed.info();
+        if (!hasFiles || !info || info->id != item.info.id || info->kind != item.info.kind
+            || info->version != item.info.version || info->channel != item.info.channel
+            || info->arch != item.info.arch
+            || info->packageInfoV2Module != item.info.packageInfoV2Module) {
+            return handleRepositoryUpdate(item);
+        }
+        // A previous attempt may have failed after rename but before the directory sync.
+        auto synced = utils::syncDirectory(directory.parent_path());
+        if (!synced) {
+            return LINGLONG_ERR(synced);
+        }
+    }
+    return deployed;
 }
 
 utils::error::Result<package::LayerDir>
@@ -737,11 +760,18 @@ OSTreeRepo::handleRepositoryUpdate(const LayerItem &layer) noexcept
     }
 
     std::error_code ec;
-    std::filesystem::create_directories(layerDir.parent_path(), ec);
+    const bool created = std::filesystem::create_directories(layerDir.parent_path(), ec);
     if (ec) {
         return LINGLONG_ERR(
           fmt::format("failed to create layers directory {}", layerDir.parent_path()),
           ec);
+    }
+
+    if (created) {
+        auto synced = utils::syncDirectory(layerDir.parent_path().parent_path());
+        if (!synced) {
+            return LINGLONG_ERR(synced);
+        }
     }
 
     // Directory presence signals a finished checkout, so publish only after checkout succeeds.
@@ -771,6 +801,10 @@ OSTreeRepo::handleRepositoryUpdate(const LayerItem &layer) noexcept
           fmt::format("ostree_repo_checkout_at {} {}", path.string(), ptr_view(gErr)));
     }
 
+    auto synced = utils::syncDirectory(staging);
+    if (!synced) {
+        return LINGLONG_ERR(synced);
+    }
     std::filesystem::remove_all(layerDir, ec);
     if (ec) {
         return LINGLONG_ERR(fmt::format("failed to remove layer directory {}", layerDir), ec);
@@ -778,6 +812,10 @@ OSTreeRepo::handleRepositoryUpdate(const LayerItem &layer) noexcept
     std::filesystem::rename(staging, layerDir, ec);
     if (ec) {
         return LINGLONG_ERR("publish layer checkout", ec);
+    }
+    synced = utils::syncDirectory(layerDir.parent_path());
+    if (!synced) {
+        return LINGLONG_ERR(synced);
     }
     return package::LayerDir{ layerDir };
 }

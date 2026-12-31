@@ -986,14 +986,13 @@ class SmokeTestBase:
         """判断这次失败是不是"环境里没有可用的 builder-utils"。
 
         UAB/UABX 导出需要 cn.org.linyaps.builder.utils，而且
-        linglong_builder.cpp:66 要求版本 >= minimumBuilderUtilsVersion
-        （当前 deepin/master 是 0.0.4.0）。实测 2026-09 时
+        linglong_builder.cpp 以 fuzzy ref 锁定到 0.0.4.x。实测 2026-09 时
         mirror-repo-linglong.deepin.com 与 repo-dev.cicd.getdeepin.org
         【都只发布 0.0.2.0】，所以这一步在纯远程环境里根本做不成，
-        只能靠构建缓存里早先留下的高版本副本。
+        只能靠构建缓存里早先留下的 0.0.4.x 副本。
 
         这属于环境缺件，不是被测功能的问题，所以按"跳过"处理并打清楚
-        原因，而不是把整轮冒烟判成 FAIL。等仓库发布了 >= 0.0.4.0 的
+        原因，而不是把整轮冒烟判成 FAIL。等仓库发布了 0.0.4.x 的
         builder-utils，这段会自动重新跑起来。
         """
         combined = (result.stdout or "") + (result.stderr or "")
@@ -1006,7 +1005,7 @@ class SmokeTestBase:
         if not any(m in combined for m in markers):
             return False
         print("    [skip] 环境缺少可用的 builder-utils"
-              "（UAB 导出需要 >= 0.0.4.0，仓库只发布 0.0.2.0），"
+              "（UAB 导出需要 0.0.4.x，仓库只发布 0.0.2.0），"
               "跳过 UAB 相关断言")
         return True
 

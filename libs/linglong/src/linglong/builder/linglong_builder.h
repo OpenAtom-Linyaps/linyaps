@@ -191,7 +191,7 @@ private:
                 const std::filesystem::path &overlayDir) noexcept;
     void fixLocaltimeInOverlay(std::unique_ptr<utils::OverlayFS> &base);
     utils::error::Result<package::Reference>
-    ensureUtils(const std::string &id, const package::Architecture &arch) noexcept;
+    ensureUtils(const package::FuzzyReference &fuzzyRef) noexcept;
     auto runFromRepo(const package::Reference &ref, const std::vector<std::string> &args)
       -> utils::error::Result<void>;
     auto generateEntryScript() noexcept -> utils::error::Result<void>;

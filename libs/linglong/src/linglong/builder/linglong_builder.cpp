@@ -78,7 +78,16 @@ std::vector<std::string> Builder::privilegeBuilderCaps = {
 namespace {
 
 constexpr auto builderUtilsID = "cn.org.linyaps.builder.utils";
-constexpr auto minimumBuilderUtilsVersion = "0.0.4.0";
+constexpr auto builderUtilsFuzzyVersion = "0.0.4";
+
+utils::error::Result<package::FuzzyReference>
+builderUtilsReference(const package::Architecture &arch) noexcept
+{
+    return package::FuzzyReference::create(std::nullopt,
+                                           builderUtilsID,
+                                           builderUtilsFuzzyVersion,
+                                           arch);
+}
 
 utils::error::Result<package::Reference>
 currentReference(const api::types::v1::BuilderProject &project)
@@ -766,33 +775,13 @@ auto Builder::sourceCachePath() const -> std::filesystem::path
 }
 
 utils::error::Result<package::Reference>
-Builder::ensureUtils(const std::string &id, const package::Architecture &arch) noexcept
+Builder::ensureUtils(const package::FuzzyReference &fuzzyRef) noexcept
 {
     LINGLONG_TRACE("ensureUtils");
 
-    auto fuzzyRef = package::FuzzyReference::create(std::nullopt, id, std::nullopt, arch);
-    if (!fuzzyRef) {
-        return LINGLONG_ERR(fuzzyRef);
-    }
-
-    auto ref = detail::pullDependency(*fuzzyRef, this->repo);
+    auto ref = detail::pullDependency(fuzzyRef, this->repo);
     if (!ref) {
-        return LINGLONG_ERR("failed to get utils " + id, ref);
-    }
-
-    if (id == builderUtilsID) {
-        auto minimumVersion = package::Version::parse(minimumBuilderUtilsVersion);
-        if (!minimumVersion) {
-            return LINGLONG_ERR(fmt::format("failed to parse minimum builder-utils version {}",
-                                            minimumBuilderUtilsVersion),
-                                minimumVersion);
-        }
-        if (ref->version < *minimumVersion) {
-            return LINGLONG_ERR(
-              fmt::format("builder-utils {} is too old; version {} or newer is required",
-                          ref->version.toString(),
-                          minimumBuilderUtilsVersion));
-        }
+        return LINGLONG_ERR("failed to get utils " + fuzzyRef.id, ref);
     }
 
     auto layerItem = this->repo.getLayerItem(*ref);
@@ -2005,7 +1994,11 @@ utils::error::Result<void> Builder::exportUAB(const ExportOption &option,
 
     // Only the architecture-matched UAB header is needed by either mode. Exec mode generates its
     // own loader, and neither mode embeds ll-box.
-    auto utilsRef = ensureUtils(builderUtilsID, curRef->arch);
+    auto utilsFuzzyRef = builderUtilsReference(curRef->arch);
+    if (!utilsFuzzyRef) {
+        return LINGLONG_ERR(utilsFuzzyRef);
+    }
+    auto utilsRef = ensureUtils(*utilsFuzzyRef);
     if (utilsRef) {
         LogD("using static files from cn.org.linyaps.builder.utils");
         std::vector<std::string> args{
@@ -2039,7 +2032,11 @@ utils::error::Result<void> Builder::exportUAB(const ExportOption &option,
     // Use packdir from builder-utils matching the host architecture.
     const auto &hostArch = package::Architecture::currentCPUArchitecture();
     if (hostArch != curRef->arch) {
-        utilsRef = ensureUtils(builderUtilsID, hostArch);
+        auto hostUtilsFuzzyRef = builderUtilsReference(hostArch);
+        if (!hostUtilsFuzzyRef) {
+            return LINGLONG_ERR(hostUtilsFuzzyRef);
+        }
+        utilsRef = ensureUtils(*hostUtilsFuzzyRef);
     }
     if (utilsRef) {
         auto utilsBundler =

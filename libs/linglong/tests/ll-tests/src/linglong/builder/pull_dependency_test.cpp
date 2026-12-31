@@ -38,10 +38,28 @@ using ::testing::Return;
 namespace {
 
 const auto currentArchitecture = package::Architecture::currentCPUArchitecture().toString();
+const auto fixedTestArchitecture = package::Architecture(package::Architecture::X86_64);
 
 MATCHER_P(MatchesDependency, ref, "")
 {
     return repo::matchesRequirement(ref, arg);
+}
+
+auto locksBuilderUtils(const package::Architecture &arch)
+{
+    return testing::AllOf(
+      testing::Field(&package::FuzzyReference::id, std::string("cn.org.linyaps.builder.utils")),
+      testing::Field(&package::FuzzyReference::version, testing::Optional(std::string("0.0.4"))),
+      testing::Field(&package::FuzzyReference::arch, testing::Optional(arch)));
+}
+
+package::FuzzyReference builderUtilsFuzzy(const package::Architecture &arch)
+{
+    return package::FuzzyReference::create(std::nullopt,
+                                           "cn.org.linyaps.builder.utils",
+                                           "0.0.4",
+                                           arch)
+      .value();
 }
 
 const auto mainChannel = testing::ResultOf(
@@ -320,7 +338,7 @@ TEST_F(PullDependencyTest, CrossArchBuilderUtilsUseHostDependenciesUnlessExplici
 {
     const std::string other = currentArchitecture == "arm64" ? "x86_64" : "arm64";
     const auto tools =
-      package::Reference::parse("main:cn.org.linyaps.builder.utils/1.0.0/" + other).value();
+      package::Reference::parse("main:cn.org.linyaps.builder.utils/0.0.4.1/" + other).value();
     builder::BuilderMock builder(builderProject(),
                                  m_tmpDir.path(),
                                  *m_repo,
@@ -342,10 +360,15 @@ TEST_F(PullDependencyTest, CrossArchBuilderUtilsUseHostDependenciesUnlessExplici
                               .state = repo::LayerState::Ready };
         item.info.base = explicitArch ? base.toString() : "org.test.Base/1.0.0";
         item.info.runtime = explicitArch ? runtime.toString() : "stable:org.test.Runtime/1.0.0";
-        EXPECT_CALL(*m_repo,
-                    resolveLocal(MatchesDependency(tools), LocalResolvePolicy::Requirement))
+        EXPECT_CALL(
+          *m_repo,
+          resolveLocal(testing::AllOf(locksBuilderUtils(tools.arch), MatchesDependency(tools)),
+                       LocalResolvePolicy::Requirement))
           .WillOnce(Return(tools));
-        EXPECT_CALL(*m_repo, matchRemoteByPriority(MatchesDependency(tools), _))
+        EXPECT_CALL(*m_repo,
+                    matchRemoteByPriority(
+                      testing::AllOf(locksBuilderUtils(tools.arch), MatchesDependency(tools)),
+                      _))
           .WillOnce(Return(repo::RemotePackages{}));
         EXPECT_CALL(*m_repo, getLayerItem(tools, "binary")).WillOnce(Return(item));
         EXPECT_CALL(*m_repo, resolveLocal(MatchesDependency(base), LocalResolvePolicy::Requirement))
@@ -354,7 +377,7 @@ TEST_F(PullDependencyTest, CrossArchBuilderUtilsUseHostDependenciesUnlessExplici
                     resolveLocal(MatchesDependency(runtime), LocalResolvePolicy::Requirement))
           .WillOnce(Return(runtime));
 
-        auto result = builder.ensureUtils(tools.id, tools.arch);
+        auto result = builder.ensureUtils(builderUtilsFuzzy(tools.arch));
         ASSERT_TRUE(result) << result.error().message();
         EXPECT_EQ(*result, tools);
 
@@ -369,6 +392,66 @@ TEST_F(PullDependencyTest, CrossArchBuilderUtilsUseHostDependenciesUnlessExplici
         ASSERT_FALSE(run);
         EXPECT_THAT(run.error().message(), testing::HasSubstr(runtime.toString()));
     }
+}
+
+TEST_F(PullDependencyTest, EnsureUtilsLocksBuilderUtilsToPatchRange)
+{
+    builder::BuilderMock builder(builderProject(),
+                                 m_tmpDir.path(),
+                                 *m_repo,
+                                 containerBuilder(),
+                                 builderConfig());
+    const auto &arch = fixedTestArchitecture;
+    const auto tools =
+      package::Reference::parse("main:cn.org.linyaps.builder.utils/0.0.4.1/" + arch.toString())
+        .value();
+    const auto base =
+      package::Reference::parse("main:org.test.Base/1.0.0/" + arch.toString()).value();
+    repo::LayerItem item{ .commit = "tools",
+                          .info = { .arch = { arch.toString() },
+                                    .channel = tools.channel,
+                                    .id = tools.id,
+                                    .kind = "app",
+                                    .packageInfoV2Module = "binary",
+                                    .version = tools.version.toString() },
+                          .state = repo::LayerState::Ready };
+    item.info.base = base.toString();
+    EXPECT_CALL(*m_repo,
+                resolveLocal(testing::AllOf(locksBuilderUtils(arch), MatchesDependency(tools)),
+                             LocalResolvePolicy::Requirement))
+      .WillOnce(Return(tools));
+    EXPECT_CALL(
+      *m_repo,
+      matchRemoteByPriority(testing::AllOf(locksBuilderUtils(arch), MatchesDependency(tools)), _))
+      .WillOnce(Return(repo::RemotePackages{}));
+    EXPECT_CALL(*m_repo, getLayerItem(tools, "binary")).WillOnce(Return(item));
+    EXPECT_CALL(*m_repo, resolveLocal(MatchesDependency(base), LocalResolvePolicy::Requirement))
+      .WillOnce(Return(base));
+
+    auto result = builder.ensureUtils(builderUtilsFuzzy(arch));
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(*result, tools);
+}
+
+TEST_F(PullDependencyTest, EnsureUtilsFailsWhenNoSupportedBuilderUtilsIsAvailable)
+{
+    LINGLONG_TRACE("ensureUtils rejects unavailable builder-utils");
+    const auto &arch = fixedTestArchitecture;
+    builder::BuilderMock builder(builderProject(),
+                                 m_tmpDir.path(),
+                                 *m_repo,
+                                 containerBuilder(),
+                                 builderConfig());
+    EXPECT_CALL(*m_repo, resolveLocal(locksBuilderUtils(arch), LocalResolvePolicy::Requirement))
+      .WillOnce(Return(LINGLONG_ERR("not found")));
+    EXPECT_CALL(*m_repo, matchRemoteByPriority(locksBuilderUtils(arch), _))
+      .WillOnce(Return(LINGLONG_ERR("not found")));
+
+    auto result = builder.ensureUtils(builderUtilsFuzzy(arch));
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(),
+                testing::AllOf(testing::HasSubstr("cn.org.linyaps.builder.utils"),
+                               testing::HasSubstr("0.0.4")));
 }
 
 TEST_F(PullDependencyTest, GenerateAndUpdateCreateLockAfterResolvingDependencies)

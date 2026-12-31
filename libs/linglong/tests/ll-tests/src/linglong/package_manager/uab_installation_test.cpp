@@ -91,6 +91,7 @@ api::types::v1::UabLayer create_layer(const std::string &id,
     layer.info.version = version;
     layer.info.channel = channel;
     layer.info.kind = kind;
+    layer.info.packageInfoV2Module = "binary";
     layer.info.arch = { currentArch };
     return layer;
 }
@@ -118,6 +119,97 @@ TEST(CheckDistributionModeUABLayers, MissingArchitecture)
     auto result = UabInstallationAction::checkDistributionModeUABLayers({ layer });
     ASSERT_FALSE(result);
     EXPECT_THAT(result.error().message(), testing::HasSubstr("missing architecture"));
+}
+
+TEST(CheckDistributionModeUABLayers, RejectsPathComponents)
+{
+    for (const auto &value : { std::string("."),
+                               std::string(".."),
+                               std::string("../x"),
+                               std::string("/absolute"),
+                               std::string("a/b"),
+                               std::string("name\0suffix", 11) }) {
+        auto layer = create_layer("org.example.app", "1.0.0", "main", "app");
+        layer.info.id = value;
+        auto result = UabInstallationAction::checkDistributionModeUABLayers({ layer });
+        ASSERT_FALSE(result.has_value());
+        EXPECT_THAT(result.error().message(), testing::HasSubstr("invalid uab layer id"));
+
+        layer.info.id = "org.example.app";
+        layer.info.packageInfoV2Module = value;
+        auto moduleResult = UabInstallationAction::checkDistributionModeUABLayers({ layer });
+        ASSERT_FALSE(moduleResult.has_value());
+        EXPECT_THAT(moduleResult.error().message(), testing::HasSubstr("invalid uab layer module"));
+    }
+}
+
+TEST(CheckDistributionModeUABLayers, RejectsEmptyOrUnparsableMetadataFields)
+{
+    using Mutator = void (*)(api::types::v1::UabLayer &);
+
+    struct TestCase
+    {
+        const char *name;
+        Mutator mutate;
+        const char *expectedMessage;
+    };
+
+    const TestCase cases[] = {
+        { "id",
+          [](api::types::v1::UabLayer &layer) {
+              layer.info.id.clear();
+          },
+          "missing id" },
+        { "channel",
+          [](api::types::v1::UabLayer &layer) {
+              layer.info.channel.clear();
+          },
+          "missing channel" },
+        { "empty version",
+          [](api::types::v1::UabLayer &layer) {
+              layer.info.version.clear();
+          },
+          "missing version" },
+        { "unparsable version",
+          [](api::types::v1::UabLayer &layer) {
+              layer.info.version = ".";
+          },
+          "parse version failed" },
+        { "kind",
+          [](api::types::v1::UabLayer &layer) {
+              layer.info.kind.clear();
+          },
+          "missing kind" },
+        { "module",
+          [](api::types::v1::UabLayer &layer) {
+              layer.info.packageInfoV2Module.clear();
+          },
+          "missing module" },
+    };
+
+    for (const auto &testCase : cases) {
+        SCOPED_TRACE(testCase.name);
+        auto layer = create_layer("id1", "1.0.0", "main", "app");
+        testCase.mutate(layer);
+
+        auto result = UabInstallationAction::checkDistributionModeUABLayers({ layer });
+        ASSERT_FALSE(result.has_value());
+        EXPECT_THAT(result.error().message(), testing::HasSubstr(testCase.expectedMessage));
+    }
+}
+
+TEST(CheckDistributionModeUABLayers, ValidatesLaterLayersAndArchitectures)
+{
+    auto binary = create_layer("org.example.app", "1.0.0", "main", "app");
+    auto extra = binary;
+    extra.info.packageInfoV2Module = "develop";
+    const auto other = binary.info.arch.front() == "x86_64" ? "arm64" : "x86_64";
+    extra.info.arch.push_back(other);
+    EXPECT_TRUE(UabInstallationAction::checkDistributionModeUABLayers({ binary, extra }));
+    extra.info.arch.back() = "unknown-arch";
+    EXPECT_FALSE(UabInstallationAction::checkDistributionModeUABLayers({ binary, extra }));
+    extra.info.arch.clear();
+    EXPECT_FALSE(UabInstallationAction::checkDistributionModeUABLayers({ binary, extra }));
 }
 
 TEST(CheckDistributionModeUABLayers, DuplicateExtraModules)
@@ -193,6 +285,7 @@ TEST(CheckDistributionModeUABLayers, ExtraModuleWithBinary)
 
     api::types::v1::UabLayer layer1;
     layer1.minified = false;
+    layer1.info.kind = "app";
     layer1.info.channel = "main";
     layer1.info.arch = { currentArch };
     layer1.info.id = "id1";
@@ -202,6 +295,7 @@ TEST(CheckDistributionModeUABLayers, ExtraModuleWithBinary)
 
     api::types::v1::UabLayer layer2;
     layer2.minified = false;
+    layer2.info.kind = "app";
     layer2.info.channel = "main";
     layer2.info.arch = { currentArch };
     layer2.info.id = "id1";

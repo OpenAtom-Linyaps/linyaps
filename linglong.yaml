@@ -41,7 +41,7 @@ build: |
   mkdir build || true
   cd build
   meson setup ../
-  meson configure --buildtype release --default-library static -D utils=false -D examples=false -D tests=false -D disable-libc-symbol-version=false
+  meson configure --buildtype release --default-library static --libdir=lib -D utils=false -D examples=false -D tests=false -D disable-libc-symbol-version=false
   ninja && ninja install
 
   # build erofsfuse static library
@@ -87,7 +87,7 @@ build: |
 
   cd /project
   PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
-    cmake -B build-linglong -DCMAKE_BUILD_TYPE=MinSizeRel -DENABLE_CPM=false -DENABLE_TESTING=false -DBUILD_LINGLONG_BUILDER_UTILS_IN_BOX=true -DENABLE_SYSTEMD=OFF -DAGGRESSIVE_UAB_SIZE=ON
+    cmake --fresh -B build-linglong -DCMAKE_BUILD_TYPE=MinSizeRel -DENABLE_CPM=false -DENABLE_TESTING=false -DBUILD_LINGLONG_BUILDER_UTILS_IN_BOX=true -DENABLE_SYSTEMD=OFF -DAGGRESSIVE_UAB_SIZE=ON
   cmake --build build-linglong -j$(nproc)
   cmake --install build-linglong --prefix=$PREFIX
   install -s -m 0755 /usr/local/bin/mkfs.erofs $PREFIX/bin/

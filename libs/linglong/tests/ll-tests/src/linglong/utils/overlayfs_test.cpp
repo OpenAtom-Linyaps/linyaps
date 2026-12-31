@@ -172,6 +172,11 @@ TEST_F(OverlayFSTest, ReadOnlyModulesUseFirstLowerAndReleaseMount)
         std::ifstream(merged_dir / "same") >> contents;
         EXPECT_EQ(contents, "primary");
         EXPECT_TRUE(fs::exists(merged_dir / "other"));
+        // The runtime must be able to remount a bind in a child user namespace.
+        auto options = linglong::utils::Cmd("findmnt").exec(
+          { "-n", "-o", "VFS-OPTIONS", "--mountpoint", merged_dir.string() });
+        ASSERT_TRUE(options.has_value()) << options.error().message();
+        EXPECT_EQ(options->find("rw"), 0U) << *options;
         EXPECT_FALSE(std::ofstream(merged_dir / "new").is_open());
     }
     EXPECT_TRUE(fs::is_empty(merged_dir));

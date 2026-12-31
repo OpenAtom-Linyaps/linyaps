@@ -280,8 +280,9 @@ bool OverlayFS::mountKernelOverlay()
 
     LogD("mounting kernel overlay with options: {}", options);
 
-    if (::mount("none", merged_.c_str(), "overlay", upperdir_ ? 0 : MS_RDONLY, options.c_str())
-        != 0) {
+    // A lower-only overlay already has a read-only superblock. Leave the mount flag to
+    // the runtime so it is not locked when the container enters a new user namespace.
+    if (::mount("none", merged_.c_str(), "overlay", 0, options.c_str()) != 0) {
         LogW("kernel overlay mount failed: {}", common::error::errorString(errno));
         return false;
     }

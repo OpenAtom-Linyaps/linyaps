@@ -4546,11 +4546,9 @@ utils::error::Result<void> desktopFileRewrite(const QString &filePath, const QSt
         if (!hasExecRet) {
             return LINGLONG_ERR(hasExecRet);
         }
+
         const auto &hasExec = *hasExecRet;
         if (!hasExec) {
-            LogW("No Exec section in {} group, set a default value", group.toStdString());
-            auto defaultExec = QString("%1 run %2").arg(LINGLONG_CLIENT_PATH, id);
-            file->setValue("Exec", defaultExec, group);
             continue;
         }
 

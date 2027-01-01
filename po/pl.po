@@ -820,7 +820,7 @@ msgstr "Nowa"
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:368
 msgid "Exclusive"
-msgstr "Wyłącznie"
+msgstr "Wyłączne"
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:369
 msgid "Shared"
@@ -840,7 +840,7 @@ msgstr "Obliczony rozmiar logiczny: "
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:386
 msgid "Exclusive: "
-msgstr "Wyłącznie: "
+msgstr "Wyłączne: "
 
 #: ../libs/linglong/src/linglong/cli/cli_printer.cpp:386
 msgid "Shared: "

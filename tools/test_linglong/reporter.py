@@ -32,6 +32,8 @@ except ImportError:
 # IllegalCharacterError，导致【整份报告生成失败】——更糟的是它会把
 # 真正的失败原因盖掉（只看得到 openpyxl 的堆栈）。
 # 这里统一清洗后再写入。
+# 先移除完整的 ANSI CSI 序列，单独去掉 ESC 会在报告中留下 [38;5;214m 等字符。
+_ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _ILLEGAL_XML_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
@@ -39,7 +41,7 @@ def sanitize_cell(value):
     """去掉 Excel 不接受的控制字符，非字符串原样返回。"""
     if not isinstance(value, str):
         return value
-    return _ILLEGAL_XML_CHARS.sub("", value)
+    return _ILLEGAL_XML_CHARS.sub("", _ANSI_CSI.sub("", value))
 
 
 def generate_report(

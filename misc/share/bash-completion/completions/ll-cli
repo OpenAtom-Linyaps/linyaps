@@ -137,13 +137,23 @@ _ll_cli_completion() {
         fi
         ;;
     analyze)
-        local analyze_subs="size depends"
-        if [[ "$prev" == "analyze" ]]; then
-            opts="$analyze_subs"
-        elif [[ "$prev" == "size" || "$prev" == "--sort" ]]; then
-            [[ "$prev" == "size" ]] && opts="--sort --asc"
-            [[ "$prev" == "--sort" ]] && opts="actual logical exclusive shared id"
-        elif [[ "$prev" == "depends" ]]; then
+        # The outer loop stopped at analyze. Global flags can precede its subcommand.
+        local analyze_cmd=""
+        for ((i += 1; i < cword; i++)); do
+            if [[ "${words[i]}" != -* ]]; then
+                analyze_cmd="${words[i]}"
+                break
+            fi
+        done
+        if [[ -z "$analyze_cmd" ]]; then
+            opts="size depends"
+        elif [[ "$analyze_cmd" == "size" ]]; then
+            if [[ "$prev" == "--sort" ]]; then
+                opts="actual logical exclusive shared id"
+            else
+                opts="--sort --asc"
+            fi
+        elif [[ "$analyze_cmd" == "depends" && "$prev" == "depends" ]]; then
             opts="$(__ll_cli_get_installed_list)"
         fi
         ;;
